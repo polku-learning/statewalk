@@ -437,3 +437,249 @@ test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object st
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI formatStateDiff recurses through nested plain objects with safe dot/bracket paths and handles edge cases', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-nested-diff-cli-'));
+  try {
+    writeFileSync(
+      join(dir, 'prod.ts'),
+      [
+        'export function inc(n: number): number {',
+        '  return n + 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const nestedJobModel = join(dir, 'nested-job.model.ts');
+    writeFileSync(
+      nestedJobModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'type W = {',
+        '  readonly job: {',
+        '    readonly id: string;',
+        '    readonly status: string;',
+        '    readonly retries: number;',
+        '    readonly tag?: string;',
+        '    readonly owner?: string;',
+        '    readonly tags: readonly string[];',
+        '    readonly deep: { readonly a: { readonly b: number } };',
+        '  };',
+        '  readonly meta: { readonly env: string; readonly region: string };',
+        '};',
+        'export default model<W>({',
+        '  subjects: { q: prod },',
+        '  init: [{',
+        '    job: { id: "j1", status: "pending", retries: 0, tag: "old", tags: ["a"], deep: { a: { b: 0 } } },',
+        '    meta: { env: "prod", region: "us" },',
+        '  }],',
+        '  actions: {',
+        '    retry: {',
+        '      when: (w) => w.job.retries === 0,',
+        '      next: (w) => ({',
+        '        job: { ...w.job, retries: prod.inc(w.job.retries) },',
+        '        meta: { region: w.meta.region, env: w.meta.env },',
+        '      }),',
+        '    },',
+        '    reassign: {',
+        '      when: (w) => w.job.retries === 1 && w.job.deep.a.b === 0,',
+        '      next: (w) => ({',
+        '        job: {',
+        '          id: w.job.id,',
+        '          status: w.job.status,',
+        '          retries: w.job.retries,',
+        '          tags: [...w.job.tags, "b"],',
+        '          deep: { a: { b: prod.inc(w.job.deep.a.b) } },',
+        '          owner: "w1",',
+        '        },',
+        '        meta: w.meta,',
+        '      }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    bZero: { claim: "deep.a.b stays 0", holds: (w) => w.job.deep.a.b === 0 },',
+        '  },',
+        '  terminal: (w) => w.job.deep.a.b === 1,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const nestedRes = runCli(['check', nestedJobModel], dir);
+    assert.equal(nestedRes.status, 1);
+    assert.ok(nestedRes.stderr.includes('  1. [action] retry -> job.retries: 0 -> 1\n'), nestedRes.stderr);
+    assert.equal(nestedRes.stderr.includes('-> job: {'), false, nestedRes.stderr);
+    assert.ok(
+      nestedRes.stderr.includes(
+        '  2. [action] reassign -> -job.tag, job.tags: ["a"] -> ["a","b"], job.deep.a.b: 0 -> 1, +job.owner: "w1"\n',
+      ),
+      nestedRes.stderr,
+    );
+
+    const specialKeysModel = join(dir, 'special-keys.model.ts');
+    writeFileSync(
+      specialKeysModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'type W = {',
+        '  readonly "a.b": number;',
+        '  readonly "": number;',
+        '  readonly a: {',
+        '    readonly b: number;',
+        '    readonly "b.c": number;',
+        '    readonly "b\\"c": number;',
+        '    readonly "b[0]": number;',
+        '    readonly "b c": number;',
+        '    readonly "": number;',
+        '  };',
+        '};',
+        'export default model<W>({',
+        '  subjects: { q: prod },',
+        '  init: [{',
+        '    "a.b": 0,',
+        '    "": 0,',
+        '    a: { b: 0, "b.c": 0, "b\\"c": 0, "b[0]": 0, "b c": 0, "": 0 },',
+        '  }],',
+        '  actions: {',
+        '    bump: {',
+        '      when: (w) => w["a.b"] === 0,',
+        '      next: (w) => ({',
+        '        "a.b": prod.inc(w["a.b"]),',
+        '        "": prod.inc(w[""]),',
+        '        a: {',
+        '          b: prod.inc(w.a.b),',
+        '          "b.c": prod.inc(w.a["b.c"]),',
+        '          "b\\"c": prod.inc(w.a["b\\"c"]),',
+        '          "b[0]": prod.inc(w.a["b[0]"]),',
+        '          "b c": prod.inc(w.a["b c"]),',
+        '          "": prod.inc(w.a[""]),',
+        '        },',
+        '      }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    stayZero: { claim: "a.b stays 0", holds: (w) => w.a.b === 0 },',
+        '  },',
+        '  terminal: (w) => w.a.b === 1,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const specialRes = runCli(['check', specialKeysModel], dir);
+    assert.equal(specialRes.status, 1);
+    assert.ok(
+      specialRes.stderr.includes(
+        '  1. [action] bump -> "a.b": 0 -> 1, "": 0 -> 1, a.b: 0 -> 1, a["b.c"]: 0 -> 1, a["b\\"c"]: 0 -> 1, a["b[0]"]: 0 -> 1, a["b c"]: 0 -> 1, a[""]: 0 -> 1\n',
+      ),
+      specialRes.stderr,
+    );
+
+    const shapeTransitionsModel = join(dir, 'shape-transitions.model.ts');
+    writeFileSync(
+      shapeTransitionsModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'type Box = Record<string, unknown> | null | readonly number[] | string;',
+        'type W = { readonly box: Box; readonly phase: number };',
+        'export default model<W>({',
+        '  subjects: { q: prod },',
+        '  init: [{ box: {}, phase: 0 }],',
+        '  actions: {',
+        '    fillBox: { when: (w) => w.phase === 0, next: (w) => ({ box: { x: 1 }, phase: prod.inc(w.phase) }) },',
+        '    emptyBox: { when: (w) => w.phase === 1, next: (w) => ({ box: {}, phase: prod.inc(w.phase) }) },',
+        '    toNull: { when: (w) => w.phase === 2, next: (w) => ({ box: null, phase: prod.inc(w.phase) }) },',
+        '    toArr: { when: (w) => w.phase === 3, next: (w) => ({ box: [1, 2], phase: prod.inc(w.phase) }) },',
+        '    toScalar: { when: (w) => w.phase === 4, next: (w) => ({ box: "done", phase: prod.inc(w.phase) }) },',
+        '    toObj: { when: (w) => w.phase === 5, next: (w) => ({ box: { ok: true }, phase: prod.inc(w.phase) }) },',
+        '  },',
+        '  invariants: {',
+        '    lt6: { claim: "phase < 6", holds: (w) => w.phase < 6 },',
+        '  },',
+        '  terminal: (w) => w.phase === 6,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const shapeRes = runCli(['check', shapeTransitionsModel], dir);
+    assert.equal(shapeRes.status, 1);
+    assert.ok(shapeRes.stderr.includes('  1. [action] fillBox -> +box.x: 1, phase: 0 -> 1\n'), shapeRes.stderr);
+    assert.ok(shapeRes.stderr.includes('  2. [action] emptyBox -> -box.x, phase: 1 -> 2\n'), shapeRes.stderr);
+    assert.ok(shapeRes.stderr.includes('  3. [action] toNull -> box: {} -> null, phase: 2 -> 3\n'), shapeRes.stderr);
+    assert.ok(shapeRes.stderr.includes('  4. [action] toArr -> box: null -> [1,2], phase: 3 -> 4\n'), shapeRes.stderr);
+    assert.ok(shapeRes.stderr.includes('  5. [action] toScalar -> box: [1,2] -> "done", phase: 4 -> 5\n'), shapeRes.stderr);
+    assert.ok(shapeRes.stderr.includes('  6. [action] toObj -> box: "done" -> {"ok":true}, phase: 5 -> 6\n'), shapeRes.stderr);
+
+    const rootEmptyModel = join(dir, 'root-empty.model.ts');
+    writeFileSync(
+      rootEmptyModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'type W = { readonly a?: number };',
+        'export default model<W>({',
+        '  subjects: { q: prod },',
+        '  init: [{}],',
+        '  actions: {',
+        '    addA: { when: (w) => w.a === undefined, next: () => ({ a: prod.inc(0) }) },',
+        '    dropA: { when: (w) => w.a === 1, next: () => ({}) },',
+        '  },',
+        '  invariants: { ok: { claim: "ok", holds: () => true } },',
+        '  steps: { noDrop: { claim: "dropA forbidden", holds: (_p, s) => s.action !== "dropA" } },',
+        '  terminal: (w) => w.a === 1,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const rootEmptyRes = runCli(['check', rootEmptyModel], dir);
+    assert.equal(rootEmptyRes.status, 1);
+    assert.ok(rootEmptyRes.stderr.includes('  1. [action] addA -> +a: 1\n'), rootEmptyRes.stderr);
+    assert.ok(rootEmptyRes.stderr.includes('  2. [action] dropA -> -a\n'), rootEmptyRes.stderr);
+
+    const reorderNoopModel = join(dir, 'reorder-noop.model.ts');
+    writeFileSync(
+      reorderNoopModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'type W = { readonly job: { readonly a: number; readonly b: number } };',
+        'export default model<W>({',
+        '  subjects: { q: prod },',
+        '  init: [{ job: { a: 0, b: 1 } }],',
+        '  actions: {',
+        '    bump: { when: (w) => w.job.a === 0, next: (w) => ({ job: { a: prod.inc(w.job.a), b: w.job.b } }) },',
+        '    reorder: { when: (w) => w.job.a === 1, next: (w) => ({ job: { b: w.job.b, a: w.job.a } }) },',
+        '  },',
+        '  invariants: { ok: { claim: "ok", holds: () => true } },',
+        '  steps: { noReorder: { claim: "reorder forbidden", holds: (_p, s) => s.action !== "reorder" } },',
+        '  terminal: (w) => w.job.a === 1,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const reorderRes = runCli(['check', reorderNoopModel], dir);
+    assert.equal(reorderRes.status, 1);
+    assert.ok(reorderRes.stderr.includes('  1. [action] bump -> job.a: 0 -> 1\n'), reorderRes.stderr);
+    assert.ok(reorderRes.stderr.includes('  2. [action] reorder -> (no state change)\n'), reorderRes.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
