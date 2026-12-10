@@ -32,7 +32,7 @@ statewalk check [files...] [--write]
 - Installs a fail-closed ambient clock and RNG guard (`globalThis.Date`, `Date.now`, `Math.random`, `performance.now`, `crypto.randomUUID`, and `crypto.getRandomValues`) around model exploration in Node, rejecting ambient clock or RNG reads (including coarse clocks) and failing closed with exit code `1` if any guarded descriptor is locked.
 - With no file arguments, recursively discovers `**/*.model.ts` (ignoring `node_modules/`, `.git/`, and `dist/`) and fails if any orphan `*.model.lock.json` exists without its matching `*.model.ts`.
 - Uses internal `WeakSet`-branded model discovery (ignoring non-model helper exports and duck-typed objects) and rejects files that export 0 or more than 1 model.
-- Generates a deterministic, 1-item-per-line approval summary lockfile (`<name>.model.lock.json`) containing sorted `subjects`, `actions`, `environment`, `invariants`, `steps`, `reachable`, `faults`, `hasBound`, `hasTerminal`, and `maxStates` (no numeric state or edge counts).
+- Generates a deterministic, 1-item-per-line approval summary lockfile (`<name>.model.lock.json`) containing `verdict`, sorted `subjects`, `actions`, `environment`, `invariants`, `steps`, `reachable`, `faults`, `hasBound`, `hasTerminal`, and `maxStates` (no numeric state or edge counts).
 - Exit codes: `0` on pass, `1` on model/lock failures, `2` on CLI usage or module load errors.
 - On failure, prints a human-readable shortest counterexample trace and a JSON trace suitable for `replay()`.
 

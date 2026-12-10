@@ -142,6 +142,7 @@ function withDeterministicClockAndRng<T>(fn: () => T): T {
 }
 
 type LockSummary = {
+  readonly verdict: 'verified' | 'verified_within_bound';
   readonly subjects: Readonly<Record<string, readonly string[]>>;
   readonly actions: readonly string[];
   readonly environment: readonly string[];
@@ -153,6 +154,10 @@ type LockSummary = {
   readonly hasTerminal: boolean;
   readonly maxStates: number;
 };
+
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function installTsResolveHooks(): void {
   const selfIndexUrl = new URL('./index.js', import.meta.url).href;
@@ -189,7 +194,7 @@ function installTsResolveHooks(): void {
 
 function discoverFiles(dir: string, models: string[], locks: string[]): void {
   const entries = readdirSync(dir, { withFileTypes: true });
-  entries.sort((a, b) => a.name.localeCompare(b.name));
+  entries.sort((a, b) => compareCodePoints(a.name, b.name));
   for (const entry of entries) {
     if (entry.isDirectory()) {
       if (!IGNORED_DIRS.has(entry.name)) {
@@ -208,7 +213,7 @@ function discoverFiles(dir: string, models: string[], locks: string[]): void {
 }
 
 function sortedRecord(entries: readonly [string, string][]): Record<string, string> {
-  const sorted = [...entries].sort((a, b) => a[0].localeCompare(b[0]));
+  const sorted = [...entries].sort((a, b) => compareCodePoints(a[0], b[0]));
   const out: Record<string, string> = {};
   for (const [k, v] of sorted) {
     out[k] = v;
@@ -216,7 +221,10 @@ function sortedRecord(entries: readonly [string, string][]): Record<string, stri
   return out;
 }
 
-function buildLock(m: Model<unknown>, result: CheckResult<unknown>): string {
+function buildLock(
+  m: Model<unknown>,
+  result: Extract<CheckResult<unknown>, { readonly verdict: 'verified' | 'verified_within_bound' }>,
+): string {
   const spec = m.spec;
   const subjects: Record<string, readonly string[]> = {};
   for (const subjectName of Object.keys(result.subjects).sort()) {
@@ -239,6 +247,7 @@ function buildLock(m: Model<unknown>, result: CheckResult<unknown>): string {
     faults[faultName] = [...broken].sort();
   }
   const summary: LockSummary = {
+    verdict: result.verdict,
     subjects,
     actions,
     environment,

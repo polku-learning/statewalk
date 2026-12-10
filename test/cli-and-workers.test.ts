@@ -14,12 +14,14 @@ function runCmd(
   bin: string,
   args: readonly string[],
   cwd: string,
+  extraEnv?: Readonly<Record<string, string>>,
 ): { readonly status: number; readonly stdout: string; readonly stderr: string } {
   try {
     const out = execFileSync(bin, [...args], {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      ...(extraEnv !== undefined ? { env: { ...env, ...extraEnv } } : {}),
     });
     return { status: 0, stdout: out, stderr: '' };
   } catch (err) {
@@ -32,8 +34,12 @@ function runCmd(
   }
 }
 
-function runCli(args: readonly string[], cwd: string): { readonly status: number; readonly stdout: string; readonly stderr: string } {
-  return runCmd(execPath, [CLI_PATH, ...args], cwd);
+function runCli(
+  args: readonly string[],
+  cwd: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): { readonly status: number; readonly stdout: string; readonly stderr: string } {
+  return runCmd(execPath, [CLI_PATH, ...args], cwd, extraEnv);
 }
 
 test('Static Workers-safety and hygiene checks on src/index.ts, src/brand.ts, src/cli.ts, and package.json', () => {
@@ -70,6 +76,7 @@ test('Static Workers-safety and hygiene checks on src/index.ts, src/brand.ts, sr
   ] as const) {
     assert.equal(/\bas\s+any\b/.test(content), false, `${name} contains "as any"`);
   }
+  assert.equal(srcCli.includes('localeCompare'), false, 'src/cli.ts must not use localeCompare');
 });
 
 test('CLI statewalk check & --write end-to-end with extensionless TS imports, lock summary, orphan lockfiles, multi-model rejection, and exit codes', () => {
@@ -122,6 +129,7 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
     assert.equal(written.status, 0, written.stderr);
     const lockObj = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
     assert.deepEqual(Object.keys(lockObj), [
+      'verdict',
       'subjects',
       'actions',
       'environment',
@@ -133,6 +141,7 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
       'hasTerminal',
       'maxStates',
     ]);
+    assert.equal(lockObj['verdict'], 'verified');
     assert.deepEqual(lockObj['subjects'], { counter: ['inc'] });
     assert.deepEqual(lockObj['actions'], ['step']);
     assert.deepEqual(lockObj['faults'], { jump: ['bounded'] });
@@ -616,6 +625,85 @@ test('CLI statewalk check rejects ambient clock and RNG calls including coarse c
       assert.equal(res.status, 1, `${c.name}: expected exit 1, got ${res.status}`);
       assert.match(res.stderr, /\[determinism\]/, `${c.name}: expected [determinism] in stderr`);
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('CLI lockfile detects verified to verified_within_bound degradation and sorts mixed-case keys identically across locales', () => {
+  const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
+  const dir = mkdtempSync(join(baseTmp, 'statewalk-verdict-locale-'));
+  try {
+    const prodFile = join(dir, 'prod.ts');
+    const modelFile = join(dir, 'bound.model.ts');
+    const lockFile = join(dir, 'bound.model.lock.json');
+
+    writeFileSync(
+      prodFile,
+      ['export function inc(n: number): number {', '  return n + 1;', '}', ''].join('\n'),
+      'utf8',
+    );
+
+    const modelSource = (boundLimit: number): string =>
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      next: (w) => ({ n: w.n < 3 ? prod.inc(w.n) : 3 }),',
+        '    },',
+        '    reset: {',
+        '      when: (w) => w.n > 0,',
+        '      next: () => ({ n: 0 }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    a_inv: { claim: "n stays non-negative", holds: (w) => w.n >= 0 },',
+        '    B_inv: { claim: "n is an integer", holds: (w) => Number.isInteger(w.n) },',
+        '  },',
+        `  bound: (w) => w.n <= ${boundLimit},`,
+        '  faults: {',
+        '    neg: { swap: { "counter.inc": () => -1 }, breaks: ["a_inv"] },',
+        '    frac: { swap: { "counter.inc": (n: number) => n + 0.5 }, breaks: ["B_inv"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n');
+
+    writeFileSync(modelFile, modelSource(3), 'utf8');
+
+    const writeEn = runCli(['check', '--write'], dir, { LC_ALL: 'en_US.UTF-8' });
+    assert.equal(writeEn.status, 0, writeEn.stderr);
+    const lockEn = readFileSync(lockFile, 'utf8');
+
+    const writeC = runCli(['check', '--write'], dir, { LC_ALL: 'C' });
+    assert.equal(writeC.status, 0, writeC.stderr);
+    const lockC = readFileSync(lockFile, 'utf8');
+
+    assert.equal(lockEn, lockC);
+    const parsedVerified = JSON.parse(lockEn) as {
+      readonly verdict?: unknown;
+      readonly invariants: Record<string, string>;
+    };
+    assert.equal(parsedVerified.verdict, 'verified');
+    assert.deepEqual(Object.keys(parsedVerified.invariants), ['B_inv', 'a_inv']);
+
+    writeFileSync(modelFile, modelSource(2), 'utf8');
+    const degradedCheck = runCli(['check'], dir);
+    assert.equal(degradedCheck.status, 1);
+
+    const writeBounded = runCli(['check', '--write'], dir);
+    assert.equal(writeBounded.status, 0, writeBounded.stderr);
+    const parsedBounded = JSON.parse(readFileSync(lockFile, 'utf8')) as {
+      readonly verdict?: unknown;
+    };
+    assert.equal(parsedBounded.verdict, 'verified_within_bound');
+    assert.equal(runCli(['check'], dir).status, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
