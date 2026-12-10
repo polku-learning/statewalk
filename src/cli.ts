@@ -24,9 +24,8 @@ function withDeterministicClockAndRng<T>(fn: () => T): T {
   const cryptoObj = typeof g['crypto'] === 'object' && g['crypto'] !== null ? (g['crypto'] as Record<string, unknown>) : null;
 
   const GuardedDate: DateConstructor = new Proxy(OrigDate, {
-    apply(_target, _thisArg, args: readonly unknown[]): string {
-      if (args.length === 0) throw new NonDeterministicError('Non-deterministic API "Date()" is forbidden during model exploration');
-      return Reflect.apply(OrigDate, undefined, args) as string;
+    apply(): never {
+      throw new NonDeterministicError('Non-deterministic API "Date()" is forbidden during model exploration');
     },
     construct(target, args: readonly unknown[], newTarget): Date {
       if (args.length === 0) throw new NonDeterministicError('Non-deterministic API "new Date()" is forbidden during model exploration');

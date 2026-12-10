@@ -724,6 +724,8 @@ test('CLI statewalk check rejects ambient clock and RNG calls including coarse c
     const cases: readonly { readonly name: string; readonly stmt: string }[] = [
       { name: 'date-now', stmt: 'void Date.now();' },
       { name: 'new-date', stmt: 'void new Date().getTime();' },
+      { name: 'date-call-number', stmt: 'void (Date as unknown as (v: number) => string)(0);' },
+      { name: 'date-call-string', stmt: 'void (Date as unknown as (v: string) => string)("2025-01-01");' },
       { name: 'coarse-clock', stmt: 'void Math.floor(Date.now() / 60_000);' },
       { name: 'math-random', stmt: 'void Math.random();' },
       { name: 'crypto-uuid', stmt: 'void crypto.randomUUID();' },
@@ -760,11 +762,37 @@ test('CLI statewalk check rejects ambient clock and RNG calls including coarse c
       assert.equal(res.status, 1, `${c.name}: expected exit 1, got ${res.status}`);
       assert.match(res.stderr, /\[determinism\]/, `${c.name}: expected [determinism] in stderr`);
     }
+
+    const fixedDateModel = join(dir, 'fixed-date.model.ts');
+    writeFileSync(
+      fixedDateModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0, iso: "" }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n), iso: new Date(0).toISOString() }),',
+        '    },',
+        '  },',
+        '  invariants: { bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: { jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] } },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const fixedDateRes = runCli(['check', fixedDateModel, '--write'], dir);
+    assert.equal(fixedDateRes.status, 0, fixedDateRes.stderr);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
 
 test('CLI lockfile detects verified to verified_within_bound degradation and sorts mixed-case keys identically across locales', () => {
   const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
