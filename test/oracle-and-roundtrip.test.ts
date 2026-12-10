@@ -3,6 +3,7 @@ import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
 import type { ActionSpec, Model, ModelSpec, PropertyViolation } from '../dist/index.js';
 import { buildConfigSecretCache, buildCoverageGrant, buildQueueOnceAck } from './fixtures/reference-models.ts';
+import * as oracleSub from './fixtures/oracle-subjects.ts';
 
 type OracleViolation = { readonly property: string; readonly kind: 'invariant' | 'step' | 'reachable' | 'deadlock'; readonly minLen: number };
 type OracleResult = {
@@ -122,36 +123,36 @@ function makeOracleSuite(): readonly OracleCase[] {
     {
       name: '4-state clean cycle',
       build: () => {
-        const sub = uses({ step: (n: number) => (n + 1) % 4 });
+        const sub = uses(oracleSub);
         return {
           subjects: { sub },
           init: [{ s: 0 }],
           actions: {
             advance: {
               when: (w) => w.s < 3,
-              next: (w) => ({ s: sub.step(w.s) }),
+              next: (w) => ({ s: sub.stepMod4(w.s) }),
             },
             wrap: {
               when: (w) => w.s === 3,
-              next: (w) => ({ s: sub.step(w.s) }),
+              next: (w) => ({ s: sub.stepMod4(w.s) }),
             },
           },
           invariants: { inRange: { claim: 's in 0..3', holds: (w) => w.s >= 0 && w.s <= 3 } },
           faults: {
-            overflow: { swap: { 'sub.step': (n: number) => n + 10 }, breaks: ['inRange'] },
+            overflow: { swap: { 'sub.stepMod4': (n: number) => n + 10 }, breaks: ['inRange'] },
           },
         };
       },
       faultCheck: {
         faultName: 'overflow',
         oracleFaultSpec: () => {
-          const sub = uses({ step: (n: number) => n + 10 });
+          const sub = uses(oracleSub);
           return {
             subjects: { sub },
             init: [{ s: 0 }],
             actions: {
-              advance: { when: (w) => w.s < 3, next: (w) => ({ s: sub.step(w.s) }) },
-              wrap: { when: (w) => w.s === 3, next: (w) => ({ s: sub.step(w.s) }) },
+              advance: { when: (w) => w.s < 3, next: (w) => ({ s: sub.stepPlus10(w.s) }) },
+              wrap: { when: (w) => w.s === 3, next: (w) => ({ s: sub.stepPlus10(w.s) }) },
             },
             invariants: { inRange: { claim: 's in 0..3', holds: (w) => w.s >= 0 && w.s <= 3 } },
             faults: {},
@@ -162,7 +163,7 @@ function makeOracleSuite(): readonly OracleCase[] {
     {
       name: '5-state DAG with terminal',
       build: () => {
-        const sub = uses({ inc: (n: number, d: number) => n + d });
+        const sub = uses(oracleSub);
         return {
           subjects: { sub },
           init: [{ s: 0 }],
@@ -184,7 +185,7 @@ function makeOracleSuite(): readonly OracleCase[] {
     {
       name: 'non-terminal deadlock sink',
       build: () => {
-        const sub = uses({ inc: (n: number) => n + 1 });
+        const sub = uses(oracleSub);
         return {
           subjects: { sub },
           init: [{ s: 0 }],
@@ -202,12 +203,12 @@ function makeOracleSuite(): readonly OracleCase[] {
     {
       name: 'unreachable cycle component',
       build: () => {
-        const sub = uses({ next: (n: number) => n + 1 });
+        const sub = uses(oracleSub);
         return {
           subjects: { sub },
           init: [{ s: 0 }],
           actions: {
-            goGood: { when: (w) => w.s === 0, next: (w) => ({ s: sub.next(w.s) }) },
+            goGood: { when: (w) => w.s === 0, next: (w) => ({ s: sub.inc(w.s) }) },
             goTrap: { when: (w) => w.s === 0, next: () => ({ s: 2 }) },
             spinA: { when: (w) => w.s === 2, next: () => ({ s: 3 }) },
             spinB: { when: (w) => w.s === 3, next: () => ({ s: 2 }) },
@@ -222,7 +223,7 @@ function makeOracleSuite(): readonly OracleCase[] {
     {
       name: 'clean bound truncation yields verified_within_bound',
       build: () => {
-        const sub = uses({ inc: (n: number) => n + 1 });
+        const sub = uses(oracleSub);
         return {
           subjects: { sub },
           init: [{ s: 0 }],
@@ -240,7 +241,7 @@ function makeOracleSuite(): readonly OracleCase[] {
     {
       name: 'bound truncation with stuck branch fails reachable',
       build: () => {
-        const sub = uses({ inc: (n: number) => n + 1 });
+        const sub = uses(oracleSub);
         return {
           subjects: { sub },
           init: [{ s: 0 }],
@@ -259,12 +260,12 @@ function makeOracleSuite(): readonly OracleCase[] {
     {
       name: 'diamond graph finds exact shortest counterexample length',
       build: () => {
-        const sub = uses({ hop: (n: number) => n + 1 });
+        const sub = uses(oracleSub);
         return {
           subjects: { sub },
           init: [{ s: 0 }],
           actions: {
-            slowPath: { when: (w) => w.s === 0 || w.s === 1 || w.s === 2 || w.s === 3, next: (w) => ({ s: sub.hop(w.s) }) },
+            slowPath: { when: (w) => w.s === 0 || w.s === 1 || w.s === 2 || w.s === 3, next: (w) => ({ s: sub.inc(w.s) }) },
             fastBranch: { when: (w) => w.s === 0, next: () => ({ s: 10 }) },
             fastFail: { when: (w) => w.s === 10, next: () => ({ s: 4 }) },
           },
@@ -277,13 +278,13 @@ function makeOracleSuite(): readonly OracleCase[] {
     {
       name: '2-state step invariant violation',
       build: () => {
-        const sub = uses({ jump: (n: number) => n + 3 });
+        const sub = uses(oracleSub);
         return {
           subjects: { sub },
           init: [{ s: 0 }],
           actions: {
             step1: { when: (w) => w.s === 0, next: () => ({ s: 1 }) },
-            bigJump: { when: (w) => w.s === 1, next: (w) => ({ s: sub.jump(w.s) }) },
+            bigJump: { when: (w) => w.s === 1, next: (w) => ({ s: sub.jump3(w.s) }) },
           },
           invariants: { ok: { claim: 's <= 10', holds: (w) => w.s <= 10 } },
           steps: { maxDelta1: { claim: 'delta <= 1', holds: (prev, _st, next) => next.s - prev.s <= 1 } },
@@ -368,4 +369,85 @@ test('check() -> fresh replay() round-trip invariant holds for all oracle and re
   totalChecked += assertAllCounterexamplesRoundTrip('ConfigSecretCache', buildConfigSecretCache);
 
   assert.ok(totalChecked >= 10, `Expected at least 10 counterexamples round-tripped, got ${totalChecked}`);
+});
+
+test('Exhaustive 3-state all-edge-subsets (64 non-terminal + 15 terminal graphs) agree with Floyd-Warshall matrix oracle and replay every counterexample', () => {
+  const directedEdges: readonly [number, number][] = [
+    [0, 1],
+    [0, 2],
+    [1, 0],
+    [1, 2],
+    [2, 0],
+    [2, 1],
+  ];
+
+  const cases: Array<{ readonly mask: number; readonly withTerminal2: boolean }> = [];
+  for (let mask = 1; mask < 64; mask += 1) {
+    cases.push({ mask, withTerminal2: false });
+    if ((mask & (1 << 4)) === 0 && (mask & (1 << 5)) === 0) {
+      cases.push({ mask, withTerminal2: true });
+    }
+  }
+
+  for (const { mask, withTerminal2 } of cases) {
+    const adj: boolean[][] = [
+      [false, false, false],
+      [false, false, false],
+      [false, false, false],
+    ];
+    for (let bit = 0; bit < directedEdges.length; bit += 1) {
+      if ((mask & (1 << bit)) !== 0) {
+        const [u, v] = directedEdges[bit]!;
+        adj[u]![v] = true;
+      }
+    }
+
+    const reach: boolean[][] = [
+      [true, adj[0]![1]!, adj[0]![2]!],
+      [adj[1]![0]!, true, adj[1]![2]!],
+      [adj[2]![0]!, adj[2]![1]!, true],
+    ];
+    for (let k = 0; k < 3; k += 1) {
+      for (let i = 0; i < 3; i += 1) {
+        for (let j = 0; j < 3; j += 1) {
+          if (reach[i]![k] && reach[k]![j]) reach[i]![j] = true;
+        }
+      }
+    }
+
+    const reachableStates = [0, 1, 2].filter((v) => reach[0]![v]);
+    const expectedDeadlock = reachableStates.some((u) => !(withTerminal2 && u === 2) && ![0, 1, 2].some((v) => adj[u]![v]));
+    const expectedReach2Violation = reachableStates.some((u) => !reach[u]![2]);
+
+    const makeGraphModel = (): Model<S> => {
+      const sub = uses(oracleSub);
+      return model<S>({
+        subjects: { sub },
+        init: [{ s: 0 }],
+        actions: {
+          move: {
+            params: (w) => [0, 1, 2].filter((v) => adj[w.s]![v]),
+            next: (_w, dst: number) => ({ s: sub.identity(dst) }),
+          },
+        },
+        invariants: { inBounds: { claim: 's in 0..2', holds: (w) => w.s >= 0 && w.s <= 2 } },
+        reachable: { canReach2: { claim: 'can always reach 2', goal: (w) => w.s === 2 } },
+        ...(withTerminal2 ? { terminal: (w: S) => w.s === 2 } : {}),
+        faults: {},
+      });
+    };
+
+    const res = check(makeGraphModel());
+    const tag = `mask=${mask},terminal=${String(withTerminal2)}`;
+    assert.equal(res.states, reachableStates.length, `${tag}: state count mismatch`);
+    const violSet = new Set(res.violations.map((v) => v.property));
+    assert.equal(violSet.has('deadlock'), expectedDeadlock, `${tag}: deadlock mismatch`);
+    assert.equal(violSet.has('canReach2'), expectedReach2Violation, `${tag}: reachable mismatch`);
+
+    for (const v of res.violations) {
+      const replayed = replay(makeGraphModel(), v.trace);
+      assert.equal(replayed.status, 'violated', `${tag} [${v.property}]: replay status`);
+      assert.ok(replayed.violated.includes(v.property), `${tag} [${v.property}]: replay violated`);
+    }
+  }
 });

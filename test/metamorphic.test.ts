@@ -7,6 +7,9 @@ import {
   buildCoverageGrantSpec,
   buildQueueOnceAckSpec,
 } from './fixtures/reference-models.ts';
+import * as constantCacheProd from './fixtures/constant-cache-prod.ts';
+import * as constantGrantProd from './fixtures/constant-grant-prod.ts';
+import * as constantQueueProd from './fixtures/constant-queue-prod.ts';
 
 type AnyWorld = Record<string, unknown>;
 
@@ -21,26 +24,19 @@ const REFERENCE_TARGETS: readonly ReferenceTarget[] = [
     name: 'QueueOnceAck',
     buildClean: () => buildQueueOnceAckSpec() as unknown as ModelSpec<AnyWorld>,
     buildConstantSubject: () =>
-      buildQueueOnceAckSpec({
-        onResult: () => [{ type: 'ack' }],
-      }) as unknown as ModelSpec<AnyWorld>,
+      buildQueueOnceAckSpec(constantQueueProd) as unknown as ModelSpec<AnyWorld>,
   },
   {
     name: 'CoverageGrant',
     buildClean: () => buildCoverageGrantSpec() as unknown as ModelSpec<AnyWorld>,
     buildConstantSubject: () =>
-      buildCoverageGrantSpec({
-        canApply: () => true,
-        applyGrant: () => 0,
-      }) as unknown as ModelSpec<AnyWorld>,
+      buildCoverageGrantSpec(constantGrantProd) as unknown as ModelSpec<AnyWorld>,
   },
   {
     name: 'ConfigSecretCache',
     buildClean: () => buildConfigSecretCacheSpec() as unknown as ModelSpec<AnyWorld>,
     buildConstantSubject: () =>
-      buildConfigSecretCacheSpec({
-        nextCacheOnError: () => 'resolved_err',
-      }) as unknown as ModelSpec<AnyWorld>,
+      buildConfigSecretCacheSpec(constantCacheProd) as unknown as ModelSpec<AnyWorld>,
   },
 ];
 
@@ -232,6 +228,76 @@ const CORRUPTIONS: readonly Corruption[] = [
     },
     expectedVerdicts: ['invalid_model'],
   },
+  {
+    name: 'Date.now() clock read in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          void Date.now();
+          return next;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'new Date().getTime() clock read in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          void new Date().getTime();
+          return next;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'Math.floor(Date.now() / 60000) coarse clock read in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          void Math.floor(Date.now() / 60_000);
+          return next;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'Math.random() read in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          void Math.random();
+          return next;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'crypto.randomUUID() read in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          void crypto.randomUUID();
+          return next;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
 ];
 
 test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 3 reference models', () => {
@@ -245,10 +311,14 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         corruption.expectedVerdicts.includes(mutated.verdict as 'counterexample' | 'invalid_model'),
         `${target.name} + "${corruption.name}": expected ${corruption.expectedVerdicts.join('|')}, got "${mutated.verdict}"`,
       );
-      if (corruption.name === 'shared mutable order-dependent state') {
+      if (
+        corruption.name === 'shared mutable order-dependent state' ||
+        corruption.name.includes('Date') ||
+        corruption.name.includes('random')
+      ) {
         assert.ok(
           mutated.failures.some((f) => f.kind === 'determinism'),
-          `${target.name}: order-dependent shared state must trigger determinism failure`,
+          `${target.name} + "${corruption.name}": must trigger determinism failure`,
         );
       }
       if (corruption.name === 'array-nested constant ghost field' || corruption.name === 'nested constant ghost field') {

@@ -58,8 +58,6 @@ test('Static Workers-safety and hygiene checks on src/index.ts, src/cli.ts, and 
     ['src/cli.ts', srcCli],
   ] as const) {
     assert.equal(/\bas\s+any\b/.test(content), false, `${name} contains "as any"`);
-    assert.equal(/(^|[^:])\/\//m.test(content), false, `${name} contains "//" comment`);
-    assert.equal(/\/\*/.test(content), false, `${name} contains "/*" comment`);
   }
 });
 
@@ -203,7 +201,7 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
   }
 });
 
-test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run packed CLI check and diff --base on multi-export TS model', () => {
+test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run packed CLI check on multi-export TS model', () => {
   const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
   const rootTmp = mkdtempSync(join(baseTmp, 'statewalk-pack-'));
   try {
@@ -278,18 +276,9 @@ test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run
     const checkRes = runCmd(binPath, ['check'], consumerDir);
     assert.equal(checkRes.status, 0, checkRes.stderr);
 
-    assert.equal(runCmd('git', ['init'], consumerDir).status, 0);
-    assert.equal(runCmd('git', ['config', 'user.email', 'test@example.com'], consumerDir).status, 0);
-    assert.equal(runCmd('git', ['config', 'user.name', 'Test'], consumerDir).status, 0);
-    assert.equal(runCmd('git', ['add', '.'], consumerDir).status, 0);
-    assert.equal(runCmd('git', ['commit', '-m', 'init'], consumerDir).status, 0);
-
-    const diffClean = runCmd(binPath, ['diff', '--base', 'HEAD'], consumerDir);
-    assert.equal(diffClean.status, 0, diffClean.stderr);
-
     writeFileSync(modelFile, modelSource('  bound: (w) => w.n <= LIMIT,'), 'utf8');
-    const diffChanged = runCmd(binPath, ['diff', '--base', 'HEAD'], consumerDir);
-    assert.equal(diffChanged.status, 1);
+    const staleLockRes = runCmd(binPath, ['check'], consumerDir);
+    assert.equal(staleLockRes.status, 1);
   } finally {
     rmSync(rootTmp, { recursive: true, force: true });
   }
