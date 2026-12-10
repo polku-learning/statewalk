@@ -229,6 +229,20 @@ const CORRUPTIONS: readonly Corruption[] = [
     expectedVerdicts: ['invalid_model'],
   },
   {
+    name: 'Date(0) non-constructor clock read in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          void (Date as unknown as (value: number) => string)(0);
+          return next;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
     name: 'Date.now() clock read in next',
     apply: (t) => {
       const base = t.buildClean();

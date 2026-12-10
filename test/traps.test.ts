@@ -3,6 +3,121 @@ import test from 'node:test';
 import { check, isModel, model, replay, uses } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
 
+test('Scoped clock/RNG guards reject non-constructor Date(arg), allow deterministic new Date(0), and preserve exact global descriptors across check() and replay()', () => {
+  const guardedTargets: ReadonlyArray<readonly [string, Record<string, unknown>, string]> = [
+    ['globalThis.Date', globalThis as Record<string, unknown>, 'Date'],
+    ['Date.now', Date as unknown as Record<string, unknown>, 'now'],
+    ['Math.random', Math as unknown as Record<string, unknown>, 'random'],
+    ['performance.now', globalThis.performance as unknown as Record<string, unknown>, 'now'],
+    ['crypto.randomUUID', globalThis.crypto as unknown as Record<string, unknown>, 'randomUUID'],
+    ['crypto.getRandomValues', globalThis.crypto as unknown as Record<string, unknown>, 'getRandomValues'],
+  ];
+
+  const snapshot = (): ReadonlyArray<{
+    readonly label: string;
+    readonly hasOwn: boolean;
+    readonly descriptor: PropertyDescriptor | undefined;
+  }> =>
+    guardedTargets.map(([label, obj, key]) => ({
+      label,
+      hasOwn: Object.hasOwn(obj, key),
+      descriptor: Object.getOwnPropertyDescriptor(obj, key),
+    }));
+
+  const before = snapshot();
+  assert.equal(Object.hasOwn(globalThis.crypto, 'randomUUID'), false);
+  assert.equal(Object.hasOwn(globalThis.crypto, 'getRandomValues'), false);
+  assert.equal(Object.hasOwn(globalThis.performance, 'now'), false);
+
+  const assertDescriptorsUnchanged = (phase: string): void => {
+    const after = snapshot();
+    for (let i = 0; i < before.length; i += 1) {
+      const b = before[i]!;
+      const a = after[i]!;
+      assert.equal(a.hasOwn, b.hasOwn, `${phase}: Object.hasOwn changed for ${b.label}`);
+      assert.deepEqual(a.descriptor, b.descriptor, `${phase}: descriptor changed for ${b.label}`);
+    }
+  };
+
+  const prod = uses(counterProd);
+
+  const mDeterministicDate = model({
+    subjects: { counter: prod },
+    init: [{ n: 0, iso: '' }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({
+          n: prod.inc(w.n),
+          iso: new Date(0).toISOString(),
+        }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+
+  const cleanRes = check(mDeterministicDate);
+  assert.equal(cleanRes.verdict, 'verified', JSON.stringify(cleanRes.failures, null, 2));
+  assertDescriptorsUnchanged('check(clean)');
+
+  for (const arg of [0, '2025-01-01'] as const) {
+    const mBadDateCall = model({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          when: (w) => w.n < 1,
+          next: (w) => {
+            void (Date as unknown as (value: unknown) => string)(arg);
+            return { n: prod.inc(w.n) };
+          },
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+      terminal: (w) => w.n === 1,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    });
+    const badRes = check(mBadDateCall);
+    assert.equal(badRes.verdict, 'invalid_model');
+    assert.ok(badRes.failures.some((f) => f.kind === 'determinism'));
+    assertDescriptorsUnchanged(`check(Date(${JSON.stringify(arg)}))`);
+  }
+
+  const mThrow = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      boom: {
+        when: (w) => w.n === 0,
+        next: () => {
+          throw new Error('forced failure');
+        },
+      },
+    },
+    invariants: { ok: { claim: 'ok', holds: () => true } },
+    faults: {},
+  });
+  const throwCheck = check(mThrow);
+  assert.equal(throwCheck.verdict, 'invalid_model');
+  assertDescriptorsUnchanged('check(throw)');
+
+  const replayOk = replay(mDeterministicDate, {
+    init: { n: 0, iso: '' },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(replayOk.status, 'ok');
+  assertDescriptorsUnchanged('replay(ok)');
+
+  const replayErr = replay(mThrow, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'boom' }],
+  });
+  assert.equal(replayErr.status, 'error');
+  assertDescriptorsUnchanged('replay(error)');
+});
+
 test('Pre-exploration invalidity returns invalid_model immediately with 0 explored states and no fake deadlock', () => {
   const prod = uses(counterProd);
 

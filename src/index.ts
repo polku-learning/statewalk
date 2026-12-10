@@ -397,9 +397,8 @@ function withDeterministicClockAndRng<T>(fn: () => T): T {
   const origGetRandomValues = cryptoObj !== null && typeof cryptoObj['getRandomValues'] === 'function' ? cryptoObj['getRandomValues'] : null;
 
   const GuardedDate: DateConstructor = new Proxy(OrigDate, {
-    apply(_target, _thisArg, args: readonly unknown[]): string {
-      if (args.length === 0) throw new NonDeterministicError('Date()');
-      return Reflect.apply(OrigDate, undefined, args) as string;
+    apply(): never {
+      throw new NonDeterministicError('Date()');
     },
     construct(target, args: readonly unknown[], newTarget): Date {
       if (args.length === 0) throw new NonDeterministicError('new Date()');
@@ -420,7 +419,17 @@ function withDeterministicClockAndRng<T>(fn: () => T): T {
     const desc = Object.getOwnPropertyDescriptor(obj, key);
     if (desc !== undefined && !desc.configurable && !desc.writable) return;
     try {
-      if (desc !== undefined && !desc.writable && desc.configurable) {
+      if (desc === undefined) {
+        Object.defineProperty(obj, key, {
+          value: replacement,
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        });
+        restoreFns.push(() => {
+          delete obj[key];
+        });
+      } else if (desc.configurable) {
         Object.defineProperty(obj, key, {
           value: replacement,
           configurable: true,
