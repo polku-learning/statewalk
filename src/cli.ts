@@ -24,8 +24,12 @@ type LockSummary = {
 };
 
 function installTsResolveHooks(): void {
+  const selfIndexUrl = new URL('./index.js', import.meta.url).href;
   registerHooks({
     resolve(specifier, context, nextResolve) {
+      if (specifier === 'statewalk') {
+        return { url: selfIndexUrl, shortCircuit: true };
+      }
       try {
         return nextResolve(specifier, context);
       } catch (err) {
