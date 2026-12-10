@@ -414,8 +414,14 @@ function formatStateDiff(prev: unknown, next: unknown): string {
   return canonicalKey(prev) === canonicalKey(next) ? '(no state change)' : JSON.stringify(next);
 }
 
+function modelWithoutReachable(m: Model<JsonValue>): Model<JsonValue> {
+  if (m.spec.reachable === undefined) return m;
+  const { reachable: _ignored, ...specWithoutReachable } = m.spec;
+  return { spec: specWithoutReachable };
+}
+
 function formatTrace(m: Model<JsonValue>, trace: Trace): string {
-  const replayed = replay(m, trace);
+  const replayed = replay(modelWithoutReachable(m), trace);
   const lines: string[] = [];
   if (trace.fault !== undefined) {
     lines.push(`  fault: ${trace.fault}`);
