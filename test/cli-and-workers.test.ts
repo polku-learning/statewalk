@@ -276,6 +276,22 @@ test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run
     const checkRes = runCmd(binPath, ['check'], consumerDir);
     assert.equal(checkRes.status, 0, checkRes.stderr);
 
+    const subPkgDir = join(consumerDir, 'packages', 'sub');
+    mkdirSync(subPkgDir, { recursive: true });
+    writeFileSync(
+      join(subPkgDir, 'package.json'),
+      JSON.stringify({ name: 'sub-pkg', private: true, type: 'module' }, null, 2) + '\n',
+      'utf8',
+    );
+    const subInstall = runCmd('npm', ['install', '--no-audit', '--no-fund', tgzPath], subPkgDir);
+    assert.equal(subInstall.status, 0, subInstall.stderr);
+    writeFileSync(join(subPkgDir, 'prod.ts'), ['export function inc(n: number): number {', '  return n + 1;', '}', ''].join('\n'), 'utf8');
+    writeFileSync(join(subPkgDir, 'sub.model.ts'), modelSource(''), 'utf8');
+    const monorepoWrite = runCmd(binPath, ['check', '--write'], consumerDir);
+    assert.equal(monorepoWrite.status, 0, monorepoWrite.stderr);
+    const monorepoCheck = runCmd(binPath, ['check'], consumerDir);
+    assert.equal(monorepoCheck.status, 0, monorepoCheck.stderr);
+
     writeFileSync(modelFile, modelSource('  bound: (w) => w.n <= LIMIT,'), 'utf8');
     const staleLockRes = runCmd(binPath, ['check'], consumerDir);
     assert.equal(staleLockRes.status, 1);
