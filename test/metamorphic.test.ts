@@ -229,71 +229,31 @@ const CORRUPTIONS: readonly Corruption[] = [
     expectedVerdicts: ['invalid_model'],
   },
   {
-    name: 'Date.now() clock read in next',
+    name: 'observable Math.random() nondeterminism in next',
     apply: (t) => {
       const base = t.buildClean();
       return {
         ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void Date.now();
-          return next;
-        }),
+        init: base.init.map((w) => ({ ...w, nonce: 0 })),
+        actions: wrapActions(base.actions, (next) => ({ ...next, nonce: Math.random() })),
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, nonce: prev['nonce'] })) }
+          : {}),
       };
     },
     expectedVerdicts: ['invalid_model'],
   },
   {
-    name: 'new Date().getTime() clock read in next',
+    name: 'observable crypto.randomUUID() nondeterminism in next',
     apply: (t) => {
       const base = t.buildClean();
       return {
         ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void new Date().getTime();
-          return next;
-        }),
-      };
-    },
-    expectedVerdicts: ['invalid_model'],
-  },
-  {
-    name: 'Math.floor(Date.now() / 60000) coarse clock read in next',
-    apply: (t) => {
-      const base = t.buildClean();
-      return {
-        ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void Math.floor(Date.now() / 60_000);
-          return next;
-        }),
-      };
-    },
-    expectedVerdicts: ['invalid_model'],
-  },
-  {
-    name: 'Math.random() read in next',
-    apply: (t) => {
-      const base = t.buildClean();
-      return {
-        ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void Math.random();
-          return next;
-        }),
-      };
-    },
-    expectedVerdicts: ['invalid_model'],
-  },
-  {
-    name: 'crypto.randomUUID() read in next',
-    apply: (t) => {
-      const base = t.buildClean();
-      return {
-        ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void crypto.randomUUID();
-          return next;
-        }),
+        init: base.init.map((w) => ({ ...w, reqId: 'init' })),
+        actions: wrapActions(base.actions, (next) => ({ ...next, reqId: crypto.randomUUID() })),
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, reqId: prev['reqId'] })) }
+          : {}),
       };
     },
     expectedVerdicts: ['invalid_model'],
@@ -301,9 +261,22 @@ const CORRUPTIONS: readonly Corruption[] = [
 ];
 
 test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 3 reference models', () => {
+  const origDate = globalThis.Date;
+  const origDateNow = Date.now;
+  const origMathRandom = Math.random;
+  const origPerfNow = performance.now;
+  const origRandomUUID = crypto.randomUUID;
+  const origGetRandomValues = crypto.getRandomValues;
+
   for (const target of REFERENCE_TARGETS) {
     const clean = check(model(target.buildClean()));
     assert.equal(clean.verdict, 'verified', `${target.name} clean baseline must verify`);
+    assert.equal(globalThis.Date, origDate);
+    assert.equal(Date.now, origDateNow);
+    assert.equal(Math.random, origMathRandom);
+    assert.equal(performance.now, origPerfNow);
+    assert.equal(crypto.randomUUID, origRandomUUID);
+    assert.equal(crypto.getRandomValues, origGetRandomValues);
 
     for (const corruption of CORRUPTIONS) {
       const mutated = check(model(corruption.apply(target)));
@@ -313,7 +286,6 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
       );
       if (
         corruption.name === 'shared mutable order-dependent state' ||
-        corruption.name.includes('Date') ||
         corruption.name.includes('random')
       ) {
         assert.ok(

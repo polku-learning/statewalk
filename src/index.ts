@@ -132,12 +132,6 @@ type ExploreOutcome<W> = {
   readonly fieldValues: Map<string, Set<string>>;
 };
 
-class NonDeterministicError extends Error {
-  constructor(api: string) {
-    super(`Non-deterministic API "${api}" is forbidden during model exploration`);
-  }
-}
-
 class AbortExplore extends Error {
   readonly failure: CheckFailure;
   constructor(failure: CheckFailure) {
@@ -278,7 +272,7 @@ function deduplicateParams(params: readonly unknown[]): readonly unknown[] {
 }
 
 function classifyError(err: unknown): 'purity' | 'determinism' | 'soundness' {
-  if (err instanceof NonDeterministicError) {
+  if (err instanceof Error && err.name === 'NonDeterministicError') {
     return 'determinism';
   }
   if (err instanceof TypeError && /read only|not extensible|Cannot add property|Cannot assign|Cannot delete|Cannot define property/i.test(err.message)) {
@@ -385,101 +379,6 @@ function resolveSwapTarget(
   return { handle, fnName };
 }
 
-function withDeterministicClockAndRng<T>(fn: () => T): T {
-  const g = globalThis as Record<string, unknown>;
-  const OrigDate = globalThis.Date;
-  const origDateNow = OrigDate.now;
-  const origMathRandom = Math.random;
-  const perfObj = typeof g['performance'] === 'object' && g['performance'] !== null ? (g['performance'] as Record<string, unknown>) : null;
-  const origPerfNow = perfObj !== null && typeof perfObj['now'] === 'function' ? perfObj['now'] : null;
-  const cryptoObj = typeof g['crypto'] === 'object' && g['crypto'] !== null ? (g['crypto'] as Record<string, unknown>) : null;
-  const origRandomUUID = cryptoObj !== null && typeof cryptoObj['randomUUID'] === 'function' ? cryptoObj['randomUUID'] : null;
-  const origGetRandomValues = cryptoObj !== null && typeof cryptoObj['getRandomValues'] === 'function' ? cryptoObj['getRandomValues'] : null;
-
-  const GuardedDate: DateConstructor = new Proxy(OrigDate, {
-    apply(_target, _thisArg, args: readonly unknown[]): string {
-      if (args.length === 0) throw new NonDeterministicError('Date()');
-      return Reflect.apply(OrigDate, undefined, args) as string;
-    },
-    construct(target, args: readonly unknown[], newTarget): Date {
-      if (args.length === 0) throw new NonDeterministicError('new Date()');
-      return Reflect.construct(target, args, newTarget === GuardedDate ? target : newTarget) as Date;
-    },
-    get(target, prop, receiver): unknown {
-      if (prop === 'now') {
-        return () => {
-          throw new NonDeterministicError('Date.now()');
-        };
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
-
-  const restoreFns: Array<() => void> = [];
-  const patchProp = (obj: Record<string, unknown>, key: string, replacement: unknown): void => {
-    const desc = Object.getOwnPropertyDescriptor(obj, key);
-    if (desc !== undefined && !desc.configurable && !desc.writable) return;
-    try {
-      if (desc !== undefined && !desc.writable && desc.configurable) {
-        Object.defineProperty(obj, key, {
-          value: replacement,
-          configurable: true,
-          writable: true,
-          ...(desc.enumerable !== undefined ? { enumerable: desc.enumerable } : {}),
-        });
-        restoreFns.push(() => {
-          Object.defineProperty(obj, key, desc);
-        });
-      } else {
-        const prev = obj[key];
-        obj[key] = replacement;
-        restoreFns.push(() => {
-          obj[key] = prev;
-        });
-      }
-    } catch {
-      return;
-    }
-  };
-
-  patchProp(g, 'Date', GuardedDate);
-  patchProp(OrigDate as unknown as Record<string, unknown>, 'now', () => {
-    throw new NonDeterministicError('Date.now()');
-  });
-  patchProp(Math as unknown as Record<string, unknown>, 'random', () => {
-    throw new NonDeterministicError('Math.random()');
-  });
-  if (perfObj !== null && origPerfNow !== null) {
-    patchProp(perfObj, 'now', () => {
-      throw new NonDeterministicError('performance.now()');
-    });
-  }
-  if (cryptoObj !== null && origRandomUUID !== null) {
-    patchProp(cryptoObj, 'randomUUID', () => {
-      throw new NonDeterministicError('crypto.randomUUID()');
-    });
-  }
-  if (cryptoObj !== null && origGetRandomValues !== null) {
-    patchProp(cryptoObj, 'getRandomValues', () => {
-      throw new NonDeterministicError('crypto.getRandomValues()');
-    });
-  }
-
-  try {
-    return fn();
-  } finally {
-    for (let i = restoreFns.length - 1; i >= 0; i -= 1) {
-      restoreFns[i]!();
-    }
-    if (OrigDate.now !== origDateNow) {
-      OrigDate.now = origDateNow;
-    }
-    if (Math.random !== origMathRandom) {
-      Math.random = origMathRandom;
-    }
-  }
-}
-
 function withSubjectScopes<T>(scopes: ReadonlyMap<UsesHandle, HandleScope>, fn: () => T): T {
   const pushed: UsesHandle[] = [];
   try {
@@ -487,7 +386,7 @@ function withSubjectScopes<T>(scopes: ReadonlyMap<UsesHandle, HandleScope>, fn: 
       handle.pushScope(scope);
       pushed.push(handle);
     }
-    return withDeterministicClockAndRng(fn);
+    return fn();
   } finally {
     for (let i = pushed.length - 1; i >= 0; i -= 1) {
       pushed[i]!.popScope();

@@ -10,6 +10,136 @@ import type { CheckResult, Model, Trace } from './index.js';
 const DEFAULT_MAX_STATES = 100_000;
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
 
+class NonDeterministicError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonDeterministicError';
+  }
+}
+
+function withDeterministicClockAndRng<T>(fn: () => T): T {
+  const g = globalThis as Record<string, unknown>;
+  const OrigDate = globalThis.Date;
+  const perfObj = typeof g['performance'] === 'object' && g['performance'] !== null ? (g['performance'] as Record<string, unknown>) : null;
+  const cryptoObj = typeof g['crypto'] === 'object' && g['crypto'] !== null ? (g['crypto'] as Record<string, unknown>) : null;
+
+  const GuardedDate: DateConstructor = new Proxy(OrigDate, {
+    apply(_target, _thisArg, args: readonly unknown[]): string {
+      if (args.length === 0) throw new NonDeterministicError('Non-deterministic API "Date()" is forbidden during model exploration');
+      return Reflect.apply(OrigDate, undefined, args) as string;
+    },
+    construct(target, args: readonly unknown[], newTarget): Date {
+      if (args.length === 0) throw new NonDeterministicError('Non-deterministic API "new Date()" is forbidden during model exploration');
+      return Reflect.construct(target, args, newTarget === GuardedDate ? target : newTarget) as Date;
+    },
+    get(target, prop, receiver): unknown {
+      if (prop === 'now') {
+        return () => {
+          throw new NonDeterministicError('Non-deterministic API "Date.now()" is forbidden during model exploration');
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  const restoreFns: Array<() => void> = [];
+  const patchProp = (obj: Record<string, unknown>, key: string, replacement: unknown, label: string): void => {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (desc !== undefined) {
+      if (desc.configurable) {
+        Object.defineProperty(obj, key, {
+          value: replacement,
+          configurable: true,
+          writable: true,
+          ...(desc.enumerable !== undefined ? { enumerable: desc.enumerable } : {}),
+        });
+        restoreFns.push(() => {
+          Object.defineProperty(obj, key, desc);
+        });
+      } else if (desc.writable === true) {
+        const prev = obj[key];
+        obj[key] = replacement;
+        if (obj[key] !== replacement) {
+          throw new NonDeterministicError(`Cannot guard "${label}": property assignment did not take effect`);
+        }
+        restoreFns.push(() => {
+          obj[key] = prev;
+        });
+      } else {
+        throw new NonDeterministicError(`Cannot guard "${label}": descriptor is non-configurable and non-writable`);
+      }
+      return;
+    }
+    if (!Object.isExtensible(obj)) {
+      throw new NonDeterministicError(`Cannot guard "${label}": host object is not extensible`);
+    }
+    Object.defineProperty(obj, key, {
+      value: replacement,
+      configurable: true,
+      writable: true,
+      enumerable: true,
+    });
+    restoreFns.push(() => {
+      delete obj[key];
+    });
+  };
+
+  try {
+    patchProp(g, 'Date', GuardedDate, 'globalThis.Date');
+    patchProp(
+      OrigDate as unknown as Record<string, unknown>,
+      'now',
+      () => {
+        throw new NonDeterministicError('Non-deterministic API "Date.now()" is forbidden during model exploration');
+      },
+      'Date.now',
+    );
+    patchProp(
+      Math as unknown as Record<string, unknown>,
+      'random',
+      () => {
+        throw new NonDeterministicError('Non-deterministic API "Math.random()" is forbidden during model exploration');
+      },
+      'Math.random',
+    );
+    if (perfObj !== null && typeof perfObj['now'] === 'function') {
+      patchProp(
+        perfObj,
+        'now',
+        () => {
+          throw new NonDeterministicError('Non-deterministic API "performance.now()" is forbidden during model exploration');
+        },
+        'performance.now',
+      );
+    }
+    if (cryptoObj !== null && typeof cryptoObj['randomUUID'] === 'function') {
+      patchProp(
+        cryptoObj,
+        'randomUUID',
+        () => {
+          throw new NonDeterministicError('Non-deterministic API "crypto.randomUUID()" is forbidden during model exploration');
+        },
+        'crypto.randomUUID',
+      );
+    }
+    if (cryptoObj !== null && typeof cryptoObj['getRandomValues'] === 'function') {
+      patchProp(
+        cryptoObj,
+        'getRandomValues',
+        () => {
+          throw new NonDeterministicError('Non-deterministic API "crypto.getRandomValues()" is forbidden during model exploration');
+        },
+        'crypto.getRandomValues',
+      );
+    }
+    return fn();
+  } finally {
+    for (let i = restoreFns.length - 1; i >= 0; i -= 1) {
+      restoreFns[i]!();
+    }
+  }
+}
+
 type LockSummary = {
   readonly subjects: Readonly<Record<string, readonly string[]>>;
   readonly actions: readonly string[];
@@ -246,7 +376,18 @@ async function main(): Promise<void> {
     }
 
     const foundModel = Array.from(foundModels)[0]!;
-    const result = check(foundModel);
+    let result: CheckResult<unknown>;
+    try {
+      result = withDeterministicClockAndRng(() => check(foundModel));
+    } catch (err) {
+      if (err instanceof NonDeterministicError) {
+        hasCheckFailure = true;
+        stderr.write(`FAIL ${relPath} (invalid_model)\n`);
+        stderr.write(`- [determinism] ${err.message}\n`);
+        continue;
+      }
+      throw err;
+    }
     if (result.verdict === 'counterexample' || result.verdict === 'invalid_model') {
       hasCheckFailure = true;
       stderr.write(`FAIL ${relPath} (${result.verdict})\n`);
