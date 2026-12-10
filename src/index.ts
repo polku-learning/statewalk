@@ -299,7 +299,7 @@ function expectBool(value: unknown, label: string): boolean {
 }
 
 function makeStep(kind: 'action' | 'environment', action: string, hasParam: boolean, param: unknown): TraceStep {
-  return hasParam ? { action, kind, param: param as JsonValue } : { action, kind };
+  return Object.freeze(hasParam ? { action, kind, param: param as JsonValue } : { action, kind });
 }
 
 function buildTrace<W>(nodes: readonly GraphNode<W>[], targetId: number, extraStep?: TraceStep, faultName?: string): Trace<W> {
@@ -1209,8 +1209,9 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: next state violates bound()` };
         }
         if (spec.steps !== undefined) {
+          const stepInfo = makeStep(step.kind, step.action, actionSpec.params !== undefined, param);
           for (const stepName of Object.keys(spec.steps)) {
-            if (!expectBool(spec.steps[stepName]!.holds(current, step, next), `Step invariant "${stepName}"`)) {
+            if (!expectBool(spec.steps[stepName]!.holds(current, stepInfo, next), `Step invariant "${stepName}"`)) {
               violated.add(stepName);
             }
           }

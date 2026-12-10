@@ -240,3 +240,115 @@ test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ saf
   assert.equal(isModel(mProto), true);
   assert.equal(isModel(duckFake), false);
 });
+
+test('StepInfo and nested step.param are frozen in both check() and replay(), and replay() strips extra step properties', () => {
+  const prod = uses(counterProd);
+
+  const mMutateAction = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    steps: {
+      corruptAction: {
+        claim: 'step.action cannot be mutated',
+        holds: (_prev, step) => {
+          (step as { action: string }).action = 'CORRUPTED';
+          return true;
+        },
+      },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {},
+  });
+
+  const checkMutateAction = check(mMutateAction);
+  assert.equal(checkMutateAction.verdict, 'invalid_model');
+  assert.ok(checkMutateAction.failures.some((f) => f.kind === 'purity'));
+
+  const callerActionStep = { kind: 'action' as const, action: 'step' };
+  const replayMutateAction = replay(mMutateAction, {
+    init: { n: 0 },
+    steps: [callerActionStep],
+  });
+  assert.equal(replayMutateAction.status, 'error');
+  assert.equal(callerActionStep.action, 'step');
+
+  const mMutateParam = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      add: {
+        params: () => [{ nested: { d: 1 } }, { nested: { d: 2 } }],
+        when: (w) => w.n === 0,
+        next: (w, p) => {
+          const param = p as { readonly nested: { readonly d: number } };
+          return { n: prod.inc(w.n) + param.nested.d };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 3', holds: (w) => w.n <= 3 } },
+    steps: {
+      corruptParam: {
+        claim: 'nested step.param cannot be mutated',
+        holds: (_prev, step) => {
+          (step.param as { nested: { d: number } }).nested.d = 999;
+          return true;
+        },
+      },
+    },
+    terminal: (w) => w.n > 0,
+    faults: {},
+  });
+
+  const checkMutateParam = check(mMutateParam);
+  assert.equal(checkMutateParam.verdict, 'invalid_model');
+  assert.ok(checkMutateParam.failures.some((f) => f.kind === 'purity'));
+
+  const callerParam = { nested: { d: 1 } };
+  const callerParamStep = { kind: 'action' as const, action: 'add', param: callerParam };
+  const replayMutateParam = replay(mMutateParam, {
+    init: { n: 0 },
+    steps: [callerParamStep],
+  });
+  assert.equal(replayMutateParam.status, 'error');
+  assert.equal(callerParam.nested.d, 1);
+
+  const mCleanStep = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    steps: {
+      cleanShape: {
+        claim: 'step is frozen, omits param when parameterless, and has no extra keys',
+        holds: (_prev, step) =>
+          Object.isFrozen(step) &&
+          !('param' in step) &&
+          !('extra' in step) &&
+          step.action === 'step' &&
+          step.kind === 'action',
+      },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] },
+    },
+  });
+
+  const replayClean = replay(mCleanStep, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step', extra: 'shouldBeStripped' } as { kind: 'action'; action: string }],
+  });
+  assert.equal(replayClean.status, 'ok');
+});
