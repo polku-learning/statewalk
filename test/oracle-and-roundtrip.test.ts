@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
-import type { ActionSpec, Model, ModelSpec, PropertyViolation } from '../dist/index.js';
+import type { ActionSpec, Model, ModelSpec, PropertyViolation, Trace } from '../dist/index.js';
 import { buildConfigSecretCache, buildCoverageGrant, buildQueueOnceAck } from './fixtures/reference-models.ts';
 import * as oracleSub from './fixtures/oracle-subjects.ts';
 
@@ -342,17 +342,19 @@ function assertAllCounterexamplesRoundTrip<W>(label: string, makeFresh: () => Mo
   }
 
   for (const v of allViolations) {
-    const freshModel = makeFresh();
-    const replayed = replay(freshModel, v.trace);
-    assert.equal(
-      replayed.status,
-      'violated',
-      `${label} [${v.property}]: expected status "violated", got ${JSON.stringify(replayed)}`,
-    );
-    assert.ok(
-      replayed.violated.includes(v.property),
-      `${label} [${v.property}]: replayed.violated=${JSON.stringify(replayed.violated)} missing ${v.property}`,
-    );
+    for (const trace of [v.trace, JSON.parse(JSON.stringify(v.trace)) as Trace<W>]) {
+      const freshModel = makeFresh();
+      const replayed = replay(freshModel, trace);
+      assert.equal(
+        replayed.status,
+        'violated',
+        `${label} [${v.property}]: expected status "violated", got ${JSON.stringify(replayed)}`,
+      );
+      assert.ok(
+        replayed.violated.includes(v.property),
+        `${label} [${v.property}]: replayed.violated=${JSON.stringify(replayed.violated)} missing ${v.property}`,
+      );
+    }
   }
   return allViolations.length;
 }

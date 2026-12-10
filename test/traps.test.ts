@@ -151,6 +151,91 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
   });
   assert.equal(rPreserved.status, 'violated');
   assert.ok(rPreserved.violated.includes('bounded'));
+
+  const mWithEnv = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    environment: {
+      tick: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: w.n }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+
+  for (const protoKey of ['toString', 'constructor', 'valueOf', '__proto__']) {
+    const rFault = replay(mWithEnv, { init: { n: 0 }, steps: [], fault: protoKey });
+    assert.equal(rFault.status, 'error');
+    assert.match(rFault.error, /Unknown fault/);
+    const rAction = replay(mWithEnv, { init: { n: 0 }, steps: [{ kind: 'action', action: protoKey }] });
+    assert.equal(rAction.status, 'error');
+    assert.match(rAction.error, /unknown action/);
+    const rEnv = replay(mWithEnv, { init: { n: 0 }, steps: [{ kind: 'environment', action: protoKey }] });
+    assert.equal(rEnv.status, 'error');
+    assert.match(rEnv.error, /unknown environment/);
+  }
+
+  for (const badKind of ['bogus', '', '__proto__']) {
+    const rBadKind = replay(mWithEnv, {
+      init: { n: 0 },
+      steps: [{ kind: badKind as unknown as 'action', action: 'tick' }],
+    });
+    assert.equal(rBadKind.status, 'error');
+    assert.match(rBadKind.error, /invalid step kind/);
+  }
+
+  const mNegZero = model<{ readonly n: number; readonly arr: readonly number[]; readonly nested: { readonly v: number } }>({
+    subjects: { counter: prod },
+    init: [{ n: -0, arr: [-0], nested: { v: -0 } }],
+    actions: {
+      step: {
+        params: () => [-0, 1],
+        when: (w) => w.n < 1,
+        next: (w, delta: number) =>
+          Object.is(delta, -0)
+            ? { n: 99, arr: [99], nested: { v: 99 } }
+            : delta === 0
+              ? { n: -0, arr: [-0], nested: { v: -0 } }
+              : { n: prod.inc(w.n), arr: [1], nested: { v: 1 } },
+      },
+    },
+    invariants: {
+      noNegZero: {
+        claim: 'no -0 values and n <= 1',
+        holds: (w) => !Object.is(w.n, -0) && !Object.is(w.arr[0], -0) && !Object.is(w.nested.v, -0) && w.n <= 1,
+      },
+    },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['noNegZero'] } },
+  });
+
+  const rNegZero = check(mNegZero);
+  assert.equal(rNegZero.verdict, 'verified', JSON.stringify(rNegZero.failures, null, 2));
+  const negZeroFaultTrace = rNegZero.faults['overflow']!.violations['noNegZero']!.trace;
+  assert.equal(Object.is(negZeroFaultTrace.init.n, 0), true);
+  assert.equal(Object.is(negZeroFaultTrace.init.arr[0], 0), true);
+  assert.equal(Object.is(negZeroFaultTrace.init.nested.v, 0), true);
+  const rNegZeroJson = replay(mNegZero, JSON.parse(JSON.stringify(negZeroFaultTrace)));
+  assert.equal(rNegZeroJson.status, 'violated');
+  assert.ok(rNegZeroJson.violated.includes('noNegZero'));
+
+  const rNegZeroReplay = replay(mNegZero, {
+    init: { n: -0, arr: [-0], nested: { v: -0 } },
+    steps: [{ kind: 'action', action: 'step', param: -0 }],
+  });
+  assert.equal(rNegZeroReplay.status, 'ok');
+  assert.equal(Object.is(rNegZeroReplay.finalState.n, 0), true);
+  assert.equal(Object.is(rNegZeroReplay.finalState.arr[0], 0), true);
+  assert.equal(Object.is(rNegZeroReplay.finalState.nested.v, 0), true);
 });
 
 test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ safety, and WeakSet isModel brand', () => {
