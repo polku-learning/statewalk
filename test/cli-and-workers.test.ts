@@ -1,13 +1,25 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { env, execPath } from 'node:process';
+import { execPath } from 'node:process';
 import test from 'node:test';
 import * as statewalk from '../dist/index.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_PATH = resolve(REPO_ROOT, 'dist/cli.js');
+const TSC_PATH = resolve(REPO_ROOT, 'node_modules/typescript/bin/tsc');
 const DIST_INDEX_URL = new URL('../dist/index.js', import.meta.url).href;
 
 function runCmd(
@@ -47,8 +59,13 @@ test('Static Workers-safety and hygiene checks on src/index.ts, src/brand.ts, sr
 
   const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as {
     readonly dependencies?: Record<string, string>;
+    readonly repository?: { readonly type?: string; readonly url?: string };
   };
   assert.deepEqual(pkg.dependencies ?? {}, {});
+  assert.deepEqual(pkg.repository, {
+    type: 'git',
+    url: 'git+https://github.com/polku-learning/statewalk.git',
+  });
   assert.ok((statSync(CLI_PATH).mode & 0o111) !== 0, 'dist/cli.js must be executable');
 
   const srcIndex = readFileSync(resolve(REPO_ROOT, 'src/index.ts'), 'utf8');
@@ -291,8 +308,7 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
 });
 
 test('CLI statewalk check & --write end-to-end with extensionless TS imports, lock summary, orphan lockfiles, multi-model rejection, and exit codes', () => {
-  const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
-  const dir = mkdtempSync(join(baseTmp, 'statewalk-cli-'));
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-cli-'));
   try {
     const prodFile = join(dir, 'prod.ts');
     const modelFile = join(dir, 'counter.model.ts');
@@ -575,20 +591,41 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
   }
 });
 
-test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run packed CLI check on multi-export TS model', () => {
-  const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
-  const rootTmp = mkdtempSync(join(baseTmp, 'statewalk-pack-'));
+test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, repository metadata, strict tsc consumer, and packed CLI', () => {
+  const rootTmp = mkdtempSync(join(tmpdir(), 'statewalk-pack-'));
   try {
+    const buildDir = join(rootTmp, 'build-check');
     const packDir = join(rootTmp, 'pack');
     const consumerDir = join(rootTmp, 'consumer');
+    mkdirSync(join(buildDir, 'dist'), { recursive: true });
     mkdirSync(packDir, { recursive: true });
     mkdirSync(consumerDir, { recursive: true });
 
-    const packRes = runCmd('npm', ['pack', '--pack-destination', packDir], REPO_ROOT);
+    cpSync(resolve(REPO_ROOT, 'package.json'), join(buildDir, 'package.json'));
+    cpSync(resolve(REPO_ROOT, 'tsconfig.json'), join(buildDir, 'tsconfig.json'));
+    cpSync(resolve(REPO_ROOT, 'src'), join(buildDir, 'src'), { recursive: true });
+    symlinkSync(resolve(REPO_ROOT, 'node_modules'), join(buildDir, 'node_modules'), 'dir');
+    const staleFile = join(buildDir, 'dist', 'stale-artifact.js');
+    writeFileSync(staleFile, 'export const stale = true;\n', 'utf8');
+
+    const cleanBuildRes = runCmd('npm', ['run', 'build'], buildDir);
+    assert.equal(cleanBuildRes.status, 0, cleanBuildRes.stderr);
+    assert.equal(existsSync(staleFile), false, 'npm run build must remove stale files in dist');
+    assert.ok((statSync(join(buildDir, 'dist', 'cli.js')).mode & 0o111) !== 0, 'built dist/cli.js must be executable');
+
+    const packRes = runCmd('npm', ['pack', '--json', '--pack-destination', packDir], REPO_ROOT);
     assert.equal(packRes.status, 0, packRes.stderr);
-    const tgzName = readdirSync(packDir).find((f) => f.endsWith('.tgz'));
-    assert.ok(tgzName !== undefined, 'npm pack did not emit a .tgz archive');
-    const tgzPath = join(packDir, tgzName);
+    const packed = JSON.parse(packRes.stdout) as readonly {
+      readonly filename: string;
+      readonly files: readonly { readonly path: string }[];
+    }[];
+    const packEntry = packed[0];
+    assert.ok(packEntry !== undefined, 'npm pack --json returned an empty array');
+    assert.deepEqual(
+      packEntry.files.map((f) => f.path).sort(),
+      ['LICENSE', 'README.md', 'dist/cli.js', 'dist/index.d.ts', 'dist/index.js', 'package.json'],
+    );
+    const tgzPath = join(packDir, packEntry.filename);
 
     writeFileSync(
       join(consumerDir, 'package.json'),
@@ -597,6 +634,65 @@ test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run
     );
     const installRes = runCmd('npm', ['install', '--no-audit', '--no-fund', tgzPath], consumerDir);
     assert.equal(installRes.status, 0, installRes.stderr);
+
+    const installedPkg = JSON.parse(
+      readFileSync(join(consumerDir, 'node_modules', 'statewalk', 'package.json'), 'utf8'),
+    ) as {
+      readonly repository?: { readonly type?: string; readonly url?: string };
+    };
+    assert.equal(installedPkg.repository?.url, 'git+https://github.com/polku-learning/statewalk.git');
+
+    const typecheckFile = join(consumerDir, 'typecheck-consumer.ts');
+    writeFileSync(
+      typecheckFile,
+      [
+        'import { check, model, replay, uses } from "statewalk";',
+        'const prod = uses({ inc: (n: number): number => n + 1 });',
+        'const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 },',
+        '  },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] },',
+        '  },',
+        '});',
+        'const result = check(m);',
+        'const replayed = replay(m, { init: { n: 0 }, steps: [{ action: "step", kind: "action" }] });',
+        'export const summary = { verdict: result.verdict, replayStatus: replayed.status };',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const tscRes = runCmd(
+      execPath,
+      [
+        TSC_PATH,
+        '--noEmit',
+        '--strict',
+        '--noUncheckedIndexedAccess',
+        '--exactOptionalPropertyTypes',
+        '--skipLibCheck',
+        'false',
+        '--module',
+        'NodeNext',
+        '--moduleResolution',
+        'NodeNext',
+        '--target',
+        'ES2024',
+        typecheckFile,
+      ],
+      consumerDir,
+    );
+    assert.equal(tscRes.status, 0, `${tscRes.stdout}\n${tscRes.stderr}`);
 
     const prodFile = join(consumerDir, 'prod.ts');
     const modelFile = join(consumerDir, 'multi-export.model.ts');

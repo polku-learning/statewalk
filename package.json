@@ -5,6 +5,10 @@
   "type": "module",
   "sideEffects": false,
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polku-learning/statewalk.git"
+  },
   "engines": {
     "node": ">=22.18.0"
   },
@@ -18,12 +22,14 @@
     "statewalk": "./dist/cli.js"
   },
   "files": [
-    "dist",
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/cli.js",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\" && tsc -p tsconfig.json && node --input-type=module -e \"import { chmodSync } from 'node:fs'; chmodSync('dist/cli.js', 0o755);\"",
     "test": "npm run build && tsc -p tsconfig.test.json --noEmit && node --test test/*.test.ts",
     "prepublishOnly": "npm run build && npm test"
   },
