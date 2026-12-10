@@ -597,3 +597,82 @@ test('StepInfo and nested step.param are frozen in both check() and replay(), an
   });
   assert.equal(replayClean.status, 'ok');
 });
+
+
+test('check() and replay() reject invalid maxStates and explore() enforces maxStates during init seeding', () => {
+  const prod = uses(counterProd);
+  const invalidMaxStates: readonly number[] = [
+    Number.NaN,
+    0,
+    -1,
+    1.5,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+  ];
+
+  for (const maxStates of invalidMaxStates) {
+    const mInvalid = model({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          when: (w) => w.n < 1,
+          next: (w) => ({ n: prod.inc(w.n) }),
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+      terminal: (w) => w.n === 1,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+      maxStates,
+    });
+
+    const checkRes = check(mInvalid);
+    assert.equal(checkRes.verdict, 'invalid_model', `expected invalid_model for maxStates=${String(maxStates)}`);
+    assert.equal(checkRes.states, 0);
+    assert.equal(checkRes.violations.length, 0);
+    assert.ok(checkRes.failures.some((f) => f.kind === 'soundness'));
+
+    const replayRes = replay(mInvalid, { init: { n: 0 }, steps: [] });
+    assert.equal(replayRes.status, 'error', `expected replay error for maxStates=${String(maxStates)}`);
+    assert.deepEqual(replayRes.violated, []);
+    assert.ok(replayRes.error.length > 0);
+  }
+
+  const mInitExceeds = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }, { n: 1 }, { n: 2 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    maxStates: 1,
+  });
+  const rInitExceeds = check(mInitExceeds);
+  assert.equal(rInitExceeds.verdict, 'invalid_model');
+  assert.equal(rInitExceeds.states, 1);
+  assert.ok(rInitExceeds.failures.some((f) => f.kind === 'limit'));
+
+  const mDupInit = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }, { n: 0 }],
+    actions: {
+      step: {
+        when: () => false,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n === 0', holds: (w) => w.n === 0 } },
+    terminal: (w) => w.n === 0,
+    faults: {},
+    maxStates: 1,
+  });
+  const rDupInit = check(mDupInit);
+  assert.equal(rDupInit.states, 1);
+  assert.equal(rDupInit.failures.some((f) => f.kind === 'limit'), false);
+});
