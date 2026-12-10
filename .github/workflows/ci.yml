@@ -9,9 +9,11 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  test-matrix:
+    name: test (${{ matrix.node-version }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         node-version: [22, 24]
     steps:
@@ -67,3 +69,17 @@ jobs:
             rmSync(packDir, { recursive: true, force: true });
           }
           EOF
+  test:
+    name: test
+    needs: [test-matrix]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all Node matrix legs to pass
+        env:
+          MATRIX_RESULT: ${{ needs.test-matrix.result }}
+        run: |
+          if [ "$MATRIX_RESULT" != "success" ]; then
+            echo "Matrix job did not succeed (result=$MATRIX_RESULT)" >&2
+            exit 1
+          fi
