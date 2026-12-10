@@ -164,22 +164,22 @@ function makeOracleSuite(): readonly OracleCase[] {
       name: '5-state DAG with terminal',
       build: () => {
         const sub = uses(oracleSub);
-        return {
+        return model({
           subjects: { sub },
           init: [{ s: 0 }],
           actions: {
             add: {
               params: () => [1, 2] as const,
-              when: (w, d: number) => w.s + d <= 4,
-              next: (w, d: number) => ({ s: sub.inc(w.s, d) }),
+              when: (w, d) => w.s + d <= 4,
+              next: (w, d) => ({ s: sub.inc(w.s, d) }),
             },
           },
           invariants: { le4: { claim: 's <= 4', holds: (w) => w.s <= 4 } },
           terminal: (w) => w.s === 4,
           faults: {
-            overshoot: { swap: { 'sub.inc': (n: number, d: number) => n + d + 5 }, breaks: ['le4'] },
+            overshoot: { swap: { 'sub.inc': (n: number, d = 1) => n + d + 5 }, breaks: ['le4'] },
           },
-        };
+        }).spec;
       },
     },
     {

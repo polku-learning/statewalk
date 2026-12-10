@@ -1,18 +1,95 @@
 import { brandModel } from './brand.js';
 
+declare const usesBrand: unique symbol;
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
-export type StepInfo = { readonly action: string; readonly kind: 'action' | 'environment'; readonly param?: JsonValue };
-export type TraceStep = StepInfo;
-export type ActionSpec<W, P = unknown> = { params?(w: W): readonly P[]; when?(w: W, p: P): boolean; next(w: W, p: P): W };
-export type InvariantSpec<W> = { readonly claim: string; holds(w: W): boolean };
-export type StepInvariantSpec<W> = { readonly claim: string; holds(prev: W, step: StepInfo, next: W): boolean };
-export type ReachableSpec<W> = { readonly claim: string; goal(w: W): boolean };
-export type FaultSpec = { readonly swap: Readonly<Record<string, (...args: never[]) => unknown>>; readonly breaks: readonly string[] };
+export type JsonCompatible<T> = T extends JsonValue
+  ? T
+  : T extends readonly (infer U)[]
+    ? readonly JsonCompatible<U>[]
+    : T extends (...args: readonly never[]) => unknown
+      ? never
+      : T extends
+            | Date
+            | RegExp
+            | Map<unknown, unknown>
+            | Set<unknown>
+            | WeakMap<object, unknown>
+            | WeakSet<object>
+            | Error
+            | Promise<unknown>
+        ? never
+        : T extends object
+          ? { readonly [K in keyof T]: K extends string ? JsonCompatible<T[K]> : never }
+          : never;
 
-export type ModelSpec<W> = {
-  readonly subjects: Readonly<Record<string, Record<string, unknown>>>;
+export type UsesSubject<T extends Record<string, unknown> = Record<string, unknown>> = T & {
+  readonly [usesBrand]: true;
+};
+
+type FnValue = (...args: never[]) => unknown;
+type SubjectMap = Readonly<Record<string, UsesSubject<Record<string, unknown>>>>;
+
+type SubjectSwapEntries<S extends Readonly<Record<string, Record<string, unknown>>>> = {
+  [SK in keyof S & string]: string extends keyof S[SK]
+    ? { readonly key: `${SK}.${string}`; readonly fn: FnValue }
+    : {
+        [FK in keyof S[SK] & string]: S[SK][FK] extends FnValue
+          ? { readonly key: `${SK}.${FK}`; readonly fn: S[SK][FK] }
+          : never;
+      }[keyof S[SK] & string];
+}[keyof S & string];
+
+export type SubjectSwaps<S extends Readonly<Record<string, Record<string, unknown>>>> =
+  string extends keyof S
+    ? Readonly<Record<string, FnValue>>
+    : {
+        readonly [E in SubjectSwapEntries<S> as E['key']]: E['fn'];
+      };
+
+export type StepInfo<ActionName extends string = string, EnvName extends string = string> =
+  | { readonly kind: 'action'; readonly action: ActionName; readonly param?: JsonValue }
+  | { readonly kind: 'environment'; readonly action: EnvName; readonly param?: JsonValue };
+export type TraceStep = StepInfo;
+
+export type ActionSpec<W, P = unknown> = {
+  readonly params?: (w: W) => readonly P[];
+  readonly when?: (w: W, p: NoInfer<P>) => boolean;
+  readonly next: (w: W, p: NoInfer<P>) => W;
+};
+
+type ResolveActionParam<P> = [unknown] extends [P] ? undefined : P;
+
+type TypedActionSpec<W, P, IsWide extends boolean = false> = {
+  readonly params?: (w: W) => readonly P[];
+  readonly when?: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => boolean;
+  readonly next: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => W;
+};
+
+export type InvariantSpec<W> = {
+  readonly claim: string;
+  readonly holds: (w: W) => boolean;
+};
+export type StepInvariantSpec<W, ActionName extends string = string, EnvName extends string = string> = {
+  readonly claim: string;
+  readonly holds: (prev: W, step: StepInfo<ActionName, EnvName>, next: W) => boolean;
+};
+export type ReachableSpec<W> = {
+  readonly claim: string;
+  readonly goal: (w: W) => boolean;
+};
+export type FaultSpec<
+  Swaps extends Readonly<Record<string, FnValue>> = Readonly<Record<string, FnValue>>,
+  BreakName extends string = string,
+> = {
+  readonly swap: Partial<Swaps>;
+  readonly breaks: readonly BreakName[];
+};
+
+export type ModelSpec<W = JsonValue> = {
+  readonly subjects: SubjectMap;
   readonly init: readonly W[];
   readonly actions: Readonly<Record<string, ActionSpec<W>>>;
   readonly environment?: Readonly<Record<string, ActionSpec<W>>>;
@@ -20,22 +97,81 @@ export type ModelSpec<W> = {
   readonly steps?: Readonly<Record<string, StepInvariantSpec<W>>>;
   readonly reachable?: Readonly<Record<string, ReachableSpec<W>>>;
   readonly faults: Readonly<Record<string, FaultSpec>>;
-  bound?(w: W): boolean;
-  terminal?(w: W): boolean;
+  readonly bound?: (w: W) => boolean;
+  readonly terminal?: (w: W) => boolean;
   readonly maxStates?: number;
 };
 
-export type Model<W> = { readonly spec: ModelSpec<W> };
-export type Trace<W = JsonValue> = { readonly init: W; readonly steps: readonly TraceStep[]; readonly fault?: string };
+type TypedModelSpec<
+  W,
+  S extends SubjectMap,
+  ActionKey extends string,
+  A extends Readonly<Record<string, unknown>>,
+  EnvKey extends string,
+  E extends Readonly<Record<string, unknown>>,
+  InvKey extends string,
+  StepKey extends string,
+  ReachKey extends string,
+> = {
+  readonly subjects: S;
+  readonly init: readonly W[];
+  readonly actions: Readonly<Record<ActionKey, { readonly next: (...args: readonly never[]) => W }>> & {
+    readonly [K in keyof A]: TypedActionSpec<W, A[K], string extends keyof A ? true : false>;
+  };
+  readonly environment?: Readonly<Record<EnvKey, { readonly next: (...args: readonly never[]) => W }>> & {
+    readonly [K in keyof E]: TypedActionSpec<W, E[K], string extends keyof E ? true : false>;
+  };
+  readonly invariants: Readonly<Record<InvKey, InvariantSpec<W>>>;
+  readonly steps?: string extends NoInfer<ActionKey>
+    ? Readonly<Record<string, StepInvariantSpec<W>>>
+    : Readonly<Record<StepKey, StepInvariantSpec<W, NoInfer<ActionKey>, NoInfer<EnvKey>>>>;
+  readonly reachable?: string extends NoInfer<ActionKey>
+    ? Readonly<Record<string, ReachableSpec<W>>>
+    : Readonly<Record<ReachKey, ReachableSpec<W>>>;
+  readonly faults: Readonly<
+    Record<
+      string,
+      FaultSpec<SubjectSwaps<NoInfer<S>>, NoInfer<InvKey | StepKey | ReachKey> | 'deadlock'>
+    >
+  >;
+  readonly bound?: (w: W) => boolean;
+  readonly terminal?: (w: W) => boolean;
+  readonly maxStates?: number;
+};
+
+export type Model<W = JsonValue> = { readonly spec: ModelSpec<W> };
+export type Trace<W = JsonValue> = {
+  readonly init: W;
+  readonly steps: readonly TraceStep[];
+  readonly fault?: string;
+};
 export type PropertyViolation<W = JsonValue> = {
   readonly property: string;
   readonly kind: 'invariant' | 'step' | 'reachable' | 'deadlock';
   readonly claim: string;
   readonly trace: Trace<W>;
 };
-export type FailureKind = 'invariant' | 'step' | 'reachable' | 'deadlock' | 'soundness' | 'purity' | 'determinism' | 'vacuity' | 'fault' | 'limit';
-export type CheckFailure = { readonly kind: FailureKind; readonly message: string; readonly property?: string; readonly trace?: Trace };
-export type FaultReport<W = JsonValue> = { readonly broken: readonly string[]; readonly violations: Readonly<Record<string, PropertyViolation<W>>> };
+export type FailureKind =
+  | 'invariant'
+  | 'step'
+  | 'reachable'
+  | 'deadlock'
+  | 'soundness'
+  | 'purity'
+  | 'determinism'
+  | 'vacuity'
+  | 'fault'
+  | 'limit';
+export type CheckFailure<W = JsonValue> = {
+  readonly kind: FailureKind;
+  readonly message: string;
+  readonly property?: string;
+  readonly trace?: Trace<W>;
+};
+export type FaultReport<W = JsonValue> = {
+  readonly broken: readonly string[];
+  readonly violations: Readonly<Record<string, PropertyViolation<W>>>;
+};
 
 type CheckResultBase<W> = {
   readonly states: number;
@@ -61,19 +197,26 @@ export type CheckResult<W = JsonValue> =
       readonly verdict: 'counterexample';
       readonly truncatedByBound: number;
       readonly violations: readonly PropertyViolation<W>[];
-      readonly failures: readonly CheckFailure[];
+      readonly failures: readonly CheckFailure<W>[];
     })
   | (CheckResultBase<W> & {
       readonly verdict: 'invalid_model';
       readonly truncatedByBound: number;
       readonly violations: readonly PropertyViolation<W>[];
-      readonly failures: readonly CheckFailure[];
+      readonly failures: readonly CheckFailure<W>[];
     });
 
-export type ReplayResult<W> =
+export type ReplayResult<W = JsonValue> =
   | { readonly status: 'ok'; readonly finalState: W; readonly states: readonly W[] }
   | { readonly status: 'violated'; readonly finalState: W; readonly states: readonly W[]; readonly violated: readonly string[] }
-  | { readonly status: 'error'; readonly finalState: W; readonly states: readonly W[]; readonly violated: readonly string[]; readonly error: string; readonly failedStep?: number };
+  | {
+      readonly status: 'error';
+      readonly finalState: W;
+      readonly states: readonly W[];
+      readonly violated: readonly string[];
+      readonly error: string;
+      readonly failedStep?: number;
+    };
 
 type SwapFn = (...args: readonly unknown[]) => unknown;
 type HandleScope = {
@@ -134,7 +277,7 @@ type ExploreOutcome<W> = {
   readonly truncatedByBound: number;
   readonly stateKeys: ReadonlySet<string>;
   readonly violations: Map<string, PropertyViolation<W>>;
-  readonly failures: CheckFailure[];
+  readonly failures: CheckFailure<W>[];
   readonly actionStats: Map<string, ActionStats>;
   readonly terminalStats: TerminalStats;
   readonly initPaths: Map<string, readonly PathSegment[]>;
@@ -142,9 +285,9 @@ type ExploreOutcome<W> = {
   readonly frozenInits: readonly W[];
 };
 
-class AbortExplore extends Error {
-  readonly failure: CheckFailure;
-  constructor(failure: CheckFailure) {
+class AbortExplore<W = JsonValue> extends Error {
+  readonly failure: CheckFailure<W>;
+  constructor(failure: CheckFailure<W>) {
     super(failure.message);
     this.failure = failure;
   }
@@ -348,7 +491,7 @@ function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
 
 function recordViolation<W>(
   violations: Map<string, PropertyViolation<W>>,
-  failures: CheckFailure[],
+  failures: CheckFailure<W>[],
   property: string,
   kind: PropertyViolation<W>['kind'],
   claim: string,
@@ -359,10 +502,10 @@ function recordViolation<W>(
   const trace = getTrace();
   violations.set(property, { property, kind, claim, trace });
   const message = messageOverride ?? (kind === 'deadlock' ? claim : `"${property}" violated: ${claim}`);
-  failures.push({ kind, property, message, trace: trace as Trace });
+  failures.push({ kind, property, message, trace });
 }
 
-function isHardFailure(f: CheckFailure): boolean {
+function isHardFailure<W>(f: CheckFailure<W>): boolean {
   return f.kind === 'soundness' || f.kind === 'purity' || f.kind === 'determinism' || f.kind === 'limit';
 }
 
@@ -517,7 +660,7 @@ function explore<W>(
 ): ExploreOutcome<W> {
   const actions = listActions(spec, reverseActions);
   const violations = new Map<string, PropertyViolation<W>>();
-  const failures: CheckFailure[] = [];
+  const failures: CheckFailure<W>[] = [];
   const actionStats = new Map<string, ActionStats>();
   const terminalStats: TerminalStats = { sawTrue: false, sawFalse: false };
   const initPaths = new Map<string, readonly PathSegment[]>();
@@ -538,11 +681,11 @@ function explore<W>(
   }
 
   const fail: (kind: FailureKind, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
-    throw new AbortExplore({
+    throw new AbortExplore<W>({
       kind,
       message,
       ...(property !== undefined ? { property } : {}),
-      ...(nodeId !== undefined ? { trace: buildTrace(nodes, nodeId, extraStep, faultName) as Trace } : {}),
+      ...(nodeId !== undefined ? { trace: buildTrace(nodes, nodeId, extraStep, faultName) } : {}),
     });
   };
   const runGuard = <T>(fn: () => T, label: string, nodeId?: number, extraStep?: TraceStep, property?: string): T => {
@@ -736,7 +879,7 @@ function explore<W>(
     }
   } catch (err) {
     if (err instanceof AbortExplore) {
-      failures.push(err.failure);
+      failures.push(err.failure as CheckFailure<W>);
     } else {
       throw err;
     }
@@ -787,7 +930,7 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
   return true;
 }
 
-export function uses<T extends Record<string, unknown>>(prodModule: T): T {
+export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubject<T> {
   if (
     typeof prodModule !== 'object' ||
     prodModule === null ||
@@ -843,18 +986,31 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): T {
     },
   });
   usesHandles.set(proxy, handle);
-  return proxy as unknown as T;
+  return proxy as unknown as UsesSubject<T>;
 }
 
-export function model<W>(spec: ModelSpec<W>): Model<W> {
-  const m = Object.freeze({ spec });
+export function model<
+  W,
+  S extends SubjectMap = SubjectMap,
+  ActionKey extends string = string,
+  A extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
+  EnvKey extends string = never,
+  E extends Readonly<Record<string, unknown>> = Record<never, never>,
+  InvKey extends string = string,
+  StepKey extends string = never,
+  ReachKey extends string = never,
+>(
+  spec: TypedModelSpec<W, S, ActionKey, A, EnvKey, E, InvKey, StepKey, ReachKey> &
+    (NoInfer<W> extends JsonCompatible<NoInfer<W>> ? unknown : { readonly init: readonly JsonCompatible<NoInfer<W>>[] }),
+): Model<W> {
+  const m = Object.freeze({ spec: spec as unknown as ModelSpec<W> });
   brandModel(m);
   return m;
 }
 
 export function check<W>(m: Model<W>): CheckResult<W> {
   const spec = m.spec;
-  const failures: CheckFailure[] = [];
+  const failures: CheckFailure<W>[] = [];
   const declaredProps = new Set<string>();
 
   if (Object.keys(spec.actions).length === 0) {
@@ -1217,12 +1373,13 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         currentStep = i;
         const step = trace.steps[i]!;
         if (step.kind !== 'action' && step.kind !== 'environment') {
+          const invalidKind = (step as { readonly kind: unknown }).kind;
           return {
             status: 'error',
             finalState: current,
             states,
             violated: Array.from(violated),
-            error: `Step ${i}: invalid step kind "${String(step.kind)}"`,
+            error: `Step ${i}: invalid step kind "${String(invalidKind)}"`,
             failedStep: i,
           };
         }
