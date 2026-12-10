@@ -240,3 +240,24 @@ test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ saf
   assert.equal(isModel(mProto), true);
   assert.equal(isModel(duckFake), false);
 });
+
+test('Multi-init transition into already-visited init state satisfies vacuity gate 3', () => {
+  const prod = uses(counterProd);
+  const m = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }, { n: 1 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const res = check(m);
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.states, 2);
+  assert.equal(res.edges, 1);
+});

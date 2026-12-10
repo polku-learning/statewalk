@@ -129,7 +129,7 @@ type ExploreOutcome<W> = {
   readonly actionStats: Map<string, ActionStats>;
   readonly terminalStats: TerminalStats;
   readonly initPaths: Map<string, readonly PathSegment[]>;
-  readonly fieldValues: Map<string, Set<string>>;
+  readonly changedFields: Set<string>;
 };
 
 class NonDeterministicError extends Error {
@@ -585,7 +585,7 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
   const actionStats = new Map<string, ActionStats>();
   const terminalStats: TerminalStats = { sawTrue: false, sawFalse: false };
   const initPaths = new Map<string, readonly PathSegment[]>();
-  const fieldValues = new Map<string, Set<string>>();
+  const changedFields = new Set<string>();
   const nodes: GraphNode<W>[] = [];
   const keyToId = new Map<string, number>();
   let totalEdges = 0;
@@ -618,11 +618,6 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
     if (b1 !== b2) return fail('determinism', `${label} is non-deterministic`, nodeId, extraStep, property);
     return b1;
   };
-  const recordFields = (state: W): void => {
-    for (const [pathKey, segments] of initPaths.entries()) {
-      fieldValues.get(pathKey)!.add(readPathKey(state, segments));
-    }
-  };
   const checkInvariantsAt = (nodeId: number): void => {
     const node = nodes[nodeId]!;
     for (const invName of Object.keys(spec.invariants)) {
@@ -653,7 +648,6 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
       collectLeafPaths(frozenInit, [], initPaths);
       frozenInits.push(frozenInit);
     }
-    for (const pathKey of initPaths.keys()) fieldValues.set(pathKey, new Set<string>());
 
     for (const frozenInit of frozenInits) {
       const key = canonicalKey(frozenInit);
@@ -661,7 +655,6 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
       const id = nodes.length;
       nodes.push({ id, state: frozenInit, parentId: null, viaStep: null, truncatedByBound: false, outEdges: [], inEdges: [] });
       keyToId.set(key, id);
-      recordFields(frozenInit);
       checkInvariantsAt(id);
     }
 
@@ -704,11 +697,17 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
           targetId = nodes.length;
           nodes.push({ id: targetId, state: t.nextState, parentId: u.id, viaStep: t.stepInfo, truncatedByBound: false, outEdges: [], inEdges: [] });
           keyToId.set(t.nextKey, targetId);
-          recordFields(t.nextState);
           checkInvariantsAt(targetId);
         }
 
         if (!t.isSelfLoop) {
+          if (changedFields.size < initPaths.size) {
+            for (const [pathKey, segments] of initPaths.entries()) {
+              if (!changedFields.has(pathKey) && readPathKey(u.state, segments) !== readPathKey(t.nextState, segments)) {
+                changedFields.add(pathKey);
+              }
+            }
+          }
           u.outEdges.push(targetId);
           nodes[targetId]!.inEdges.push(u.id);
         }
@@ -791,7 +790,7 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
     actionStats,
     terminalStats,
     initPaths,
-    fieldValues,
+    changedFields,
   };
 }
 
@@ -955,8 +954,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       if (!base.terminalStats.sawFalse) failures.push({ kind: 'vacuity', message: 'terminal() was never false in any reachable state' });
     }
     for (const [pathKey, segments] of base.initPaths.entries()) {
-      if (base.fieldValues.get(pathKey)!.size < 2) {
-        failures.push({ kind: 'vacuity', message: `State field "${formatPath(segments)}" never changes value across reachable states` });
+      if (!base.changedFields.has(pathKey)) {
+        failures.push({ kind: 'vacuity', message: `State field "${formatPath(segments)}" never changes value across reachable transitions` });
       }
     }
   }

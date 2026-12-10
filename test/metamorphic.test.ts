@@ -122,6 +122,24 @@ const CORRUPTIONS: readonly Corruption[] = [
     expectedVerdicts: ['invalid_model'],
   },
   {
+    name: 'multi-init immutable ghost field',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        init: base.init.flatMap((w) => [
+          { ...w, ghost: 'a' },
+          { ...w, ghost: 'b' },
+        ]),
+        actions: wrapActions(base.actions, (next, prev) => ({ ...next, ghost: prev['ghost'] })),
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, ghost: prev['ghost'] })) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
     name: 'when relaxation',
     apply: (t) => {
       const base = t.buildClean();
@@ -321,7 +339,11 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
           `${target.name} + "${corruption.name}": must trigger determinism failure`,
         );
       }
-      if (corruption.name === 'array-nested constant ghost field' || corruption.name === 'nested constant ghost field') {
+      if (
+        corruption.name === 'array-nested constant ghost field' ||
+        corruption.name === 'nested constant ghost field' ||
+        corruption.name === 'multi-init immutable ghost field'
+      ) {
         assert.ok(
           mutated.failures.some((f) => f.kind === 'vacuity'),
           `${target.name} + "${corruption.name}": must trigger vacuity failure`,
