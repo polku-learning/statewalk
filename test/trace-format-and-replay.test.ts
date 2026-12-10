@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { env, execPath } from 'node:process';
+import { execPath } from 'node:process';
 import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
@@ -180,8 +181,7 @@ test('recordViolation omits redundant leading kind prefix for invariants and dea
 });
 
 test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object states, deduplicated headers, fault headers, purity errors, and runs replay once per trace', () => {
-  const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
-  const dir = mkdtempSync(join(baseTmp, 'statewalk-trace-cli-'));
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-trace-cli-'));
   try {
     writeFileSync(
       join(dir, 'prod.ts'),

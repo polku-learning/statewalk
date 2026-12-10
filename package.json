@@ -22,6 +22,7 @@
     "statewalk": "./dist/cli.js"
   },
   "files": [
+    "dist/brand.js",
     "dist/index.js",
     "dist/index.d.ts",
     "dist/cli.js",

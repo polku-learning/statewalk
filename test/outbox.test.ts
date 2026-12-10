@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { env, execPath } from 'node:process';
+import { execPath } from 'node:process';
 import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
@@ -156,8 +157,7 @@ test('check() enriches constant-field vacuity with stuck value and fault mismatc
 });
 
 test('CLI statewalk check prints stuck value and actual broken properties to stderr', () => {
-  const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
-  const dir = mkdtempSync(join(baseTmp, 'statewalk-diag-'));
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-diag-'));
   try {
     writeFileSync(
       join(dir, 'prod.ts'),
