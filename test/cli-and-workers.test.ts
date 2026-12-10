@@ -36,8 +36,8 @@ function runCli(args: readonly string[], cwd: string): { readonly status: number
   return runCmd(execPath, [CLI_PATH, ...args], cwd);
 }
 
-test('Static Workers-safety and hygiene checks on src/index.ts, src/cli.ts, and package.json', () => {
-  assert.deepEqual(Object.keys(statewalk).sort(), ['check', 'isModel', 'model', 'replay', 'uses']);
+test('Static Workers-safety and hygiene checks on src/ and dist/ modules and package.json', () => {
+  assert.deepEqual(Object.keys(statewalk).sort(), ['check', 'model', 'replay', 'uses']);
 
   const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as {
     readonly dependencies?: Record<string, string>;
@@ -45,20 +45,34 @@ test('Static Workers-safety and hygiene checks on src/index.ts, src/cli.ts, and 
   assert.deepEqual(pkg.dependencies ?? {}, {});
   assert.ok((statSync(CLI_PATH).mode & 0o111) !== 0, 'dist/cli.js must be executable');
 
-  const srcIndex = readFileSync(resolve(REPO_ROOT, 'src/index.ts'), 'utf8');
-  const distIndex = readFileSync(resolve(REPO_ROOT, 'dist/index.js'), 'utf8');
-  const srcCli = readFileSync(resolve(REPO_ROOT, 'src/cli.ts'), 'utf8');
+  const srcFiles = readdirSync(resolve(REPO_ROOT, 'src')).filter((f) => f.endsWith('.ts'));
+  const distFiles = readdirSync(resolve(REPO_ROOT, 'dist')).filter((f) => f.endsWith('.js'));
 
-  assert.equal(/from\s+['"]node:/.test(srcIndex), false);
-  assert.equal(/import\s*\(\s*['"]node:/.test(srcIndex), false);
-  assert.equal(/from\s+['"]node:/.test(distIndex), false);
-
-  for (const [name, content] of [
-    ['src/index.ts', srcIndex],
-    ['src/cli.ts', srcCli],
-  ] as const) {
-    assert.equal(/\bas\s+any\b/.test(content), false, `${name} contains "as any"`);
+  for (const file of srcFiles) {
+    const content = readFileSync(resolve(REPO_ROOT, 'src', file), 'utf8');
+    assert.equal(/\bas\s+any\b/.test(content), false, `src/${file} contains "as any"`);
+    assert.equal(/@ts-(?:ignore|expect-error)|(?:eslint|oxlint)-disable/.test(content), false, `src/${file} contains suppression`);
+    if (file !== 'cli.ts') {
+      assert.equal(/from\s+['"]node:/.test(content), false, `src/${file} imports node:*`);
+      assert.equal(/import\s*\(\s*['"]node:/.test(content), false, `src/${file} dynamically imports node:*`);
+      assert.equal(/(^|[^:])\/\/|\/\*/.test(content), false, `src/${file} contains comments`);
+    }
   }
+
+  for (const file of distFiles) {
+    if (file === 'cli.js') continue;
+    const content = readFileSync(resolve(REPO_ROOT, 'dist', file), 'utf8');
+    assert.equal(/from\s+['"]node:/.test(content), false, `dist/${file} imports node:*`);
+    assert.equal(/import\s*\(\s*['"]node:/.test(content), false, `dist/${file} dynamically imports node:*`);
+    assert.equal(/\bas\s+any\b/.test(content), false, `dist/${file} contains "as any"`);
+  }
+
+  const coreRuntimeFiles = ['index.ts', 'brand.ts', 'value.ts', 'explore.ts'];
+  const coreLines = coreRuntimeFiles.reduce(
+    (sum, file) => sum + readFileSync(resolve(REPO_ROOT, 'src', file), 'utf8').trimEnd().split('\n').length,
+    0,
+  );
+  assert.ok(coreLines >= 500 && coreLines <= 650, `Core runtime LOC (${coreLines}) must stay within 500-650`);
 });
 
 test('CLI statewalk check & --write end-to-end with extensionless TS imports, lock summary, orphan lockfiles, multi-model rejection, and exit codes', () => {
@@ -264,10 +278,22 @@ test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run
 
     const importSmoke = runCmd(
       execPath,
-      ['--input-type=module', '-e', 'import { check, isModel, model, replay, uses } from "statewalk"; if (![check, isModel, model, replay, uses].every((f) => typeof f === "function")) process.exit(1);'],
+      [
+        '--input-type=module',
+        '-e',
+        'import * as sw from "statewalk"; const keys = Object.keys(sw).sort(); if (JSON.stringify(keys) !== JSON.stringify(["check","model","replay","uses"]) || !keys.every((k) => typeof sw[k] === "function")) process.exit(1);',
+      ],
       consumerDir,
     );
     assert.equal(importSmoke.status, 0, importSmoke.stderr);
+
+    const brandImportRes = runCmd(
+      execPath,
+      ['--input-type=module', '-e', 'await import("statewalk/brand");'],
+      consumerDir,
+    );
+    assert.notEqual(brandImportRes.status, 0, 'statewalk/brand must not be importable by consumers');
+    assert.match(brandImportRes.stderr, /ERR_PACKAGE_PATH_NOT_EXPORTED/);
 
     const binPath = join(consumerDir, 'node_modules', '.bin', 'statewalk');
     const writeRes = runCmd(binPath, ['check', '--write'], consumerDir);

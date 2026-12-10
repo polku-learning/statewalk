@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { check, isModel, model, replay, uses } from '../dist/index.js';
+import { check, model, replay, uses } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
 
 test('Pre-exploration invalidity returns invalid_model immediately with 0 explored states and no fake deadlock', () => {
@@ -152,7 +152,7 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
   assert.ok(rPreserved.violated.includes('bounded'));
 });
 
-test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ safety, and WeakSet isModel brand', () => {
+test('Purity, non-JSON soundness, dot-in-key leaf path separation, and __proto__ safety', () => {
   const prod = uses(counterProd);
 
   const mMutate = model<{ readonly items: number[] }>({
@@ -235,8 +235,4 @@ test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ saf
   const rProto = check(mProto);
   assert.equal(rProto.verdict, 'verified', JSON.stringify(rProto.failures, null, 2));
   assert.equal(Object.prototype.hasOwnProperty.call(rProto.faults['overflow']!.violations['bounded']!.trace.init, '__proto__'), true);
-
-  const duckFake = { spec: { subjects: {}, init: [], actions: {}, invariants: {}, faults: {} } };
-  assert.equal(isModel(mProto), true);
-  assert.equal(isModel(duckFake), false);
 });
