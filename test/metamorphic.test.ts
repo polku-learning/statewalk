@@ -397,10 +397,18 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
           `${target.name} + "${corruption.name}": must trigger vacuity failure with stuck value`,
         );
       }
+      if (corruption.name === 'no-op self-loop action') {
+        assert.ok(
+          mutated.failures.some(
+            (f) => f.kind === 'vacuity' && f.message.includes('(all attempts were self-loops)'),
+          ),
+          `${target.name} + "${corruption.name}": must trigger vacuity failure with self-loop cause`,
+        );
+      }
       if (corruption.name === 'multi-init immutable ghost field') {
         assert.ok(
-          mutated.failures.some((f) => f.kind === 'vacuity' && f.message.includes('(stuck at "a")')),
-          `${target.name} + "${corruption.name}": must trigger vacuity failure with stuck value`,
+          mutated.failures.some((f) => f.kind === 'vacuity' && f.message.includes('(stuck at "a", "b")')),
+          `${target.name} + "${corruption.name}": must trigger vacuity failure with all stuck values`,
         );
       }
       if (

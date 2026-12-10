@@ -239,7 +239,14 @@ type GraphNode<W> = {
   readonly outEdges: number[];
   readonly inEdges: number[];
 };
-type ActionStats = { fired: boolean; sawTrue: boolean; sawFalse: boolean; sawMultiParams: boolean };
+type ActionStats = {
+  fired: boolean;
+  sawTrue: boolean;
+  sawFalse: boolean;
+  sawMultiParams: boolean;
+  sawSelfLoop: boolean;
+  sawBoundPruned: boolean;
+};
 type TerminalStats = { sawTrue: boolean; sawFalse: boolean };
 type PathSegment = string | number;
 type EvaluatedTransition<W> = {
@@ -276,7 +283,7 @@ type ExploreOutcome<W> = {
   readonly terminalStats: TerminalStats;
   readonly initPaths: Map<string, readonly PathSegment[]>;
   readonly changedFields: Set<string>;
-  readonly firstInit: W | undefined;
+  readonly frozenInits: readonly W[];
 };
 
 class AbortExplore<W = JsonValue> extends Error {
@@ -623,11 +630,12 @@ function recordViolation<W>(
   kind: PropertyViolation<W>['kind'],
   claim: string,
   getTrace: () => Trace<W>,
+  messageOverride?: string,
 ): void {
   if (violations.has(property)) return;
   const trace = getTrace();
   violations.set(property, { property, kind, claim, trace });
-  const message = kind === 'deadlock' ? claim : `"${property}" violated: ${claim}`;
+  const message = messageOverride ?? (kind === 'deadlock' ? claim : `"${property}" violated: ${claim}`);
   failures.push({ kind, property, message, trace });
 }
 
@@ -747,11 +755,14 @@ function evaluateStateTransitions<W>(
 
       if (spec.bound !== undefined && !hooks.runBool(() => spec.bound!(fn1), 'bound()', stepInfo)) {
         truncatedByBound = true;
+        if (stats !== undefined) stats.sawBoundPruned = true;
         continue;
       }
 
       const isSelfLoop = nextKey === currKey;
-      if (!isSelfLoop) {
+      if (isSelfLoop) {
+        if (stats !== undefined) stats.sawSelfLoop = true;
+      } else {
         hasNonSelfOut = true;
         if (stats !== undefined) stats.fired = true;
       }
@@ -790,7 +801,16 @@ function explore<W>(
   const keyToId = new Map<string, number>();
   let totalEdges = 0;
 
-  for (const a of actions) actionStats.set(a.key, { fired: false, sawTrue: false, sawFalse: false, sawMultiParams: false });
+  for (const a of actions) {
+    actionStats.set(a.key, {
+      fired: false,
+      sawTrue: false,
+      sawFalse: false,
+      sawMultiParams: false,
+      sawSelfLoop: false,
+      sawBoundPruned: false,
+    });
+  }
 
   const fail: (kind: FailureKind, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
     throw new AbortExplore<W>({
@@ -957,7 +977,15 @@ function explore<W>(
           }
         }
         if (goalCount === 0) {
-          recordViolation(violations, failures, reachName, 'reachable', reachSpec.claim, () => buildTrace(nodes, 0, undefined, faultName));
+          recordViolation(
+            violations,
+            failures,
+            reachName,
+            'reachable',
+            reachSpec.claim,
+            () => buildTrace(nodes, 0, undefined, faultName),
+            `"${reachName}" violated: ${reachSpec.claim} (no explored state satisfied goal())`,
+          );
           continue;
         }
         let rHead = 0;
@@ -1003,8 +1031,25 @@ function explore<W>(
     terminalStats,
     initPaths,
     changedFields,
-    firstInit: frozenInits[0]?.value,
+    frozenInits: frozenInits.map((entry) => entry.value),
   };
+}
+
+function unfiredReasonSuffix(stats: ActionStats): string {
+  if (stats.sawSelfLoop && stats.sawBoundPruned) return ' (all attempts were self-loops or pruned by bound())';
+  if (stats.sawSelfLoop) return ' (all attempts were self-loops)';
+  if (stats.sawBoundPruned) return ' (all attempts were pruned by bound())';
+  return '';
+}
+
+function formatStuckValues<W>(frozenInits: readonly W[], segments: readonly PathSegment[]): string {
+  const values = new Set<string>();
+  for (const initState of frozenInits) {
+    const value = readPathKey(initState, segments);
+    if (value !== '<absent>') values.add(value);
+  }
+  if (values.size === 0) return '<absent>';
+  return Array.from(values).sort().join(', ');
 }
 
 function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -1185,7 +1230,12 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   if (!hardFail) {
     for (const entry of listActions(spec)) {
       const stats = base.actionStats.get(entry.key)!;
-      if (!stats.fired) failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" never fired in any reachable state` });
+      if (!stats.fired) {
+        failures.push({
+          kind: 'vacuity',
+          message: `${entry.kind} "${entry.name}" never fired in any reachable state${unfiredReasonSuffix(stats)}`,
+        });
+      }
       if (entry.spec.when !== undefined) {
         if (!stats.sawTrue) failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" when() was never true` });
         if (!stats.sawFalse) failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" when() was never false` });
@@ -1200,7 +1250,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
     for (const [pathKey, segments] of base.initPaths.entries()) {
       if (!base.changedFields.has(pathKey)) {
-        const stuck = base.firstInit !== undefined ? readPathKey(base.firstInit, segments) : '<absent>';
+        const stuck = formatStuckValues(base.frozenInits, segments);
         failures.push({
           kind: 'vacuity',
           message: `State field "${formatPath(segments)}" never changes value across reachable transitions (stuck at ${stuck})`,
