@@ -1,34 +1,73 @@
 #!/usr/bin/env node
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, extname, relative, resolve } from 'node:path';
+import { registerHooks } from 'node:module';
+import { extname, relative, resolve } from 'node:path';
 import { argv, cwd, exit, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { check, replay } from './index.js';
 import type { CheckResult, Model, Trace } from './index.js';
 
+const DEFAULT_MAX_STATES = 100_000;
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
 
 type LockSummary = {
+  readonly subjects: Readonly<Record<string, readonly string[]>>;
   readonly actions: readonly string[];
   readonly environment: readonly string[];
   readonly invariants: Readonly<Record<string, string>>;
   readonly steps: Readonly<Record<string, string>>;
   readonly reachable: Readonly<Record<string, string>>;
   readonly faults: Readonly<Record<string, readonly string[]>>;
+  readonly hasBound: boolean;
+  readonly hasTerminal: boolean;
+  readonly maxStates: number;
 };
 
-function discoverModels(dir: string, out: string[]): void {
+function installTsResolveHooks(): void {
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        const isRelative = specifier.startsWith('./') || specifier.startsWith('../');
+        if (!isRelative) throw err;
+        const candidates: string[] = [];
+        if (specifier.endsWith('.js')) {
+          candidates.push(`${specifier.slice(0, -3)}.ts`);
+        } else if (specifier.endsWith('.mjs')) {
+          candidates.push(`${specifier.slice(0, -4)}.mts`);
+        } else if (extname(specifier) === '') {
+          candidates.push(`${specifier}.ts`, `${specifier}/index.ts`, `${specifier}.mts`);
+        }
+        for (const candidate of candidates) {
+          try {
+            return nextResolve(candidate, context);
+          } catch {
+            continue;
+          }
+        }
+        throw err;
+      }
+    },
+  });
+}
+
+function discoverFiles(dir: string, models: string[], locks: string[]): void {
   const entries = readdirSync(dir, { withFileTypes: true });
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     if (entry.isDirectory()) {
       if (!IGNORED_DIRS.has(entry.name)) {
-        discoverModels(resolve(dir, entry.name), out);
+        discoverFiles(resolve(dir, entry.name), models, locks);
       }
       continue;
     }
-    if (entry.isFile() && entry.name.endsWith('.model.ts')) {
-      out.push(resolve(dir, entry.name));
+    if (entry.isFile()) {
+      if (entry.name.endsWith('.model.ts')) {
+        models.push(resolve(dir, entry.name));
+      } else if (entry.name.endsWith('.model.lock.json')) {
+        locks.push(resolve(dir, entry.name));
+      }
     }
   }
 }
@@ -41,8 +80,24 @@ function isModel(value: unknown): value is Model<unknown> {
   if (typeof candidate.spec !== 'object' || candidate.spec === null) {
     return false;
   }
-  const spec = candidate.spec as { readonly init?: unknown; readonly actions?: unknown; readonly invariants?: unknown; readonly faults?: unknown };
-  return Array.isArray(spec.init) && typeof spec.actions === 'object' && spec.actions !== null && typeof spec.invariants === 'object' && spec.invariants !== null && typeof spec.faults === 'object' && spec.faults !== null;
+  const spec = candidate.spec as {
+    readonly subjects?: unknown;
+    readonly init?: unknown;
+    readonly actions?: unknown;
+    readonly invariants?: unknown;
+    readonly faults?: unknown;
+  };
+  return (
+    typeof spec.subjects === 'object' &&
+    spec.subjects !== null &&
+    Array.isArray(spec.init) &&
+    typeof spec.actions === 'object' &&
+    spec.actions !== null &&
+    typeof spec.invariants === 'object' &&
+    spec.invariants !== null &&
+    typeof spec.faults === 'object' &&
+    spec.faults !== null
+  );
 }
 
 function sortedRecord(entries: readonly [string, string][]): Record<string, string> {
@@ -56,6 +111,10 @@ function sortedRecord(entries: readonly [string, string][]): Record<string, stri
 
 function buildLock(m: Model<unknown>, result: CheckResult<unknown>): string {
   const spec = m.spec;
+  const subjects: Record<string, readonly string[]> = {};
+  for (const subjectName of Object.keys(result.subjects).sort()) {
+    subjects[subjectName] = [...(result.subjects[subjectName] ?? [])].sort();
+  }
   const actions = Object.keys(spec.actions).sort();
   const environment = spec.environment !== undefined ? Object.keys(spec.environment).sort() : [];
   const invariants = sortedRecord(
@@ -73,12 +132,16 @@ function buildLock(m: Model<unknown>, result: CheckResult<unknown>): string {
     faults[faultName] = [...broken].sort();
   }
   const summary: LockSummary = {
+    subjects,
     actions,
     environment,
     invariants,
     steps,
     reachable,
     faults,
+    hasBound: spec.bound !== undefined,
+    hasTerminal: spec.terminal !== undefined,
+    maxStates: spec.maxStates ?? DEFAULT_MAX_STATES,
   };
   return JSON.stringify(summary, null, 2) + '\n';
 }
@@ -92,17 +155,16 @@ function lockPathFor(modelPath: string): string {
 function formatTrace(m: Model<unknown>, trace: Trace): string {
   const lines: string[] = [];
   lines.push(`  init: ${JSON.stringify(trace.init)}`);
-  let currentTrace: Trace = { init: trace.init, steps: [], ...(trace.fault !== undefined ? { fault: trace.fault } : {}) };
   for (let i = 0; i < trace.steps.length; i += 1) {
     const step = trace.steps[i]!;
-    currentTrace = {
+    const currentTrace: Trace = {
       init: trace.init,
       steps: trace.steps.slice(0, i + 1),
       ...(trace.fault !== undefined ? { fault: trace.fault } : {}),
     };
     const replayed = replay(m, currentTrace);
     const paramText = step.param !== undefined ? `(${JSON.stringify(step.param)})` : '';
-    const stateText = replayed.ok ? ` -> ${JSON.stringify(replayed.finalState)}` : '';
+    const stateText = replayed.error === undefined ? ` -> ${JSON.stringify(replayed.finalState)}` : '';
     lines.push(`  ${i + 1}. [${step.kind}] ${step.action}${paramText}${stateText}`);
   }
   lines.push(`  trace JSON: ${JSON.stringify(trace)}`);
@@ -117,7 +179,7 @@ async function main(): Promise<void> {
   const args = argv.slice(2);
   if (args.length === 0 || args[0] !== 'check') {
     usage();
-    exit(1);
+    exit(2);
   }
 
   let writeLock = false;
@@ -129,13 +191,14 @@ async function main(): Promise<void> {
     } else if (arg.startsWith('-')) {
       stderr.write(`Unknown option: ${arg}\n`);
       usage();
-      exit(1);
+      exit(2);
     } else {
       fileArgs.push(resolve(cwd(), arg));
     }
   }
 
   const files: string[] = [];
+  const discoveredLocks: string[] = [];
   if (fileArgs.length > 0) {
     for (const f of fileArgs) {
       let exists = false;
@@ -146,20 +209,34 @@ async function main(): Promise<void> {
       }
       if (!exists) {
         stderr.write(`Model file not found: ${f}\n`);
-        exit(1);
+        exit(2);
       }
       files.push(f);
     }
   } else {
-    discoverModels(cwd(), files);
+    discoverFiles(cwd(), files, discoveredLocks);
   }
 
   if (files.length === 0) {
     stderr.write('No *.model.ts files found.\n');
-    exit(1);
+    exit(2);
   }
 
-  let allPassed = true;
+  installTsResolveHooks();
+
+  let hasLoadError = false;
+  let hasCheckFailure = false;
+
+  if (fileArgs.length === 0) {
+    const expectedLocks = new Set(files.map((f) => lockPathFor(f)));
+    for (const lockFile of discoveredLocks) {
+      if (!expectedLocks.has(lockFile)) {
+        const relLock = relative(cwd(), lockFile) || lockFile;
+        stderr.write(`FAIL ${relLock}: orphan lockfile (matching *.model.ts file not found)\n`);
+        hasCheckFailure = true;
+      }
+    }
+  }
 
   for (const filePath of files) {
     const relPath = relative(cwd(), filePath) || filePath;
@@ -168,31 +245,33 @@ async function main(): Promise<void> {
       mod = (await import(pathToFileURL(filePath).href)) as Record<string, unknown>;
     } catch (err) {
       stderr.write(`FAIL ${relPath}: failed to import (${err instanceof Error ? err.message : String(err)})\n`);
-      allPassed = false;
+      hasLoadError = true;
       continue;
     }
 
-    let foundModel: Model<unknown> | null = null;
-    if (isModel(mod['default'])) {
-      foundModel = mod['default'];
-    } else {
-      for (const key of Object.keys(mod)) {
-        if (isModel(mod[key])) {
-          foundModel = mod[key];
-          break;
-        }
+    const foundModels = new Set<Model<unknown>>();
+    for (const key of Object.keys(mod)) {
+      const value = mod[key];
+      if (isModel(value)) {
+        foundModels.add(value);
       }
     }
 
-    if (foundModel === null) {
+    if (foundModels.size === 0) {
       stderr.write(`FAIL ${relPath}: no exported statewalk model found\n`);
-      allPassed = false;
+      hasLoadError = true;
+      continue;
+    }
+    if (foundModels.size > 1) {
+      stderr.write(`FAIL ${relPath}: file exports ${foundModels.size} models; export exactly one model per file\n`);
+      hasLoadError = true;
       continue;
     }
 
+    const foundModel = Array.from(foundModels)[0]!;
     const result = check(foundModel);
     if (!result.ok) {
-      allPassed = false;
+      hasCheckFailure = true;
       stderr.write(`FAIL ${relPath}\n`);
       for (const failure of result.failures) {
         stderr.write(`- [${failure.kind}] ${failure.message}\n`);
@@ -208,7 +287,6 @@ async function main(): Promise<void> {
     const relLock = relative(cwd(), lockFile) || lockFile;
 
     if (writeLock) {
-      statSync(dirname(lockFile));
       writeFileSync(lockFile, expectedLock, 'utf8');
       stdout.write(`PASS ${relPath} (wrote ${relLock})\n`);
     } else {
@@ -219,10 +297,10 @@ async function main(): Promise<void> {
         existingLock = null;
       }
       if (existingLock === null) {
-        allPassed = false;
+        hasCheckFailure = true;
         stderr.write(`FAIL ${relPath}: missing lockfile ${relLock} (run with --write)\n`);
       } else if (existingLock !== expectedLock) {
-        allPassed = false;
+        hasCheckFailure = true;
         stderr.write(`FAIL ${relPath}: lockfile ${relLock} is out of date (run with --write)\n`);
       } else {
         stdout.write(`PASS ${relPath}\n`);
@@ -230,7 +308,10 @@ async function main(): Promise<void> {
     }
   }
 
-  if (!allPassed) {
+  if (hasLoadError) {
+    exit(2);
+  }
+  if (hasCheckFailure) {
     exit(1);
   }
 }

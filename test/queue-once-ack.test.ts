@@ -1,13 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
-
-type Effect =
-  | { readonly type: 'send'; readonly attempt: number }
-  | { readonly type: 'ack' }
-  | { readonly type: 'dlq' };
-
-type Outcome = 'ok' | 'temp_fail' | 'perm_fail';
+import * as queueProd from './fixtures/queue-prod.ts';
+import type { Effect, Outcome } from './fixtures/queue-prod.ts';
 
 type QueueWorld = {
   readonly phase: 'queued' | 'running' | 'applying' | 'dlq_queued' | 'dlq_running' | 'done' | 'lost';
@@ -21,22 +16,11 @@ type QueueWorld = {
 
 const MAX_ENVELOPES = 2;
 
-const queueProd = {
-  onResult(outcome: Outcome, attempt: number, maxEnvelopes: number): readonly Effect[] {
-    if (outcome === 'ok') {
-      return [{ type: 'ack' }];
-    }
-    if (outcome === 'perm_fail' || attempt >= maxEnvelopes) {
-      return [{ type: 'dlq' }, { type: 'ack' }];
-    }
-    return [{ type: 'send', attempt: attempt + 1 }, { type: 'ack' }];
-  },
-};
-
 test('QueueOnceAck passes clean, ackBeforeSend yields exact 4-step shortest counterexample, replay reproduces it', () => {
   const prod = uses(queueProd);
 
   const queueModel = model<QueueWorld>({
+    subjects: { queue: prod },
     init: [
       {
         phase: 'queued',
@@ -133,7 +117,7 @@ test('QueueOnceAck passes clean, ackBeforeSend yields exact 4-step shortest coun
     faults: {
       ackBeforeSend: {
         swap: {
-          onResult(outcome: Outcome, attempt: number, maxEnvelopes: number): readonly Effect[] {
+          'queue.onResult'(outcome: Outcome, attempt: number, maxEnvelopes: number): readonly Effect[] {
             if (outcome === 'ok') {
               return [{ type: 'ack' }];
             }
@@ -167,7 +151,8 @@ test('QueueOnceAck passes clean, ackBeforeSend yields exact 4-step shortest coun
   assert.equal(lossViolation.trace.steps[3]?.kind, 'environment');
 
   const replayed = replay(queueModel, lossViolation.trace);
-  assert.equal(replayed.ok, true, replayed.error);
+  assert.equal(replayed.ok, false);
+  assert.equal(replayed.error, undefined);
   assert.ok(replayed.violated.includes('noSilentJobLoss'));
   assert.equal(replayed.finalState.phase, 'lost');
 });

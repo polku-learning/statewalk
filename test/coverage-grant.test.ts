@@ -1,25 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
+import * as grantProd from './fixtures/grant-prod.ts';
 
 type GrantWorld = {
   readonly remaining: number;
   readonly frozen: boolean;
 };
 
-const grantProd = {
-  canApply(remaining: number, frozen: boolean, amount: number): boolean {
-    return !frozen && remaining >= amount;
-  },
-  applyGrant(remaining: number, amount: number): number {
-    return remaining - amount;
-  },
-};
-
 test('CoverageGrant enforces 2-state steps.neverApplyWhileFrozen with zero ghost variables', () => {
   const prod = uses(grantProd);
 
   const grantModel = model<GrantWorld>({
+    subjects: { grant: prod },
     init: [{ remaining: 2, frozen: false }],
     actions: {
       apply: {
@@ -58,7 +51,7 @@ test('CoverageGrant enforces 2-state steps.neverApplyWhileFrozen with zero ghost
     faults: {
       skipFrozenCheck: {
         swap: {
-          canApply(remaining: number, _frozen: boolean, amount: number): boolean {
+          'grant.canApply'(remaining: number, _frozen: boolean, amount: number): boolean {
             return remaining >= amount;
           },
         },
@@ -66,7 +59,7 @@ test('CoverageGrant enforces 2-state steps.neverApplyWhileFrozen with zero ghost
       },
       allowOverdraw: {
         swap: {
-          canApply(remaining: number, frozen: boolean, _amount: number): boolean {
+          'grant.canApply'(remaining: number, frozen: boolean, _amount: number): boolean {
             return !frozen && remaining > 0;
           },
         },
@@ -86,6 +79,7 @@ test('CoverageGrant enforces 2-state steps.neverApplyWhileFrozen with zero ghost
   assert.equal(frozenViol.trace.steps[1]?.action, 'apply');
 
   const replayed = replay(grantModel, frozenViol.trace);
-  assert.equal(replayed.ok, true, replayed.error);
+  assert.equal(replayed.ok, false);
+  assert.equal(replayed.error, undefined);
   assert.ok(replayed.violated.includes('neverApplyWhileFrozen'));
 });

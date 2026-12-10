@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
+import * as cacheProd from './fixtures/cache-prod.ts';
+import type { CacheState } from './fixtures/cache-prod.ts';
 
-type CacheState = 'empty' | 'pending' | 'resolved_ok' | 'resolved_err';
 type ReqState = 'idle' | 'waiting' | 'got_ok' | 'got_err';
 
 type CacheWorld = {
@@ -16,19 +17,15 @@ type CacheWorld = {
   readonly r2AfterRecovery: boolean;
 };
 
-const cacheProd = {
-  nextCacheOnError(cacheState: CacheState, sameGen: boolean): CacheState {
-    if (sameGen && cacheState === 'resolved_err') {
-      return 'empty';
-    }
-    return cacheState;
-  },
-};
+function bothFinished(w: CacheWorld): boolean {
+  return (w.r1State === 'got_ok' || w.r1State === 'got_err') && (w.r2State === 'got_ok' || w.r2State === 'got_err');
+}
 
 test('ConfigSecretCache models concurrent 2-request race with cacheGen + 1 and LatchOnError fault', () => {
   const prod = uses(cacheProd);
 
   const cacheModel = model<CacheWorld>({
+    subjects: { cache: prod },
     init: [
       {
         secretsHealthy: false,
@@ -111,7 +108,7 @@ test('ConfigSecretCache models concurrent 2-request race with cacheGen + 1 and L
     },
     environment: {
       secretsRecover: {
-        when: (w) => !w.secretsHealthy,
+        when: (w) => !w.secretsHealthy && !bothFinished(w),
         next: (w) => ({ ...w, secretsHealthy: true }),
       },
       resolveOk: {
@@ -133,11 +130,11 @@ test('ConfigSecretCache models concurrent 2-request race with cacheGen + 1 and L
         holds: (w) => !w.r2AfterRecovery || w.r2State !== 'got_err',
       },
     },
-    terminal: (w) => (w.r1State === 'got_ok' || w.r1State === 'got_err') && (w.r2State === 'got_ok' || w.r2State === 'got_err'),
+    terminal: (w) => bothFinished(w),
     faults: {
       LatchOnError: {
         swap: {
-          nextCacheOnError(cacheState: CacheState): CacheState {
+          'cache.nextCacheOnError'(cacheState: CacheState): CacheState {
             return cacheState;
           },
         },
@@ -152,6 +149,7 @@ test('ConfigSecretCache models concurrent 2-request race with cacheGen + 1 and L
   const latchViol = result.faults['LatchOnError']?.violations['noPermanentFailureLatch'];
   assert.ok(latchViol !== undefined);
   const replayed = replay(cacheModel, latchViol.trace);
-  assert.equal(replayed.ok, true, replayed.error);
+  assert.equal(replayed.ok, false);
+  assert.equal(replayed.error, undefined);
   assert.ok(replayed.violated.includes('noPermanentFailureLatch'));
 });
