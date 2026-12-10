@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { env, execPath } from 'node:process';
+import { execPath } from 'node:process';
 import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
@@ -137,7 +138,7 @@ test('check() enriches constant-field vacuity with stuck value and fault mismatc
   assert.ok(capFailure !== undefined, JSON.stringify(res.failures, null, 2));
   assert.equal(
     capFailure.message,
-    'State field "cap" never changes value across reachable states (stuck at 10)',
+    'State field "cap" never changes value across reachable transitions (stuck at 10)',
   );
 
   const jumpFailure = res.failures.find((f) => f.kind === 'fault' && f.message.includes('Fault "jumpHigh"'));
@@ -156,8 +157,7 @@ test('check() enriches constant-field vacuity with stuck value and fault mismatc
 });
 
 test('CLI statewalk check prints stuck value and actual broken properties to stderr', () => {
-  const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
-  const dir = mkdtempSync(join(baseTmp, 'statewalk-diag-'));
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-diag-'));
   try {
     writeFileSync(
       join(dir, 'prod.ts'),
@@ -200,7 +200,7 @@ test('CLI statewalk check prints stuck value and actual broken properties to std
     const res = runCli(['check', modelFile], dir);
     assert.equal(res.status, 1);
     assert.ok(
-      res.stderr.includes('State field "cap" never changes value across reachable states (stuck at 10)'),
+      res.stderr.includes('State field "cap" never changes value across reachable transitions (stuck at 10)'),
       res.stderr,
     );
     assert.ok(
