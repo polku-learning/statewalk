@@ -184,6 +184,7 @@ function validateJson(value: unknown, path: string, seen: Set<object>): void {
 }
 
 function deepCloneAndFreeze<T>(value: T): T {
+  if (typeof value === 'number') return (Object.is(value, -0) ? 0 : value) as unknown as T;
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return Object.freeze(value.map((item) => deepCloneAndFreeze(item))) as unknown as T;
   const src = value as Record<string, unknown>;
@@ -1130,9 +1131,12 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
 
   const overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
   if (trace.fault !== undefined) {
-    const faultSpec = spec.faults[trace.fault];
+    const faultSpec =
+      typeof trace.fault === 'string' && Object.hasOwn(spec.faults, trace.fault)
+        ? spec.faults[trace.fault]
+        : undefined;
     if (faultSpec === undefined) {
-      return { status: 'error', finalState: trace.init, violated: [], error: `Unknown fault "${trace.fault}"` };
+      return { status: 'error', finalState: trace.init, violated: [], error: `Unknown fault "${String(trace.fault)}"` };
     }
     for (const swapKey of Object.keys(faultSpec.swap)) {
       const swapFn = faultSpec.swap[swapKey]!;
@@ -1180,9 +1184,21 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
 
       for (let i = 0; i < trace.steps.length; i += 1) {
         const step = trace.steps[i]!;
-        const actionSpec = (step.kind === 'action' ? spec.actions : spec.environment)?.[step.action];
+        if (step.kind !== 'action' && step.kind !== 'environment') {
+          return {
+            status: 'error',
+            finalState: current,
+            violated: Array.from(violated),
+            error: `Step ${i}: invalid step kind "${String(step.kind)}"`,
+          };
+        }
+        const actionMap = step.kind === 'action' ? spec.actions : spec.environment;
+        const actionSpec =
+          actionMap !== undefined && typeof step.action === 'string' && Object.hasOwn(actionMap, step.action)
+            ? actionMap[step.action]
+            : undefined;
         if (actionSpec === undefined) {
-          return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: unknown ${step.kind} "${step.action}"` };
+          return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: unknown ${step.kind} "${String(step.action)}"` };
         }
         if (actionSpec.params === undefined && step.param !== undefined) {
           return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: unexpected param for parameterless ${step.kind} "${step.action}"` };
