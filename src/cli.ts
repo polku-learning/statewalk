@@ -346,20 +346,62 @@ function lockPathFor(modelPath: string): string {
   return `${base}.lock.json`;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function canonicalKey(value: unknown): string {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalKey(item)).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
+}
+
+function formatStateDiff(prev: unknown, next: unknown): string {
+  if (isPlainObject(prev) && isPlainObject(next)) {
+    const changes: string[] = [];
+    for (const key of Object.keys(prev)) {
+      if (!Object.prototype.hasOwnProperty.call(next, key)) {
+        changes.push(`-${key}`);
+      } else if (canonicalKey(prev[key]) !== canonicalKey(next[key])) {
+        changes.push(`${key}: ${JSON.stringify(prev[key])} -> ${JSON.stringify(next[key])}`);
+      }
+    }
+    for (const key of Object.keys(next)) {
+      if (!Object.prototype.hasOwnProperty.call(prev, key)) {
+        changes.push(`+${key}: ${JSON.stringify(next[key])}`);
+      }
+    }
+    return changes.length === 0 ? '(no state change)' : changes.join(', ');
+  }
+  return canonicalKey(prev) === canonicalKey(next) ? '(no state change)' : JSON.stringify(next);
+}
+
 function formatTrace(m: Model<unknown>, trace: Trace): string {
+  const replayed = replay(m, trace);
   const lines: string[] = [];
+  if (trace.fault !== undefined) {
+    lines.push(`  fault: ${trace.fault}`);
+  }
   lines.push(`  init: ${JSON.stringify(trace.init)}`);
   for (let i = 0; i < trace.steps.length; i += 1) {
     const step = trace.steps[i]!;
-    const currentTrace: Trace = {
-      init: trace.init,
-      steps: trace.steps.slice(0, i + 1),
-      ...(trace.fault !== undefined ? { fault: trace.fault } : {}),
-    };
-    const replayed = replay(m, currentTrace);
     const paramText = step.param !== undefined ? `(${JSON.stringify(step.param)})` : '';
-    const stateText = replayed.status !== 'error' ? ` -> ${JSON.stringify(replayed.finalState)}` : '';
+    let stateText = '';
+    if (replayed.status === 'error' && replayed.failedStep === i) {
+      stateText = ` -> ERROR: ${replayed.error}`;
+    } else if (i + 1 < replayed.states.length) {
+      stateText = ` -> ${formatStateDiff(replayed.states[i], replayed.states[i + 1])}`;
+    }
     lines.push(`  ${i + 1}. [${step.kind}] ${step.action}${paramText}${stateText}`);
+  }
+  if (replayed.status === 'error' && (replayed.failedStep === undefined || replayed.failedStep >= trace.steps.length)) {
+    lines.push(`  error: ${replayed.error}`);
   }
   lines.push(`  trace JSON: ${JSON.stringify(trace)}`);
   return lines.join('\n');

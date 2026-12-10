@@ -1,0 +1,439 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { env, execPath } from 'node:process';
+import test from 'node:test';
+import { check, model, replay, uses } from '../dist/index.js';
+import * as counterProd from './fixtures/counter-prod.ts';
+import { buildConfigSecretCache, buildQueueOnceAck } from './fixtures/reference-models.ts';
+
+const REPO_ROOT = resolve(import.meta.dirname, '..');
+const CLI_PATH = resolve(REPO_ROOT, 'dist/cli.js');
+const DIST_INDEX_URL = new URL('../dist/index.js', import.meta.url).href;
+
+function runCli(args: readonly string[], cwd: string): { readonly status: number; readonly stdout: string; readonly stderr: string } {
+  try {
+    const out = execFileSync(execPath, [CLI_PATH, ...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { status: 0, stdout: out, stderr: '' };
+  } catch (err) {
+    const e = err as { readonly status?: number; readonly stdout?: string; readonly stderr?: string };
+    return {
+      status: e.status ?? 1,
+      stdout: e.stdout ?? '',
+      stderr: e.stderr ?? '',
+    };
+  }
+}
+
+test('replay() returns full state history on ok/violated traces and failedStep with prefix states on errors', () => {
+  const prod = uses(counterProd);
+  const m = model<{ readonly n: number; readonly tag: string }>({
+    subjects: { counter: prod },
+    init: [{ n: 0, tag: 'init' }],
+    actions: {
+      step: {
+        when: (w) => w.n < 3,
+        next: (w) => ({ n: prod.inc(w.n), tag: `s${prod.inc(w.n)}` }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    terminal: (w) => w.n === 3,
+    faults: {
+      explode: {
+        swap: {
+          'counter.inc': (n: number) => {
+            if (n === 1) throw new Error('boom at n=1');
+            return n + 1;
+          },
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const okRes = replay(m, {
+    init: { n: 0, tag: 'init' },
+    steps: [
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+    ],
+  });
+  assert.equal(okRes.status, 'ok');
+  assert.deepEqual(okRes.states, [
+    { n: 0, tag: 'init' },
+    { n: 1, tag: 's1' },
+    { n: 2, tag: 's2' },
+  ]);
+  assert.deepEqual(okRes.finalState, okRes.states[okRes.states.length - 1]);
+
+  const violRes = replay(m, {
+    init: { n: 0, tag: 'init' },
+    steps: [
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+    ],
+  });
+  assert.equal(violRes.status, 'violated');
+  assert.equal(violRes.states.length, 4);
+  assert.deepEqual(violRes.states[3], { n: 3, tag: 's3' });
+  assert.ok(violRes.violated.includes('bounded'));
+
+  const stepErr = replay(m, {
+    init: { n: 0, tag: 'init' },
+    fault: 'explode',
+    steps: [
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+    ],
+  });
+  assert.equal(stepErr.status, 'error');
+  assert.equal(stepErr.failedStep, 1);
+  assert.match(stepErr.error, /boom at n=1/);
+  assert.deepEqual(stepErr.states, [
+    { n: 0, tag: 'init' },
+    { n: 1, tag: 's1' },
+  ]);
+  assert.deepEqual(stepErr.finalState, { n: 1, tag: 's1' });
+
+  const initErr = replay(m, {
+    init: { n: 99, tag: 'bad' },
+    steps: [],
+  });
+  assert.equal(initErr.status, 'error');
+  assert.equal(initErr.failedStep, undefined);
+  assert.deepEqual(initErr.states, []);
+
+  const mPostErr = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { ok: { claim: 'ok', holds: () => true } },
+    terminal: (w) => {
+      if (w.n === 1) throw new Error('terminal boom');
+      return false;
+    },
+    faults: {},
+  });
+  const postErr = replay(mPostErr, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(postErr.status, 'error');
+  assert.equal(postErr.failedStep, undefined);
+  assert.match(postErr.error, /terminal boom/);
+  assert.deepEqual(postErr.states, [{ n: 0 }, { n: 1 }]);
+});
+
+test('recordViolation omits redundant leading kind prefix for invariants and deadlocks', () => {
+  const queueRes = check(buildQueueOnceAck());
+  assert.equal(queueRes.verdict, 'verified');
+  const queueViol = queueRes.faults['ackBeforeSend']?.violations['noSilentJobLoss'];
+  assert.ok(queueViol !== undefined);
+  const queueReplay = replay(buildQueueOnceAck(), queueViol.trace);
+  assert.equal(queueReplay.status, 'violated');
+  assert.equal(queueReplay.states.length, queueViol.trace.steps.length + 1);
+
+  const cacheRes = check(buildConfigSecretCache());
+  assert.equal(cacheRes.verdict, 'verified');
+  const cacheViol = cacheRes.faults['LatchOnError']?.violations['noPermanentFailureLatch'];
+  assert.ok(cacheViol !== undefined);
+  const cacheReplay = replay(buildConfigSecretCache(), cacheViol.trace);
+  assert.equal(cacheReplay.status, 'violated');
+  assert.equal(cacheReplay.states.length, cacheViol.trace.steps.length + 1);
+
+  const prod = uses(counterProd);
+  const mBroken = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      noSilentJobLoss: { claim: 'n stays below 2', holds: (w) => w.n < 2 },
+    },
+    faults: {},
+  });
+  const brokenRes = check(mBroken);
+  assert.equal(brokenRes.verdict, 'counterexample');
+  const invFailure = brokenRes.failures.find((f) => f.kind === 'invariant');
+  assert.ok(invFailure !== undefined);
+  assert.equal(invFailure.message, '"noSilentJobLoss" violated: n stays below 2');
+  const deadFailure = brokenRes.failures.find((f) => f.kind === 'deadlock');
+  assert.ok(deadFailure !== undefined);
+  assert.equal(deadFailure.message, 'No non-terminal deadlock state');
+});
+
+test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object states, deduplicated headers, fault headers, purity errors, and runs replay once per trace', () => {
+  const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
+  const dir = mkdtempSync(join(baseTmp, 'statewalk-trace-cli-'));
+  try {
+    writeFileSync(
+      join(dir, 'prod.ts'),
+      [
+        'export function inc(n: number): number {',
+        '  return n + 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const multiFieldModel = join(dir, 'broken-queue.model.ts');
+    writeFileSync(
+      multiFieldModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'type W = { readonly queued: number; readonly sent: number; readonly acked: number; readonly extra?: string };',
+        'export default model<W>({',
+        '  subjects: { q: prod },',
+        '  init: [{ queued: 1, sent: 0, acked: 0 }],',
+        '  actions: {',
+        '    tag: {',
+        '      when: (w) => w.queued === 1 && w.extra === undefined && w.acked === 0,',
+        '      next: (w) => ({ ...w, extra: "tagged" }),',
+        '    },',
+        '    noop: {',
+        '      when: (w) => w.extra === "tagged" && w.sent === 0,',
+        '      next: (w) => w,',
+        '    },',
+        '    dropTagAndAck: {',
+        '      when: (w) => w.extra === "tagged" && w.acked === 0,',
+        '      next: (w) => ({ queued: w.queued, sent: w.sent, acked: prod.inc(w.acked) }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    noSilentJobLoss: { claim: "acked never exceeds sent", holds: (w) => w.acked <= w.sent },',
+        '  },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const multiRes = runCli(['check', multiFieldModel], dir);
+    assert.equal(multiRes.status, 1);
+    assert.ok(multiRes.stderr.includes('- [invariant] "noSilentJobLoss" violated: acked never exceeds sent'), multiRes.stderr);
+    assert.ok(multiRes.stderr.includes('- [deadlock] No non-terminal deadlock state'), multiRes.stderr);
+    assert.equal(multiRes.stderr.includes('[invariant] invariant '), false, multiRes.stderr);
+    assert.equal(multiRes.stderr.includes('[deadlock] deadlock '), false, multiRes.stderr);
+    assert.ok(multiRes.stderr.includes('  init: {"queued":1,"sent":0,"acked":0}'), multiRes.stderr);
+    assert.ok(multiRes.stderr.includes('  1. [action] tag -> +extra: "tagged"'), multiRes.stderr);
+    assert.ok(multiRes.stderr.includes('  2. [action] dropTagAndAck -> acked: 0 -> 1, -extra') || multiRes.stderr.includes('  2. [action] dropTagAndAck -> -extra, acked: 0 -> 1'), multiRes.stderr);
+    assert.equal(multiRes.stderr.includes('-> {"queued":1'), false, multiRes.stderr);
+    assert.ok(multiRes.stderr.includes('  trace JSON: '), multiRes.stderr);
+
+    const mutateModel = join(dir, 'mutate.model.ts');
+    writeFileSync(
+      mutateModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model<{ readonly items: number[] }>({',
+        '  subjects: { s: prod },',
+        '  init: [{ items: [] }],',
+        '  actions: {',
+        '    push: {',
+        '      when: (w) => w.items.length < 2,',
+        '      next: (w) => {',
+        '        w.items.push(prod.inc(0));',
+        '        return w;',
+        '      },',
+        '    },',
+        '  },',
+        '  invariants: { ok: { claim: "length <= 2", holds: (w) => w.items.length <= 2 } },',
+        '  terminal: (w) => w.items.length === 2,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const mutateRes = runCli(['check', mutateModel], dir);
+    assert.equal(mutateRes.status, 1);
+    assert.match(mutateRes.stderr, /  1\. \[action\] push -> ERROR: .+/);
+
+    const faultErrorModel = join(dir, 'fault-error.model.ts');
+    writeFileSync(
+      faultErrorModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0, keep: true }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n), keep: !w.keep }),',
+        '    },',
+        '  },',
+        '  invariants: { bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    crashOnSecond: {',
+        '      swap: {',
+        '        "counter.inc": (n: number) => {',
+        '          if (n === 1) throw new Error("fault crash at step 2");',
+        '          return n + 1;',
+        '        },',
+        '      },',
+        '      breaks: ["bounded"],',
+        '    },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const faultRes = runCli(['check', faultErrorModel], dir);
+    assert.equal(faultRes.status, 1);
+    assert.ok(faultRes.stderr.includes('  fault: crashOnSecond\n  init: {"n":0,"keep":true}'), faultRes.stderr);
+    assert.ok(faultRes.stderr.includes('  1. [action] step -> n: 0 -> 1, keep: true -> false'), faultRes.stderr);
+    assert.ok(faultRes.stderr.includes('  2. [action] step -> ERROR: fault crash at step 2'), faultRes.stderr);
+
+    const scalarModel = join(dir, 'scalar.model.ts');
+    writeFileSync(
+      scalarModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model<number>({',
+        '  subjects: { counter: prod },',
+        '  init: [0],',
+        '  actions: {',
+        '    inc: { when: (w) => w < 2, next: (w) => prod.inc(w) },',
+        '    stay: { when: (w) => w === 2, next: (w) => w },',
+        '  },',
+        '  invariants: { lt2: { claim: "w < 2", holds: (w) => w < 2 } },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const scalarRes = runCli(['check', scalarModel], dir);
+    assert.equal(scalarRes.status, 1);
+    assert.ok(scalarRes.stderr.includes('  init: 0'), scalarRes.stderr);
+    assert.ok(scalarRes.stderr.includes('  1. [action] inc -> 1'), scalarRes.stderr);
+    assert.ok(scalarRes.stderr.includes('  2. [action] inc -> 2'), scalarRes.stderr);
+
+    const stepInvNoopModel = join(dir, 'noop-step.model.ts');
+    writeFileSync(
+      stepInvNoopModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    inc: { when: (w) => w.n < 1, next: (w) => ({ n: prod.inc(w.n) }) },',
+        '    noop: { when: (w) => w.n === 1, next: (w) => w },',
+        '  },',
+        '  invariants: { ok: { claim: "n <= 1", holds: (w) => w.n <= 1 } },',
+        '  steps: { noNoop: { claim: "noop forbidden", holds: (_p, s) => s.action !== "noop" } },',
+        '  terminal: (w) => w.n === 1,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const noopRes = runCli(['check', stepInvNoopModel], dir);
+    assert.equal(noopRes.status, 1);
+    assert.ok(noopRes.stderr.includes('  2. [action] noop -> (no state change)'), noopRes.stderr);
+
+    const countFile = join(dir, 'call-count.txt');
+    writeFileSync(
+      join(dir, 'counted-prod.ts'),
+      [
+        'import { writeFileSync } from "node:fs";',
+        'let calls = 0;',
+        'export function inc(n: number): number {',
+        '  calls += 1;',
+        `  writeFileSync(${JSON.stringify(countFile)}, String(calls), "utf8");`,
+        '  return n + 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const linearModel = join(dir, 'linear.model.ts');
+    writeFileSync(
+      linearModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./counted-prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: { when: (w) => w.n < 6, next: (w) => ({ n: prod.inc(w.n) }) },',
+        '  },',
+        '  invariants: { lt6: { claim: "n < 6", holds: (w) => w.n < 6 } },',
+        '  terminal: (w) => w.n === 6,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const linearRes = runCli(['check', linearModel], dir);
+    assert.equal(linearRes.status, 1);
+    const totalCalls = Number(readFileSync(countFile, 'utf8'));
+    assert.equal(totalCalls, 30, `Expected 24 check calls + 6 single-pass replay calls = 30, got ${totalCalls}`);
+
+    const postErrorModel = join(dir, 'post-error.model.ts');
+    writeFileSync(
+      postErrorModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { when: (w) => w.n < 1, next: (w) => ({ n: prod.inc(w.n) }) } },',
+        '  invariants: { ok: { claim: "ok", holds: () => true } },',
+        '  terminal: (w) => {',
+        '    if (w.n === 1) throw new Error("post-step terminal error");',
+        '    return false;',
+        '  },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const postErrRes = runCli(['check', postErrorModel], dir);
+    assert.equal(postErrRes.status, 1);
+    assert.ok(postErrRes.stderr.includes('  1. [action] step -> n: 0 -> 1'), postErrRes.stderr);
+    assert.ok(postErrRes.stderr.includes('  error: post-step terminal error'), postErrRes.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

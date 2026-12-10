@@ -354,6 +354,9 @@ function assertAllCounterexamplesRoundTrip<W>(label: string, makeFresh: () => Mo
         replayed.violated.includes(v.property),
         `${label} [${v.property}]: replayed.violated=${JSON.stringify(replayed.violated)} missing ${v.property}`,
       );
+      assert.equal(replayed.states.length, trace.steps.length + 1, `${label} [${v.property}]: states length mismatch`);
+      assert.deepEqual(replayed.states[0], trace.init, `${label} [${v.property}]: states[0] mismatch`);
+      assert.deepEqual(replayed.states[replayed.states.length - 1], replayed.finalState, `${label} [${v.property}]: states[last] mismatch`);
     }
   }
   return allViolations.length;
@@ -450,6 +453,9 @@ test('Exhaustive 3-state all-edge-subsets (64 non-terminal + 15 terminal graphs)
       const replayed = replay(makeGraphModel(), v.trace);
       assert.equal(replayed.status, 'violated', `${tag} [${v.property}]: replay status`);
       assert.ok(replayed.violated.includes(v.property), `${tag} [${v.property}]: replay violated`);
+      assert.equal(replayed.states.length, v.trace.steps.length + 1, `${tag} [${v.property}]: states length`);
+      assert.deepEqual(replayed.states[0], v.trace.init, `${tag} [${v.property}]: states[0]`);
+      assert.deepEqual(replayed.states[replayed.states.length - 1], replayed.finalState, `${tag} [${v.property}]: states[last]`);
     }
   }
 });

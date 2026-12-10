@@ -71,9 +71,9 @@ export type CheckResult<W = JsonValue> =
     });
 
 export type ReplayResult<W> =
-  | { readonly status: 'ok'; readonly finalState: W }
-  | { readonly status: 'violated'; readonly finalState: W; readonly violated: readonly string[] }
-  | { readonly status: 'error'; readonly finalState: W; readonly violated: readonly string[]; readonly error: string };
+  | { readonly status: 'ok'; readonly finalState: W; readonly states: readonly W[] }
+  | { readonly status: 'violated'; readonly finalState: W; readonly states: readonly W[]; readonly violated: readonly string[] }
+  | { readonly status: 'error'; readonly finalState: W; readonly states: readonly W[]; readonly violated: readonly string[]; readonly error: string; readonly failedStep?: number };
 
 type SwapFn = (...args: readonly unknown[]) => unknown;
 type HandleScope = {
@@ -350,7 +350,8 @@ function recordViolation<W>(
   if (violations.has(property)) return;
   const trace = getTrace();
   violations.set(property, { property, kind, claim, trace });
-  failures.push({ kind, property, message: `${kind} "${property}" violated: ${claim}`, trace: trace as Trace });
+  const message = kind === 'deadlock' ? claim : `"${property}" violated: ${claim}`;
+  failures.push({ kind, property, message, trace: trace as Trace });
 }
 
 function isHardFailure(f: CheckFailure): boolean {
@@ -1098,12 +1099,12 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
   const spec = m.spec;
   const maxStatesRes = resolveMaxStates(spec.maxStates);
   if ('error' in maxStatesRes) {
-    return { status: 'error', finalState: trace.init, violated: [], error: maxStatesRes.error };
+    return { status: 'error', finalState: trace.init, states: [], violated: [], error: maxStatesRes.error };
   }
   const maxStates = maxStatesRes.value;
   const { map: subjectsMap, errors: subjectErrors } = resolveSubjects(spec.subjects);
   if (subjectErrors.length > 0) {
-    return { status: 'error', finalState: trace.init, violated: [], error: subjectErrors[0]! };
+    return { status: 'error', finalState: trace.init, states: [], violated: [], error: subjectErrors[0]! };
   }
 
   const overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
@@ -1113,13 +1114,13 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         ? spec.faults[trace.fault]
         : undefined;
     if (faultSpec === undefined) {
-      return { status: 'error', finalState: trace.init, violated: [], error: `Unknown fault "${String(trace.fault)}"` };
+      return { status: 'error', finalState: trace.init, states: [], violated: [], error: `Unknown fault "${String(trace.fault)}"` };
     }
     for (const swapKey of Object.keys(faultSpec.swap)) {
       const swapFn = faultSpec.swap[swapKey]!;
       const resolved = resolveSwapTarget(trace.fault, swapKey, subjectsMap);
       if ('error' in resolved) {
-        return { status: 'error', finalState: trace.init, violated: [], error: resolved.error };
+        return { status: 'error', finalState: trace.init, states: [], violated: [], error: resolved.error };
       }
       let map = overridesByHandle.get(resolved.handle);
       if (map === undefined) {
@@ -1137,18 +1138,21 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
 
   return withSubjectScopes(replayScopes, () => {
     let current: W = trace.init;
+    const states: W[] = [];
     const violated = new Set<string>();
+    let currentStep: number | undefined = undefined;
 
     try {
       const initState = validateAndFreeze(trace.init, 'trace.init');
       current = initState;
       const initKey = canonicalKey(initState);
       if (!spec.init.some((candidate) => canonicalKey(validateAndFreeze(candidate, 'init')) === initKey)) {
-        return { status: 'error', finalState: current, violated: [], error: 'trace.init does not match any model init state' };
+        return { status: 'error', finalState: current, states, violated: [], error: 'trace.init does not match any model init state' };
       }
       if (spec.bound !== undefined && !expectBool(spec.bound(initState), 'bound()')) {
-        return { status: 'error', finalState: current, violated: [], error: 'trace.init violates bound()' };
+        return { status: 'error', finalState: current, states, violated: [], error: 'trace.init violates bound()' };
       }
+      states.push(current);
 
       const checkInvs = (state: W): void => {
         for (const invName of Object.keys(spec.invariants)) {
@@ -1160,13 +1164,16 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       checkInvs(current);
 
       for (let i = 0; i < trace.steps.length; i += 1) {
+        currentStep = i;
         const step = trace.steps[i]!;
         if (step.kind !== 'action' && step.kind !== 'environment') {
           return {
             status: 'error',
             finalState: current,
+            states,
             violated: Array.from(violated),
             error: `Step ${i}: invalid step kind "${String(step.kind)}"`,
+            failedStep: i,
           };
         }
         const actionMap = step.kind === 'action' ? spec.actions : spec.environment;
@@ -1175,31 +1182,31 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             ? actionMap[step.action]
             : undefined;
         if (actionSpec === undefined) {
-          return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: unknown ${step.kind} "${String(step.action)}"` };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unknown ${step.kind} "${String(step.action)}"`, failedStep: i };
         }
         if (actionSpec.params === undefined && step.param !== undefined) {
-          return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: unexpected param for parameterless ${step.kind} "${step.action}"` };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unexpected param for parameterless ${step.kind} "${step.action}"`, failedStep: i };
         }
         const param = step.param !== undefined ? validateAndFreeze(step.param, `trace.steps[${i}].param`) : undefined;
         if (actionSpec.params !== undefined) {
           if (step.param === undefined) {
-            return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: missing required param for "${step.action}"` };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: missing required param for "${step.action}"`, failedStep: i };
           }
           const rawParams = actionSpec.params(current);
           if (!Array.isArray(rawParams)) {
-            return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: Action "${step.action}" params() must return an array` };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: Action "${step.action}" params() must return an array`, failedStep: i };
           }
           const validParams = deduplicateParams(validateAndFreeze(rawParams, `trace.steps[${i}].params`));
           if (!validParams.some((p) => canonicalKey(p) === canonicalKey(param))) {
-            return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"` };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i };
           }
         }
         if (actionSpec.when !== undefined && !expectBool(actionSpec.when(current, param), `Action "${step.action}" when()`)) {
-          return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled` };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i };
         }
         const next = validateAndFreeze(actionSpec.next(current, param), `trace.steps[${i}].next`);
         if (spec.bound !== undefined && !expectBool(spec.bound(next), 'bound()')) {
-          return { status: 'error', finalState: current, violated: Array.from(violated), error: `Step ${i}: next state violates bound()` };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i };
         }
         if (spec.steps !== undefined) {
           const stepInfo = makeStep(step.kind, step.action, actionSpec.params !== undefined, param);
@@ -1210,8 +1217,10 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           }
         }
         current = next;
+        states.push(current);
         checkInvs(current);
       }
+      currentStep = undefined;
 
       const actions = listActions(spec);
       const replayHooks: EvalHooks = {
@@ -1232,16 +1241,23 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         checkReplayReachable(spec, maxStates, actions, current, replayHooks, violated);
       } catch (err) {
         if (violated.size === 0) {
-          return { status: 'error', finalState: current, violated: [], error: errorMessage(err) };
+          return { status: 'error', finalState: current, states, violated: [], error: errorMessage(err) };
         }
       }
 
       if (violated.size === 0) {
-        return { status: 'ok', finalState: current };
+        return { status: 'ok', finalState: current, states };
       }
-      return { status: 'violated', finalState: current, violated: Array.from(violated) };
+      return { status: 'violated', finalState: current, states, violated: Array.from(violated) };
     } catch (err) {
-      return { status: 'error', finalState: current, violated: Array.from(violated), error: errorMessage(err) };
+      return {
+        status: 'error',
+        finalState: current,
+        states,
+        violated: Array.from(violated),
+        error: errorMessage(err),
+        ...(currentStep !== undefined ? { failedStep: currentStep } : {}),
+      };
     }
   });
 }
