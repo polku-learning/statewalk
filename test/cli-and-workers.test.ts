@@ -919,12 +919,20 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
     };
     assert.equal(installedPkg.repository?.url, 'git+https://github.com/polku-learning/statewalk.git');
 
+    const prodFile = join(consumerDir, 'prod.ts');
+    writeFileSync(
+      prodFile,
+      ['export function inc(n: number): number {', '  return n + 1;', '}', ''].join('\n'),
+      'utf8',
+    );
+
     const typecheckFile = join(consumerDir, 'typecheck-consumer.ts');
     writeFileSync(
       typecheckFile,
       [
         'import { check, model, replay, uses } from "statewalk";',
-        'const prod = uses({ inc: (n: number): number => n + 1 });',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
         'const m = model({',
         '  subjects: { counter: prod },',
         '  init: [{ n: 0 }],',
@@ -957,6 +965,7 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
         '--strict',
         '--noUncheckedIndexedAccess',
         '--exactOptionalPropertyTypes',
+        '--erasableSyntaxOnly',
         '--skipLibCheck',
         'false',
         '--module',
@@ -971,13 +980,7 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
     );
     assert.equal(tscRes.status, 0, `${tscRes.stdout}\n${tscRes.stderr}`);
 
-    const prodFile = join(consumerDir, 'prod.ts');
     const modelFile = join(consumerDir, 'multi-export.model.ts');
-    writeFileSync(
-      prodFile,
-      ['export function inc(n: number): number {', '  return n + 1;', '}', ''].join('\n'),
-      'utf8',
-    );
 
     const modelSource = (extraLine: string, claim = 'n never exceeds LIMIT'): string =>
       [
@@ -1536,5 +1539,342 @@ test('CLI lockfile always emits environment and records deterministic shortest c
     assert.deepEqual(envLock.faults, { overshoot: { safe: 2 } });
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model contract probes', () => {
+  const packDir = mkdtempSync(join(tmpdir(), 'statewalk-types-pack-'));
+  const consumerDir = mkdtempSync(join(tmpdir(), 'statewalk-types-consumer-'));
+  try {
+    const packRes = runCmd('npm', ['pack', '--json', '--pack-destination', packDir], REPO_ROOT);
+    assert.equal(packRes.status, 0, packRes.stderr);
+    const packInfo = JSON.parse(packRes.stdout) as readonly { readonly filename: string }[];
+    const packEntry = packInfo[0];
+    assert.ok(packEntry !== undefined, 'npm pack --json returned an empty array');
+    const tgzPath = join(packDir, packEntry.filename);
+
+    writeFileSync(
+      join(consumerDir, 'package.json'),
+      JSON.stringify({ name: 'statewalk-type-probes', private: true, type: 'module' }, null, 2) + '\n',
+      'utf8',
+    );
+    const installRes = runCmd('npm', ['install', '--no-audit', '--no-fund', tgzPath], consumerDir);
+    assert.equal(installRes.status, 0, installRes.stderr);
+
+    writeFileSync(
+      join(consumerDir, 'prod.ts'),
+      [
+        'export const LIMIT = 2;',
+        'export function add(n: number, delta: number): number {',
+        '  return n + delta;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const runTscProbe = (name: string, source: string, expectSuccess: boolean): void => {
+      const filePath = join(consumerDir, `${name}.ts`);
+      writeFileSync(filePath, source, 'utf8');
+      const res = runCmd(
+        execPath,
+        [
+          TSC_PATH,
+          '--noEmit',
+          '--strict',
+          '--noUncheckedIndexedAccess',
+          '--exactOptionalPropertyTypes',
+          '--erasableSyntaxOnly',
+          '--skipLibCheck',
+          'false',
+          '--module',
+          'NodeNext',
+          '--moduleResolution',
+          'NodeNext',
+          '--target',
+          'ES2024',
+          filePath,
+        ],
+        consumerDir,
+      );
+      if (expectSuccess) {
+        assert.equal(res.status, 0, `Probe "${name}" expected success, got:\n${res.stdout}\n${res.stderr}`);
+      } else {
+        assert.notEqual(res.status, 0, `Probe "${name}" expected tsc error, but compiled cleanly`);
+      }
+    };
+
+    runTscProbe(
+      'probe-1-unwrapped-subject',
+      [
+        'import { model } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'export const m = model({',
+        '  subjects: { counter: prodMod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prodMod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-2-wrong-param-annotation-when',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      params: () => [1, 2] as const,',
+        '      when: (w, p: string) => w.n < p.length,',
+        '      next: (w, p) => ({ n: prod.add(w.n, p) }),',
+        '    },',
+        '  },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-2b-wrong-param-annotation-next',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      params: () => [1, 2] as const,',
+        '      next: (w, p: string) => ({ n: prod.add(w.n, p.length) }),',
+        '    },',
+        '  },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-3-inferred-params-and-interface-state',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'interface World {',
+        '  readonly n: number;',
+        '  readonly tags: readonly string[];',
+        '}',
+        'const prod = uses(prodMod);',
+        'const init: readonly World[] = [{ n: 0, tags: [] }];',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init,',
+        '  actions: {',
+        '    step: {',
+        '      params: () => [1, 2] as const,',
+        '      when: (w, p) => {',
+        '        const exact: 1 | 2 = p;',
+        '        return w.n + exact <= 4;',
+        '      },',
+        '      next: (w, p) => {',
+        '        const exact: 1 | 2 = p;',
+        '        return { ...w, n: prod.add(w.n, exact) };',
+        '      },',
+        '    },',
+        '    reset: {',
+        '      when: (w, p) => {',
+        '        const none: undefined = p;',
+        '        return none === undefined && w.n > 0;',
+        '      },',
+        '      next: (w, p) => {',
+        '        const none: undefined = p;',
+        '        return none === undefined ? { ...w, n: 0 } : w;',
+        '      },',
+        '    },',
+        '  },',
+        '  environment: {',
+        '    tick: {',
+        '      next: (w) => w,',
+        '    },',
+        '  },',
+        '  invariants: { bounded: { claim: "n <= 4", holds: (w) => w.n <= 4 } },',
+        '  steps: {',
+        '    onlyStepOrTick: {',
+        '      claim: "step names are typed",',
+        '      holds: (_prev, step, _next) => {',
+        '        if (step.kind === "action") {',
+        '          const name: "step" | "reset" = step.action;',
+        '          return name === "step" || name === "reset";',
+        '        }',
+        '        const envName: "tick" = step.action;',
+        '        return envName === "tick";',
+        '      },',
+        '    },',
+        '  },',
+        '  reachable: { canReach4: { claim: "can reach 4", goal: (w) => w.n === 4 } },',
+        '  faults: {',
+        '    jump: {',
+        '      swap: { "counter.add": (n: number, d: number) => n + d + 10 },',
+        '      breaks: ["bounded", "onlyStepOrTick", "canReach4", "deadlock"],',
+        '    },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      true,
+    );
+
+    runTscProbe(
+      'probe-4-unknown-swap-key',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {',
+        '    bad: { swap: { "counter.nonExistent": (n: number) => n }, breaks: ["ok"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-5-wrong-swap-signature',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {',
+        '    bad: { swap: { "counter.add": (n: string) => n }, breaks: ["ok"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-6-misspelled-breaks',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {',
+        '    bad: { swap: { "counter.add": (n: number, d: number) => n - d }, breaks: ["okTypo"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    for (const [label, initExpr] of [
+      ['date', '[{ at: new Date() }]'],
+      ['map', '[{ m: new Map<string, number>() }]'],
+      ['set', '[{ s: new Set<number>() }]'],
+      ['fn', '[{ f: () => 1 }]'],
+      ['symbol', '[{ sym: Symbol("x") }]'],
+      ['bigint', '[{ b: 1n }]'],
+      ['undefined', '[{ u: undefined }]'],
+    ] as const) {
+      runTscProbe(
+        `probe-7-non-json-${label}`,
+        [
+          'import { model, uses } from "statewalk";',
+          'import * as prodMod from "./prod.js";',
+          'const prod = uses(prodMod);',
+          'export const m = model({',
+          '  subjects: { counter: prod },',
+          `  init: ${initExpr},`,
+          '  actions: { step: { next: (w) => w } },',
+          '  invariants: { ok: { claim: "ok", holds: () => true } },',
+          '  faults: {},',
+          '});',
+          '',
+        ].join('\n'),
+        false,
+      );
+    }
+
+    runTscProbe(
+      'probe-8-misspelled-step-action',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  steps: {',
+        '    checkName: {',
+        '      claim: "check",',
+        '      holds: (_prev, step, _next) => step.action === "stepTypo",',
+        '    },',
+        '  },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-9-generic-failure-trace',
+      [
+        'import { check, model, replay, uses } from "statewalk";',
+        'import type { Trace } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'type World = { readonly n: number };',
+        'const prod = uses(prodMod);',
+        'const init: readonly World[] = [{ n: 0 }];',
+        'const m = model({',
+        '  subjects: { counter: prod },',
+        '  init,',
+        '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: { bad: { swap: { "counter.add": (n: number, d: number) => n + d + 5 }, breaks: ["ok"] } },',
+        '});',
+        'const res = check(m);',
+        'export const firstTrace: Trace<World> | undefined = res.failures[0]?.trace;',
+        'export const replayed = firstTrace !== undefined ? replay(m, firstTrace) : undefined;',
+        '',
+      ].join('\n'),
+      true,
+    );
+  } finally {
+    rmSync(packDir, { recursive: true, force: true });
+    rmSync(consumerDir, { recursive: true, force: true });
   }
 });

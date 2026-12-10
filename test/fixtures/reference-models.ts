@@ -54,19 +54,20 @@ export function buildQueueOnceAckSpec(
   subjectMod: typeof queueProd = queueProd,
 ): ModelSpec<QueueWorld> {
   const prod = uses(subjectMod);
-  return {
+  const init: readonly QueueWorld[] = [
+    {
+      phase: 'queued',
+      attempt: 1,
+      inQueue: true,
+      inFlight: false,
+      inDlq: false,
+      done: false,
+      effects: [],
+    },
+  ];
+  return model({
     subjects: { queue: prod },
-    init: [
-      {
-        phase: 'queued',
-        attempt: 1,
-        inQueue: true,
-        inFlight: false,
-        inDlq: false,
-        done: false,
-        effects: [],
-      },
-    ],
+    init,
     actions: {
       deliver: {
         when: (w) => w.phase === 'queued' && w.inQueue,
@@ -75,7 +76,7 @@ export function buildQueueOnceAckSpec(
       handle: {
         params: () => ['ok', 'temp_fail', 'perm_fail'] as const,
         when: (w) => w.phase === 'running' && w.inFlight,
-        next: (w, outcome: Outcome) => ({
+        next: (w, outcome) => ({
           ...w,
           phase: 'applying',
           effects: prod.onResult(outcome, w.attempt, MAX_ENVELOPES),
@@ -165,7 +166,7 @@ export function buildQueueOnceAckSpec(
         breaks: ['noSilentJobLoss', 'canFinish'],
       },
     },
-  };
+  }).spec;
 }
 
 export function buildQueueOnceAck(): Model<QueueWorld> {
@@ -176,14 +177,15 @@ export function buildCoverageGrantSpec(
   subjectMod: typeof grantProd = grantProd,
 ): ModelSpec<GrantWorld> {
   const prod = uses(subjectMod);
-  return {
+  const init: readonly GrantWorld[] = [{ remaining: 2, frozen: false }];
+  return model({
     subjects: { grant: prod },
-    init: [{ remaining: 2, frozen: false }],
+    init,
     actions: {
       apply: {
         params: () => [1, 2] as const,
-        when: (w, amount: number) => prod.canApply(w.remaining, w.frozen, amount),
-        next: (w, amount: number) => ({ ...w, remaining: prod.applyGrant(w.remaining, amount) }),
+        when: (w, amount) => prod.canApply(w.remaining, w.frozen, amount),
+        next: (w, amount) => ({ ...w, remaining: prod.applyGrant(w.remaining, amount) }),
       },
       freeze: {
         when: (w) => !w.frozen && w.remaining > 0,
@@ -231,7 +233,7 @@ export function buildCoverageGrantSpec(
         breaks: ['nonNegative', 'canExhaust'],
       },
     },
-  };
+  }).spec;
 }
 
 export function buildCoverageGrant(): Model<GrantWorld> {
@@ -370,17 +372,18 @@ export function buildOutboxSpec(
   subjectMod: typeof outboxProd = outboxProd,
 ): ModelSpec<OutboxWorld> {
   const prod = uses(subjectMod);
-  return {
+  const init: readonly OutboxWorld[] = [
+    {
+      dbCommitted: false,
+      outboxPhase: 'empty',
+      brokerDelivered: false,
+      attempts: 0,
+      effects: [],
+    },
+  ];
+  return model({
     subjects: { outbox: prod },
-    init: [
-      {
-        dbCommitted: false,
-        outboxPhase: 'empty',
-        brokerDelivered: false,
-        attempts: 0,
-        effects: [],
-      },
-    ],
+    init,
     actions: {
       commitTx: {
         when: (w) => !w.dbCommitted && w.outboxPhase === 'empty',
@@ -400,7 +403,7 @@ export function buildOutboxSpec(
       relayResult: {
         params: () => ['ack', 'retry'] as const,
         when: (w) => w.outboxPhase === 'publishing' && w.effects.length === 0,
-        next: (w, outcome: RelayOutcome) => ({
+        next: (w, outcome) => ({
           ...w,
           effects: prod.onRelayOutcome(outcome),
         }),
@@ -471,7 +474,7 @@ export function buildOutboxSpec(
         breaks: ['publishedImpliesDelivered', 'markPublishedRequiresDelivery', 'canFinish'],
       },
     },
-  };
+  }).spec;
 }
 
 export function buildOutbox(): Model<OutboxWorld> {

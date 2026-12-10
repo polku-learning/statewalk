@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { check, model } from '../dist/index.js';
-import type { ActionSpec, ModelSpec } from '../dist/index.js';
+import type { ActionSpec, JsonValue, ModelSpec } from '../dist/index.js';
 import {
   buildConfigSecretCacheSpec,
   buildCoverageGrantSpec,
@@ -13,7 +13,7 @@ import * as constantGrantProd from './fixtures/constant-grant-prod.ts';
 import * as constantOutboxProd from './fixtures/constant-outbox-prod.ts';
 import * as constantQueueProd from './fixtures/constant-queue-prod.ts';
 
-type AnyWorld = Record<string, unknown>;
+type AnyWorld = Record<string, JsonValue>;
 
 type ReferenceTarget = {
   readonly name: string;
@@ -101,9 +101,9 @@ const CORRUPTIONS: readonly Corruption[] = [
       return {
         ...base,
         init: base.init.map((w) => ({ ...w, meta: { ghost: 'const' } })),
-        actions: wrapActions(base.actions, (next, prev) => ({ ...next, meta: prev['meta'] })),
+        actions: wrapActions(base.actions, (next, prev) => ({ ...next, meta: prev['meta']! })),
         ...(base.environment !== undefined
-          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, meta: prev['meta'] })) }
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, meta: prev['meta']! })) }
           : {}),
       };
     },
@@ -139,9 +139,9 @@ const CORRUPTIONS: readonly Corruption[] = [
           { ...w, ghost: 'a' },
           { ...w, ghost: 'b' },
         ]),
-        actions: wrapActions(base.actions, (next, prev) => ({ ...next, ghost: prev['ghost'] })),
+        actions: wrapActions(base.actions, (next, prev) => ({ ...next, ghost: prev['ghost']! })),
         ...(base.environment !== undefined
-          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, ghost: prev['ghost'] })) }
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, ghost: prev['ghost']! })) }
           : {}),
       };
     },
@@ -216,18 +216,18 @@ const CORRUPTIONS: readonly Corruption[] = [
             when: (w) => sharedFlag && w['probe'] === 0 && !(base.terminal?.(w) ?? false),
             next: (w) => ({ ...w, probe: 1 }),
           },
-          ...wrapActions(base.actions, (next, prev) => ({ ...next, probe: prev['probe'] })),
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, probe: prev['probe']! })),
           [firstKey]: {
             ...(firstAction.params !== undefined ? { params: firstAction.params } : {}),
             ...(firstAction.when !== undefined ? { when: firstAction.when } : {}),
             next: (w, p) => {
               sharedFlag = true;
-              return { ...firstAction.next(w, p), probe: w['probe'] };
+              return { ...firstAction.next(w, p), probe: w['probe']! };
             },
           },
         },
         ...(base.environment !== undefined
-          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, probe: prev['probe'] })) }
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, probe: prev['probe']! })) }
           : {}),
       };
     },
@@ -241,14 +241,14 @@ const CORRUPTIONS: readonly Corruption[] = [
         ...base,
         init: base.init.map((w) => ({ ...w, escaped: false })),
         actions: {
-          ...wrapActions(base.actions, (next, prev) => ({ ...next, escaped: prev['escaped'] })),
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, escaped: prev['escaped']! })),
           escapeTerminal: {
             when: (w) => (base.terminal !== undefined ? base.terminal(w) : false) && w['escaped'] === false,
             next: (w) => ({ ...w, escaped: true }),
           },
         },
         ...(base.environment !== undefined
-          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, escaped: prev['escaped'] })) }
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, escaped: prev['escaped']! })) }
           : {}),
       };
     },
@@ -263,7 +263,7 @@ const CORRUPTIONS: readonly Corruption[] = [
         init: base.init.map((w) => ({ ...w, nonce: 0 })),
         actions: wrapActions(base.actions, (next) => ({ ...next, nonce: Math.random() })),
         ...(base.environment !== undefined
-          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, nonce: prev['nonce'] })) }
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, nonce: prev['nonce']! })) }
           : {}),
       };
     },
@@ -278,7 +278,7 @@ const CORRUPTIONS: readonly Corruption[] = [
         init: base.init.map((w) => ({ ...w, reqId: 'init' })),
         actions: wrapActions(base.actions, (next) => ({ ...next, reqId: crypto.randomUUID() })),
         ...(base.environment !== undefined
-          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, reqId: prev['reqId'] })) }
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, reqId: prev['reqId']! })) }
           : {}),
       };
     },
