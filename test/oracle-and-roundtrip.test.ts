@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { check, model, replay, uses } from '../dist/index.js';
-import type { ActionSpec, Model, ModelSpec, PropertyViolation, Trace } from '../dist/index.js';
+import type { ActionSpec, JsonValue, Model, ModelSpec, PropertyViolation, Trace } from '../dist/index.js';
 import { buildConfigSecretCache, buildCoverageGrant, buildQueueOnceAck } from './fixtures/reference-models.ts';
 import * as oracleSub from './fixtures/oracle-subjects.ts';
 
@@ -579,4 +579,122 @@ test('Deep violating chain runs in linear time with lazy trace building and roun
   assert.ok(elapsedMs < 2000, `Expected linear-time deep chain exploration (<2000ms), took ${elapsedMs.toFixed(1)}ms`);
   assert.equal(assertAllCounterexamplesRoundTrip('deep-chain', () => makeDeepChain(100)), 2);
 });
+
+test('Canonical key equivalence across -0, __proto__, empty objects, nested arrays, and DAGs agrees with naiveOracle and round-trips through fresh replay', () => {
+  type ComplexState = {
+    readonly n: number;
+    readonly empty: Readonly<Record<string, number>>;
+    readonly nested: readonly (readonly number[])[];
+    readonly dag: { readonly left: { readonly v: number }; readonly right: { readonly v: number } };
+    readonly [key: string]: JsonValue;
+  };
+
+  const buildState = (n: number, reverseKeys: boolean): ComplexState => {
+    const shared = { v: n === 0 ? -0 : n };
+    const protoVal = { p: n === 0 ? -0 : n };
+    const base: Record<string, unknown> = reverseKeys
+      ? {
+          dag: { right: shared, left: shared },
+          nested: n === 0 ? [[-0], []] : [[n], [n, 0]],
+          empty: n === 0 ? {} : { flag: n },
+          n: n === 0 ? -0 : n,
+        }
+      : {
+          n,
+          empty: n === 0 ? {} : { flag: n },
+          nested: n === 0 ? [[0], []] : [[n], [n, 0]],
+          dag: { left: shared, right: shared },
+        };
+    Object.defineProperty(base, '__proto__', {
+      value: protoVal,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    return base as ComplexState;
+  };
+
+  const makeComplexModel = (): Model<ComplexState> => {
+    const sub = uses(oracleSub);
+    let callParity = 0;
+    return model<ComplexState>({
+      subjects: { sub },
+      init: [buildState(0, false)],
+      actions: {
+        step: {
+          params: () => {
+            callParity += 1;
+            return callParity % 2 === 1
+              ? [{ a: 1, b: -0 }, { b: 0, a: 1 }, { a: 2, b: 0 }]
+              : [{ b: 0, a: 1 }, { a: 1, b: 0 }, { b: -0, a: 2 }];
+          },
+          when: (w, p) => w.n + (p as { readonly a: number }).a <= 2,
+          next: (w, p) => {
+            callParity += 1;
+            const nextN = sub.inc(w.n, (p as { readonly a: number }).a);
+            return buildState(nextN, callParity % 2 === 0);
+          },
+        },
+      },
+      invariants: {
+        bounded: {
+          claim: 'n <= 2 and __proto__.p === n and no -0',
+          holds: (w) => {
+            const protoProp = w['__proto__'] as { readonly p: number };
+            return (
+              w.n <= 2 &&
+              !Object.is(w.n, -0) &&
+              !Object.is(protoProp.p, -0) &&
+              protoProp.p === w.n &&
+              w.dag.left.v === w.n &&
+              w.dag.right.v === w.n
+            );
+          },
+        },
+      },
+      reachable: {
+        reach2: { claim: 'can reach n === 2', goal: (w) => w.n === 2 },
+      },
+      terminal: (w) => w.n === 2,
+      faults: {
+        overshoot: { swap: { 'sub.inc': (n: number, d = 1) => n + d + 5 }, breaks: ['bounded', 'reach2'] },
+      },
+    });
+  };
+
+  const res = check(makeComplexModel());
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.states, 3);
+
+  const subOracle = uses(oracleSub);
+  const oracleSpec: ModelSpec<S> = {
+    subjects: { sub: subOracle },
+    init: [{ s: 0 }],
+    actions: {
+      step: {
+        params: () => [1, 2],
+        when: (w, d) => w.s + (d as number) <= 2,
+        next: (w, d) => ({ s: subOracle.inc(w.s, d as number) }),
+      },
+    },
+    invariants: { bounded: { claim: 's <= 2', holds: (w) => w.s <= 2 } },
+    reachable: { reach2: { claim: 'can reach 2', goal: (w) => w.s === 2 } },
+    terminal: (w) => w.s === 2,
+    faults: {},
+  };
+  const oracleRes = naiveOracle(oracleSpec);
+  assert.equal(res.states, oracleRes.states);
+  assert.equal(res.verdict, oracleRes.verdict);
+
+  assert.equal(assertAllCounterexamplesRoundTrip('complex-shapes', makeComplexModel), 3);
+
+  const rep = replay(makeComplexModel(), {
+    init: buildState(0, true),
+    steps: [{ kind: 'action', action: 'step', param: { b: -0, a: 2 } }],
+  });
+  assert.equal(rep.status, 'ok');
+  assert.equal(rep.finalState.n, 2);
+  assert.equal(Object.prototype.hasOwnProperty.call(rep.finalState, '__proto__'), true);
+});
+
 

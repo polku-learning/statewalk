@@ -794,3 +794,114 @@ test('Multi-init transition into already-visited init state satisfies vacuity ga
   assert.equal(res.states, 2);
   assert.equal(res.edges, 1);
 });
+
+test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashing, and BFS/replay pop key recomputation', () => {
+  const prod = uses(counterProd);
+  let nextCalls = 0;
+  let paramsCalls = 0;
+  const m = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        params: () => {
+          paramsCalls += 1;
+          return [{ d: 1 }, { d: 2 }, { d: 1 }];
+        },
+        when: (w, p) => w.n + (p as { readonly d: number }).d <= 2,
+        next: (w, p) => {
+          nextCalls += 1;
+          return { n: prod.inc(w.n) + (p as { readonly d: number }).d - 1 };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    reachable: { reach2: { claim: 'can reach 2', goal: (w) => w.n === 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded', 'reach2'] } },
+  });
+
+  const isStateObj = (v: unknown): boolean =>
+    typeof v === 'object' && v !== null && !Array.isArray(v) && Object.hasOwn(v, 'n');
+  const isParamObj = (v: unknown): boolean =>
+    typeof v === 'object' && v !== null && !Array.isArray(v) && Object.hasOwn(v, 'd');
+
+  const origFreeze = Object.freeze;
+  const origKeys = Object.keys;
+  let stateFreezes = 0;
+  let paramFreezes = 0;
+  let stateKeyScans = 0;
+  let paramKeyScans = 0;
+
+  Object.freeze = (<T>(obj: T): T => {
+    if (isStateObj(obj)) stateFreezes += 1;
+    if (isParamObj(obj)) paramFreezes += 1;
+    return origFreeze(obj);
+  }) as typeof Object.freeze;
+  Object.keys = ((obj: object): string[] => {
+    if (isStateObj(obj)) stateKeyScans += 1;
+    if (isParamObj(obj)) paramKeyScans += 1;
+    return origKeys(obj);
+  }) as typeof Object.keys;
+
+  let res: ReturnType<typeof check<{ readonly n: number }>>;
+  try {
+    res = check(m);
+  } finally {
+    Object.freeze = origFreeze;
+    Object.keys = origKeys;
+  }
+
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.states, 3);
+  assert.equal(nextCalls % 2, 0);
+  assert.equal(paramsCalls % 2, 0);
+  const expectedExploreCount = 3;
+  assert.equal(stateFreezes, expectedExploreCount + nextCalls / 2);
+  assert.equal(paramFreezes, (paramsCalls / 2) * 3);
+  assert.equal(stateKeyScans, expectedExploreCount * 2 + nextCalls);
+  assert.equal(paramKeyScans, paramsCalls * 3);
+
+  let replayNextCalls = 0;
+  let replayStateFreezes = 0;
+  let replayStateKeyScans = 0;
+  const mReplay = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => {
+          replayNextCalls += 1;
+          return { n: prod.inc(w.n) };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    reachable: { reach2: { claim: 'can reach 2', goal: (w) => w.n === 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded', 'reach2'] } },
+  });
+
+  Object.freeze = (<T>(obj: T): T => {
+    if (isStateObj(obj)) replayStateFreezes += 1;
+    return origFreeze(obj);
+  }) as typeof Object.freeze;
+  Object.keys = ((obj: object): string[] => {
+    if (isStateObj(obj)) replayStateKeyScans += 1;
+    return origKeys(obj);
+  }) as typeof Object.keys;
+
+  let rep: ReturnType<typeof replay<{ readonly n: number }>>;
+  try {
+    rep = replay(mReplay, { init: { n: 0 }, steps: [] });
+  } finally {
+    Object.freeze = origFreeze;
+    Object.keys = origKeys;
+  }
+
+  assert.equal(rep.status, 'ok');
+  assert.equal(replayStateFreezes, 1 + replayNextCalls);
+  assert.equal(replayStateKeyScans, 2 + replayNextCalls);
+});
+
