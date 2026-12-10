@@ -4,7 +4,8 @@ import { registerHooks } from 'node:module';
 import { extname, relative, resolve } from 'node:path';
 import { argv, cwd, exit, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { check, isModel, replay } from './index.js';
+import { isModel } from './brand.js';
+import { check, replay } from './index.js';
 import type { CheckResult, Model, Trace } from './index.js';
 
 const DEFAULT_MAX_STATES = 100_000;

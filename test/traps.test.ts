@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { check, isModel, model, replay, uses } from '../dist/index.js';
+import { isModel } from '../dist/brand.js';
+import { check, model, replay, uses } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
 
 test('Pre-exploration invalidity returns invalid_model immediately with 0 explored states and no fake deadlock', () => {

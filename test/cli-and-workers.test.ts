@@ -36,8 +36,8 @@ function runCli(args: readonly string[], cwd: string): { readonly status: number
   return runCmd(execPath, [CLI_PATH, ...args], cwd);
 }
 
-test('Static Workers-safety and hygiene checks on src/index.ts, src/cli.ts, and package.json', () => {
-  assert.deepEqual(Object.keys(statewalk).sort(), ['check', 'isModel', 'model', 'replay', 'uses']);
+test('Static Workers-safety and hygiene checks on src/index.ts, src/brand.ts, src/cli.ts, and package.json', () => {
+  assert.deepEqual(Object.keys(statewalk).sort(), ['check', 'model', 'replay', 'uses']);
 
   const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as {
     readonly dependencies?: Record<string, string>;
@@ -46,15 +46,26 @@ test('Static Workers-safety and hygiene checks on src/index.ts, src/cli.ts, and 
   assert.ok((statSync(CLI_PATH).mode & 0o111) !== 0, 'dist/cli.js must be executable');
 
   const srcIndex = readFileSync(resolve(REPO_ROOT, 'src/index.ts'), 'utf8');
+  const srcBrand = readFileSync(resolve(REPO_ROOT, 'src/brand.ts'), 'utf8');
   const distIndex = readFileSync(resolve(REPO_ROOT, 'dist/index.js'), 'utf8');
+  const distBrand = readFileSync(resolve(REPO_ROOT, 'dist/brand.js'), 'utf8');
   const srcCli = readFileSync(resolve(REPO_ROOT, 'src/cli.ts'), 'utf8');
-
-  assert.equal(/from\s+['"]node:/.test(srcIndex), false);
-  assert.equal(/import\s*\(\s*['"]node:/.test(srcIndex), false);
-  assert.equal(/from\s+['"]node:/.test(distIndex), false);
 
   for (const [name, content] of [
     ['src/index.ts', srcIndex],
+    ['src/brand.ts', srcBrand],
+    ['dist/index.js', distIndex],
+    ['dist/brand.js', distBrand],
+  ] as const) {
+    assert.equal(/from\s+['"]node:/.test(content), false, `${name} contains static node: import`);
+    assert.equal(/import\s*\(\s*['"]node:/.test(content), false, `${name} contains dynamic node: import`);
+  }
+
+  for (const [name, content] of [
+    ['src/index.ts', srcIndex],
+    ['src/brand.ts', srcBrand],
+    ['dist/index.js', distIndex],
+    ['dist/brand.js', distBrand],
     ['src/cli.ts', srcCli],
   ] as const) {
     assert.equal(/\bas\s+any\b/.test(content), false, `${name} contains "as any"`);
@@ -171,6 +182,20 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
     assert.equal(runCli(['check', multiModelFile], dir).status, 2);
     rmSync(multiModelFile);
 
+    const duckOnlyFile = join(dir, 'duck-only.model.ts');
+    writeFileSync(
+      duckOnlyFile,
+      [
+        'export const duckFakeModel = { spec: { subjects: {}, init: [], actions: {}, invariants: {}, faults: {} } };',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const duckOnlyRes = runCli(['check', duckOnlyFile], dir);
+    assert.equal(duckOnlyRes.status, 2);
+    assert.match(duckOnlyRes.stderr, /no exported statewalk model found/);
+    rmSync(duckOnlyFile);
+
     const brokenFile = join(dir, 'broken.model.ts');
     const brokenLock = join(dir, 'broken.model.lock.json');
     const brokenProd = join(dir, 'broken-prod.ts');
@@ -264,10 +289,25 @@ test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run
 
     const importSmoke = runCmd(
       execPath,
-      ['--input-type=module', '-e', 'import { check, isModel, model, replay, uses } from "statewalk"; if (![check, isModel, model, replay, uses].every((f) => typeof f === "function")) process.exit(1);'],
+      [
+        '--input-type=module',
+        '-e',
+        'import * as sw from "statewalk"; const keys = Object.keys(sw).sort(); if (JSON.stringify(keys) !== JSON.stringify(["check","model","replay","uses"])) process.exit(1); if (!keys.every((k) => typeof sw[k] === "function")) process.exit(1);',
+      ],
       consumerDir,
     );
     assert.equal(importSmoke.status, 0, importSmoke.stderr);
+
+    const blockedBrandImport = runCmd(
+      execPath,
+      [
+        '--input-type=module',
+        '-e',
+        'try { await import("statewalk/brand"); process.exit(1); } catch (err) { if (err?.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") process.exit(2); }',
+      ],
+      consumerDir,
+    );
+    assert.equal(blockedBrandImport.status, 0, blockedBrandImport.stderr);
 
     const binPath = join(consumerDir, 'node_modules', '.bin', 'statewalk');
     const writeRes = runCmd(binPath, ['check', '--write'], consumerDir);

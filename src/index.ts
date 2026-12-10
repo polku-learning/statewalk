@@ -1,3 +1,5 @@
+import { brandModel } from './brand.js';
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
@@ -142,7 +144,6 @@ class AbortExplore extends Error {
 
 const DEFAULT_MAX_STATES = 100_000;
 const usesHandles = new WeakMap<object, UsesHandle>();
-const modelBrand = new WeakSet<object>();
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -747,12 +748,8 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): T {
 
 export function model<W>(spec: ModelSpec<W>): Model<W> {
   const m = Object.freeze({ spec });
-  modelBrand.add(m);
+  brandModel(m);
   return m;
-}
-
-export function isModel(value: unknown): value is Model<unknown> {
-  return typeof value === 'object' && value !== null && modelBrand.has(value);
 }
 
 export function check<W>(m: Model<W>): CheckResult<W> {
