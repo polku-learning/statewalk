@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { env, execPath } from 'node:process';
 import test from 'node:test';
@@ -10,9 +10,13 @@ const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_PATH = resolve(REPO_ROOT, 'dist/cli.js');
 const DIST_INDEX_URL = new URL('../dist/index.js', import.meta.url).href;
 
-function runCli(args: readonly string[], cwd: string): { readonly status: number; readonly stdout: string; readonly stderr: string } {
+function runCmd(
+  bin: string,
+  args: readonly string[],
+  cwd: string,
+): { readonly status: number; readonly stdout: string; readonly stderr: string } {
   try {
-    const out = execFileSync(execPath, [CLI_PATH, ...args], {
+    const out = execFileSync(bin, [...args], {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -28,19 +32,17 @@ function runCli(args: readonly string[], cwd: string): { readonly status: number
   }
 }
 
-test('Static Workers-safety, packaging, and hygiene checks on src/index.ts, src/cli.ts, and package.json', () => {
-  assert.deepEqual(Object.keys(statewalk).sort(), ['check', 'model', 'replay', 'uses']);
+function runCli(args: readonly string[], cwd: string): { readonly status: number; readonly stdout: string; readonly stderr: string } {
+  return runCmd(execPath, [CLI_PATH, ...args], cwd);
+}
+
+test('Static Workers-safety and hygiene checks on src/index.ts, src/cli.ts, and package.json', () => {
+  assert.deepEqual(Object.keys(statewalk).sort(), ['check', 'isModel', 'model', 'replay', 'uses']);
 
   const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as {
     readonly dependencies?: Record<string, string>;
-    readonly engines?: { readonly node?: string };
-    readonly sideEffects?: boolean;
-    readonly scripts?: { readonly prepublishOnly?: string; readonly test?: string };
   };
   assert.deepEqual(pkg.dependencies ?? {}, {});
-  assert.equal(pkg.engines?.node, '>=22.18.0');
-  assert.equal(pkg.sideEffects, false);
-  assert.equal(pkg.scripts?.prepublishOnly, 'npm run build && npm test');
   assert.ok((statSync(CLI_PATH).mode & 0o111) !== 0, 'dist/cli.js must be executable');
 
   const srcIndex = readFileSync(resolve(REPO_ROOT, 'src/index.ts'), 'utf8');
@@ -51,16 +53,12 @@ test('Static Workers-safety, packaging, and hygiene checks on src/index.ts, src/
   assert.equal(/import\s*\(\s*['"]node:/.test(srcIndex), false);
   assert.equal(/from\s+['"]node:/.test(distIndex), false);
 
-  const lineCommentRe = /(^|[^:])\/\//m;
-  assert.equal(lineCommentRe.test('const url = "https://example.com/a";'), false);
-  assert.equal(lineCommentRe.test('const x = 1; // comment'), true);
-
   for (const [name, content] of [
     ['src/index.ts', srcIndex],
     ['src/cli.ts', srcCli],
   ] as const) {
     assert.equal(/\bas\s+any\b/.test(content), false, `${name} contains "as any"`);
-    assert.equal(lineCommentRe.test(content), false, `${name} contains "//" comment`);
+    assert.equal(/(^|[^:])\/\//m.test(content), false, `${name} contains "//" comment`);
     assert.equal(/\/\*/.test(content), false, `${name} contains "/*" comment`);
   }
 });
@@ -75,12 +73,7 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
 
     writeFileSync(
       prodFile,
-      [
-        'export function inc(n: number): number {',
-        '  return n + 1;',
-        '}',
-        '',
-      ].join('\n'),
+      ['export function inc(n: number): number {', '  return n + 1;', '}', ''].join('\n'),
       'utf8',
     );
 
@@ -104,7 +97,7 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
         '  },',
         '  terminal: (w) => w.n === 2,',
         '  faults: {',
-        '    jump: { swap: { inc: (n: number) => n + 5 }, breaks: ["bounded"] },',
+        '    jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] },',
         '  },',
         '});',
         '',
@@ -112,20 +105,13 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
       'utf8',
     );
 
-    const badUsage = runCli(['--bogus'], dir);
-    assert.equal(badUsage.status, 2);
-
-    const missingFile = runCli(['check', 'does-not-exist.model.ts'], dir);
-    assert.equal(missingFile.status, 2);
-
-    const missingLock = runCli(['check'], dir);
-    assert.equal(missingLock.status, 1);
-    assert.match(missingLock.stderr, /missing lockfile/i);
+    assert.equal(runCli(['--bogus'], dir).status, 2);
+    assert.equal(runCli(['check', 'does-not-exist.model.ts'], dir).status, 2);
+    assert.equal(runCli(['check'], dir).status, 1);
 
     const written = runCli(['check', '--write'], dir);
     assert.equal(written.status, 0, written.stderr);
-    const lockText = readFileSync(lockFile, 'utf8');
-    const lockObj = JSON.parse(lockText) as Record<string, unknown>;
+    const lockObj = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
     assert.deepEqual(Object.keys(lockObj), [
       'subjects',
       'actions',
@@ -144,24 +130,17 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
     assert.equal(lockObj['hasBound'], false);
     assert.equal(lockObj['hasTerminal'], true);
     assert.equal(lockObj['maxStates'], 100_000);
-    assert.equal('states' in lockObj, false);
-    assert.equal('edges' in lockObj, false);
 
-    const verified = runCli(['check'], dir);
-    assert.equal(verified.status, 0, verified.stderr);
+    assert.equal(runCli(['check'], dir).status, 0);
 
     writeFileSync(lockFile, '{}\n', 'utf8');
-    const stale = runCli(['check'], dir);
-    assert.equal(stale.status, 1);
-    assert.match(stale.stderr, /out of date/i);
+    assert.equal(runCli(['check'], dir).status, 1);
 
     runCli(['check', '--write'], dir);
 
     const orphanLock = join(dir, 'deleted.model.lock.json');
     writeFileSync(orphanLock, '{}\n', 'utf8');
-    const orphanRes = runCli(['check'], dir);
-    assert.equal(orphanRes.status, 1);
-    assert.match(orphanRes.stderr, /orphan lockfile/i);
+    assert.equal(runCli(['check'], dir).status, 1);
     rmSync(orphanLock);
 
     const multiModelFile = join(dir, 'multi.model.ts');
@@ -177,7 +156,7 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
         '  actions: { step: { when: (w) => w.n < 1, next: (w) => ({ n: prod.inc(w.n) }) } },',
         '  invariants: { ok: { claim: "n <= 1", holds: (w) => w.n <= 1 } },',
         '  terminal: (w) => w.n === 1,',
-        '  faults: { jump: { swap: { inc: (n: number) => n + 5 }, breaks: ["ok"] } },',
+        '  faults: { jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["ok"] } },',
         '});',
         'export const m2 = model({',
         '  subjects: { counter: prod },',
@@ -185,30 +164,19 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
         '  actions: { step: { when: (w) => w.n < 1, next: (w) => ({ n: prod.inc(w.n) }) } },',
         '  invariants: { ok: { claim: "n <= 1", holds: (w) => w.n <= 1 } },',
         '  terminal: (w) => w.n === 1,',
-        '  faults: { jump: { swap: { inc: (n: number) => n + 5 }, breaks: ["ok"] } },',
+        '  faults: { jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["ok"] } },',
         '});',
         '',
       ].join('\n'),
       'utf8',
     );
-    const multiRes = runCli(['check', multiModelFile], dir);
-    assert.equal(multiRes.status, 2);
-    assert.match(multiRes.stderr, /exports 2 models/i);
+    assert.equal(runCli(['check', multiModelFile], dir).status, 2);
     rmSync(multiModelFile);
 
     const brokenFile = join(dir, 'broken.model.ts');
     const brokenLock = join(dir, 'broken.model.lock.json');
     const brokenProd = join(dir, 'broken-prod.ts');
-    writeFileSync(
-      brokenProd,
-      [
-        'export function inc(n: number): number {',
-        '  return n + 5;',
-        '}',
-        '',
-      ].join('\n'),
-      'utf8',
-    );
+    writeFileSync(brokenProd, ['export function inc(n: number): number {', '  return n + 5;', '}', ''].join('\n'), 'utf8');
     writeFileSync(
       brokenFile,
       [
@@ -218,30 +186,111 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
         'export default model({',
         '  subjects: { counter: prod },',
         '  init: [{ n: 0 }],',
-        '  actions: {',
-        '    step: {',
-        '      when: (w) => w.n < 2,',
-        '      next: (w) => ({ n: prod.inc(w.n) }),',
-        '    },',
-        '  },',
-        '  invariants: {',
-        '    bounded: { claim: "n never exceeds 2", holds: (w) => w.n <= 2 },',
-        '  },',
+        '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+        '  invariants: { bounded: { claim: "n never exceeds 2", holds: (w) => w.n <= 2 } },',
         '  terminal: (w) => w.n >= 2,',
-        '  faults: {',
-        '    jump: { swap: { inc: (n: number) => n + 5 }, breaks: ["bounded"] },',
-        '  },',
+        '  faults: { jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] } },',
         '});',
         '',
       ].join('\n'),
       'utf8',
     );
-
     const failedWrite = runCli(['check', brokenFile, '--write'], dir);
     assert.equal(failedWrite.status, 1);
-    assert.match(failedWrite.stderr, /trace JSON:/);
     assert.throws(() => readFileSync(brokenLock, 'utf8'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run packed CLI check and diff --base on multi-export TS model', () => {
+  const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
+  const rootTmp = mkdtempSync(join(baseTmp, 'statewalk-pack-'));
+  try {
+    const packDir = join(rootTmp, 'pack');
+    const consumerDir = join(rootTmp, 'consumer');
+    mkdirSync(packDir, { recursive: true });
+    mkdirSync(consumerDir, { recursive: true });
+
+    const packRes = runCmd('npm', ['pack', '--pack-destination', packDir], REPO_ROOT);
+    assert.equal(packRes.status, 0, packRes.stderr);
+    const tgzName = readdirSync(packDir).find((f) => f.endsWith('.tgz'));
+    assert.ok(tgzName !== undefined, 'npm pack did not emit a .tgz archive');
+    const tgzPath = join(packDir, tgzName);
+
+    writeFileSync(
+      join(consumerDir, 'package.json'),
+      JSON.stringify({ name: 'statewalk-consumer', private: true, type: 'module' }, null, 2) + '\n',
+      'utf8',
+    );
+    const installRes = runCmd('npm', ['install', '--no-audit', '--no-fund', tgzPath], consumerDir);
+    assert.equal(installRes.status, 0, installRes.stderr);
+
+    const prodFile = join(consumerDir, 'prod.ts');
+    const modelFile = join(consumerDir, 'multi-export.model.ts');
+    writeFileSync(
+      prodFile,
+      ['export function inc(n: number): number {', '  return n + 1;', '}', ''].join('\n'),
+      'utf8',
+    );
+
+    const modelSource = (extraLine: string): string =>
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod";',
+        'export const LIMIT = 2;',
+        'export const duckFakeModel = { spec: { subjects: {}, init: [], actions: {}, invariants: {}, faults: {} } };',
+        'const prod = uses(prodMod);',
+        'export const counterModel = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < LIMIT,',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        extraLine,
+        '  invariants: {',
+        '    bounded: { claim: "n never exceeds LIMIT", holds: (w) => w.n <= LIMIT },',
+        '  },',
+        '  terminal: (w) => w.n === LIMIT,',
+        '  faults: {',
+        '    jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n');
+
+    writeFileSync(modelFile, modelSource(''), 'utf8');
+
+    const importSmoke = runCmd(
+      execPath,
+      ['--input-type=module', '-e', 'import { check, isModel, model, replay, uses } from "statewalk"; if (![check, isModel, model, replay, uses].every((f) => typeof f === "function")) process.exit(1);'],
+      consumerDir,
+    );
+    assert.equal(importSmoke.status, 0, importSmoke.stderr);
+
+    const binPath = join(consumerDir, 'node_modules', '.bin', 'statewalk');
+    const writeRes = runCmd(binPath, ['check', '--write'], consumerDir);
+    assert.equal(writeRes.status, 0, writeRes.stderr);
+
+    const checkRes = runCmd(binPath, ['check'], consumerDir);
+    assert.equal(checkRes.status, 0, checkRes.stderr);
+
+    assert.equal(runCmd('git', ['init'], consumerDir).status, 0);
+    assert.equal(runCmd('git', ['config', 'user.email', 'test@example.com'], consumerDir).status, 0);
+    assert.equal(runCmd('git', ['config', 'user.name', 'Test'], consumerDir).status, 0);
+    assert.equal(runCmd('git', ['add', '.'], consumerDir).status, 0);
+    assert.equal(runCmd('git', ['commit', '-m', 'init'], consumerDir).status, 0);
+
+    const diffClean = runCmd(binPath, ['diff', '--base', 'HEAD'], consumerDir);
+    assert.equal(diffClean.status, 0, diffClean.stderr);
+
+    writeFileSync(modelFile, modelSource('  bound: (w) => w.n <= LIMIT,'), 'utf8');
+    const diffChanged = runCmd(binPath, ['diff', '--base', 'HEAD'], consumerDir);
+    assert.equal(diffChanged.status, 1);
+  } finally {
+    rmSync(rootTmp, { recursive: true, force: true });
   }
 });

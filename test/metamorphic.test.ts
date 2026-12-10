@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { check, model } from '../dist/index.js';
+import type { ActionSpec, ModelSpec } from '../dist/index.js';
+import {
+  buildConfigSecretCacheSpec,
+  buildCoverageGrantSpec,
+  buildQueueOnceAckSpec,
+} from './fixtures/reference-models.ts';
+
+type AnyWorld = Record<string, unknown>;
+
+type ReferenceTarget = {
+  readonly name: string;
+  readonly buildClean: () => ModelSpec<AnyWorld>;
+  readonly buildConstantSubject: () => ModelSpec<AnyWorld>;
+};
+
+const REFERENCE_TARGETS: readonly ReferenceTarget[] = [
+  {
+    name: 'QueueOnceAck',
+    buildClean: () => buildQueueOnceAckSpec() as unknown as ModelSpec<AnyWorld>,
+    buildConstantSubject: () =>
+      buildQueueOnceAckSpec({
+        onResult: () => [{ type: 'ack' }],
+      }) as unknown as ModelSpec<AnyWorld>,
+  },
+  {
+    name: 'CoverageGrant',
+    buildClean: () => buildCoverageGrantSpec() as unknown as ModelSpec<AnyWorld>,
+    buildConstantSubject: () =>
+      buildCoverageGrantSpec({
+        canApply: () => true,
+        applyGrant: () => 0,
+      }) as unknown as ModelSpec<AnyWorld>,
+  },
+  {
+    name: 'ConfigSecretCache',
+    buildClean: () => buildConfigSecretCacheSpec() as unknown as ModelSpec<AnyWorld>,
+    buildConstantSubject: () =>
+      buildConfigSecretCacheSpec({
+        nextCacheOnError: () => 'resolved_err',
+      }) as unknown as ModelSpec<AnyWorld>,
+  },
+];
+
+function wrapActions(
+  actions: Readonly<Record<string, ActionSpec<AnyWorld>>>,
+  mapNext: (next: AnyWorld, prev: AnyWorld) => AnyWorld,
+): Record<string, ActionSpec<AnyWorld>> {
+  const out: Record<string, ActionSpec<AnyWorld>> = {};
+  for (const [k, a] of Object.entries(actions)) {
+    out[k] = {
+      ...(a.params !== undefined ? { params: a.params } : {}),
+      ...(a.when !== undefined ? { when: a.when } : {}),
+      next: (w, p) => mapNext(a.next(w, p), w),
+    };
+  }
+  return out;
+}
+
+type Corruption = {
+  readonly name: string;
+  readonly apply: (target: ReferenceTarget) => ModelSpec<AnyWorld>;
+  readonly expectedVerdicts: readonly ('counterexample' | 'invalid_model')[];
+};
+
+const CORRUPTIONS: readonly Corruption[] = [
+  {
+    name: 'constant-returning subject function',
+    apply: (t) => t.buildConstantSubject(),
+    expectedVerdicts: ['counterexample', 'invalid_model'],
+  },
+  {
+    name: 'deleted fault',
+    apply: (t) => ({ ...t.buildClean(), faults: {} }),
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'no-op self-loop action',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          noopStutter: { next: (w) => w },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'nested constant ghost field',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        init: base.init.map((w) => ({ ...w, meta: { ghost: 'const' } })),
+        actions: wrapActions(base.actions, (next, prev) => ({ ...next, meta: prev['meta'] })),
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, meta: prev['meta'] })) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'array-nested constant ghost field',
+    apply: (t) => {
+      const base = t.buildClean();
+      const bumpItems = (prev: AnyWorld): readonly AnyWorld[] => {
+        const prevItems = prev['items'] as readonly { readonly ghost: string; readonly n: number }[];
+        const currN = prevItems[0]?.n ?? 0;
+        return [{ ghost: 'const', n: currN === 0 ? 1 : 0 }];
+      };
+      return {
+        ...base,
+        init: base.init.map((w) => ({ ...w, items: [{ ghost: 'const', n: 0 }] })),
+        actions: wrapActions(base.actions, (next, prev) => ({ ...next, items: bumpItems(prev) })),
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, items: bumpItems(prev) })) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'when relaxation',
+    apply: (t) => {
+      const base = t.buildClean();
+      const firstKey = Object.keys(base.actions)[0]!;
+      const firstAction = base.actions[firstKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [firstKey]: {
+            ...(firstAction.params !== undefined ? { params: firstAction.params } : {}),
+            when: () => true,
+            next: firstAction.next,
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['counterexample', 'invalid_model'],
+  },
+  {
+    name: 'bound tightening',
+    apply: (t) => {
+      const base = t.buildClean();
+      const initKey = JSON.stringify(base.init[0]);
+      return {
+        ...base,
+        bound: (w) => JSON.stringify(w) === initKey,
+      };
+    },
+    expectedVerdicts: ['counterexample', 'invalid_model'],
+  },
+  {
+    name: 'duplicate params',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: () => {
+              const sample = targetAction.params !== undefined ? targetAction.params(base.init[0]!)[0] : 1;
+              return [sample, sample];
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'shared mutable order-dependent state',
+    apply: (t) => {
+      const base = t.buildClean();
+      let sharedFlag = false;
+      const firstKey = Object.keys(base.actions)[0]!;
+      const firstAction = base.actions[firstKey]!;
+      return {
+        ...base,
+        init: base.init.map((w) => ({ ...w, probe: 0 })),
+        actions: {
+          readShared: {
+            when: (w) => sharedFlag && w['probe'] === 0 && !(base.terminal?.(w) ?? false),
+            next: (w) => ({ ...w, probe: 1 }),
+          },
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, probe: prev['probe'] })),
+          [firstKey]: {
+            ...(firstAction.params !== undefined ? { params: firstAction.params } : {}),
+            ...(firstAction.when !== undefined ? { when: firstAction.when } : {}),
+            next: (w, p) => {
+              sharedFlag = true;
+              return { ...firstAction.next(w, p), probe: w['probe'] };
+            },
+          },
+        },
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, probe: prev['probe'] })) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'terminal outgoing edge',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        init: base.init.map((w) => ({ ...w, escaped: false })),
+        actions: {
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, escaped: prev['escaped'] })),
+          escapeTerminal: {
+            when: (w) => (base.terminal !== undefined ? base.terminal(w) : false) && w['escaped'] === false,
+            next: (w) => ({ ...w, escaped: true }),
+          },
+        },
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, escaped: prev['escaped'] })) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+];
+
+test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 3 reference models', () => {
+  for (const target of REFERENCE_TARGETS) {
+    const clean = check(model(target.buildClean()));
+    assert.equal(clean.verdict, 'verified', `${target.name} clean baseline must verify`);
+
+    for (const corruption of CORRUPTIONS) {
+      const mutated = check(model(corruption.apply(target)));
+      assert.ok(
+        corruption.expectedVerdicts.includes(mutated.verdict as 'counterexample' | 'invalid_model'),
+        `${target.name} + "${corruption.name}": expected ${corruption.expectedVerdicts.join('|')}, got "${mutated.verdict}"`,
+      );
+      if (corruption.name === 'shared mutable order-dependent state') {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'determinism'),
+          `${target.name}: order-dependent shared state must trigger determinism failure`,
+        );
+      }
+      if (corruption.name === 'array-nested constant ghost field' || corruption.name === 'nested constant ghost field') {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'vacuity'),
+          `${target.name} + "${corruption.name}": must trigger vacuity failure`,
+        );
+      }
+    }
+  }
+});

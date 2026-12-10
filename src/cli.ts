@@ -1,10 +1,11 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-import { extname, relative, resolve } from 'node:path';
+import { extname, relative, resolve, sep } from 'node:path';
 import { argv, cwd, exit, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { check, replay } from './index.js';
+import { check, isModel, replay } from './index.js';
 import type { CheckResult, Model, Trace } from './index.js';
 
 const DEFAULT_MAX_STATES = 100_000;
@@ -72,34 +73,6 @@ function discoverFiles(dir: string, models: string[], locks: string[]): void {
   }
 }
 
-function isModel(value: unknown): value is Model<unknown> {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const candidate = value as { readonly spec?: unknown };
-  if (typeof candidate.spec !== 'object' || candidate.spec === null) {
-    return false;
-  }
-  const spec = candidate.spec as {
-    readonly subjects?: unknown;
-    readonly init?: unknown;
-    readonly actions?: unknown;
-    readonly invariants?: unknown;
-    readonly faults?: unknown;
-  };
-  return (
-    typeof spec.subjects === 'object' &&
-    spec.subjects !== null &&
-    Array.isArray(spec.init) &&
-    typeof spec.actions === 'object' &&
-    spec.actions !== null &&
-    typeof spec.invariants === 'object' &&
-    spec.invariants !== null &&
-    typeof spec.faults === 'object' &&
-    spec.faults !== null
-  );
-}
-
 function sortedRecord(entries: readonly [string, string][]): Record<string, string> {
   const sorted = [...entries].sort((a, b) => a[0].localeCompare(b[0]));
   const out: Record<string, string> = {};
@@ -164,30 +137,68 @@ function formatTrace(m: Model<unknown>, trace: Trace): string {
     };
     const replayed = replay(m, currentTrace);
     const paramText = step.param !== undefined ? `(${JSON.stringify(step.param)})` : '';
-    const stateText = replayed.error === undefined ? ` -> ${JSON.stringify(replayed.finalState)}` : '';
+    const stateText = replayed.status !== 'error' ? ` -> ${JSON.stringify(replayed.finalState)}` : '';
     lines.push(`  ${i + 1}. [${step.kind}] ${step.action}${paramText}${stateText}`);
   }
   lines.push(`  trace JSON: ${JSON.stringify(trace)}`);
   return lines.join('\n');
 }
 
+function readGitBaseLock(baseRef: string, lockFile: string): string | null {
+  try {
+    const topLevel = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: cwd(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    const relToRepo = relative(topLevel, lockFile).split(sep).join('/');
+    return execFileSync('git', ['show', `${baseRef}:${relToRepo}`], {
+      cwd: topLevel,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return null;
+  }
+}
+
 function usage(): void {
   stderr.write('Usage: statewalk check [files...] [--write]\n');
+  stderr.write('       statewalk diff --base <ref> [files...]\n');
 }
 
 async function main(): Promise<void> {
   const args = argv.slice(2);
-  if (args.length === 0 || args[0] !== 'check') {
+  if (args.length === 0 || (args[0] !== 'check' && args[0] !== 'diff')) {
     usage();
     exit(2);
   }
 
+  const command = args[0];
   let writeLock = false;
+  let baseRef: string | null = null;
   const fileArgs: string[] = [];
+
   for (let i = 1; i < args.length; i += 1) {
     const arg = args[i]!;
-    if (arg === '--write') {
+    if (command === 'check' && arg === '--write') {
       writeLock = true;
+    } else if (command === 'diff' && arg === '--base') {
+      const nextArg = args[i + 1];
+      if (nextArg === undefined || nextArg.startsWith('-')) {
+        stderr.write('Missing value for --base\n');
+        usage();
+        exit(2);
+      }
+      baseRef = nextArg;
+      i += 1;
+    } else if (command === 'diff' && arg.startsWith('--base=')) {
+      baseRef = arg.slice('--base='.length);
+      if (baseRef.length === 0) {
+        stderr.write('Missing value for --base\n');
+        usage();
+        exit(2);
+      }
     } else if (arg.startsWith('-')) {
       stderr.write(`Unknown option: ${arg}\n`);
       usage();
@@ -195,6 +206,12 @@ async function main(): Promise<void> {
     } else {
       fileArgs.push(resolve(cwd(), arg));
     }
+  }
+
+  if (command === 'diff' && baseRef === null) {
+    stderr.write('diff requires --base <ref>\n');
+    usage();
+    exit(2);
   }
 
   const files: string[] = [];
@@ -227,7 +244,7 @@ async function main(): Promise<void> {
   let hasLoadError = false;
   let hasCheckFailure = false;
 
-  if (fileArgs.length === 0) {
+  if (command === 'check' && fileArgs.length === 0) {
     const expectedLocks = new Set(files.map((f) => lockPathFor(f)));
     for (const lockFile of discoveredLocks) {
       if (!expectedLocks.has(lockFile)) {
@@ -270,9 +287,9 @@ async function main(): Promise<void> {
 
     const foundModel = Array.from(foundModels)[0]!;
     const result = check(foundModel);
-    if (!result.ok) {
+    if (result.verdict === 'counterexample' || result.verdict === 'invalid_model') {
       hasCheckFailure = true;
-      stderr.write(`FAIL ${relPath}\n`);
+      stderr.write(`FAIL ${relPath} (${result.verdict})\n`);
       for (const failure of result.failures) {
         stderr.write(`- [${failure.kind}] ${failure.message}\n`);
         if (failure.trace !== undefined) {
@@ -285,6 +302,20 @@ async function main(): Promise<void> {
     const expectedLock = buildLock(foundModel, result);
     const lockFile = lockPathFor(filePath);
     const relLock = relative(cwd(), lockFile) || lockFile;
+
+    if (command === 'diff') {
+      const baseLock = readGitBaseLock(baseRef!, lockFile);
+      if (baseLock === null) {
+        hasCheckFailure = true;
+        stderr.write(`FAIL ${relPath}: base lockfile ${relLock} not found at ${baseRef!}\n`);
+      } else if (baseLock !== expectedLock) {
+        hasCheckFailure = true;
+        stderr.write(`FAIL ${relPath}: lockfile ${relLock} changed relative to ${baseRef!}\n`);
+      } else {
+        stdout.write(`PASS ${relPath}\n`);
+      }
+      continue;
+    }
 
     if (writeLock) {
       writeFileSync(lockFile, expectedLock, 'utf8');
