@@ -211,3 +211,211 @@ test('CLI statewalk check prints stuck value and actual broken properties to std
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('check() distinguishes unfired action causes: self-loop, bound-pruned, both, and never-enabled', () => {
+  const prod = uses(counterProd);
+
+  const diagModel = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+      selfOnly: {
+        when: (w) => w.n === 0,
+        next: (w) => ({ n: w.n }),
+      },
+      prunedOnly: {
+        when: (w) => w.n === 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+      bothCauses: {
+        when: (w) => w.n === 0 || w.n === 2,
+        next: (w) => (w.n === 0 ? { n: 0 } : { n: prod.inc(w.n) }),
+      },
+      neverEnabled: {
+        when: (w) => w.n === 99,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    bound: (w) => w.n <= 2,
+    terminal: (w) => w.n === 2,
+    faults: {
+      negate: {
+        swap: { 'counter.inc': () => -1 },
+        breaks: ['nonNeg'],
+      },
+    },
+  });
+
+  const res = check(diagModel);
+  assert.equal(res.verdict, 'invalid_model');
+
+  const selfFailure = res.failures.find((f) => f.kind === 'vacuity' && f.message.includes('action "selfOnly" never fired'));
+  assert.ok(selfFailure !== undefined, JSON.stringify(res.failures, null, 2));
+  assert.equal(
+    selfFailure.message,
+    'action "selfOnly" never fired in any reachable state (all attempts were self-loops)',
+  );
+
+  const prunedFailure = res.failures.find((f) => f.kind === 'vacuity' && f.message.includes('action "prunedOnly" never fired'));
+  assert.ok(prunedFailure !== undefined, JSON.stringify(res.failures, null, 2));
+  assert.equal(
+    prunedFailure.message,
+    'action "prunedOnly" never fired in any reachable state (all attempts were pruned by bound())',
+  );
+
+  const bothFailure = res.failures.find((f) => f.kind === 'vacuity' && f.message.includes('action "bothCauses" never fired'));
+  assert.ok(bothFailure !== undefined, JSON.stringify(res.failures, null, 2));
+  assert.equal(
+    bothFailure.message,
+    'action "bothCauses" never fired in any reachable state (all attempts were self-loops or pruned by bound())',
+  );
+
+  const neverFailure = res.failures.find((f) => f.kind === 'vacuity' && f.message.includes('action "neverEnabled" never fired'));
+  assert.ok(neverFailure !== undefined, JSON.stringify(res.failures, null, 2));
+  assert.equal(
+    neverFailure.message,
+    'action "neverEnabled" never fired in any reachable state',
+  );
+});
+
+test('check() reports deduplicated sorted stuck values across all init states and skips <absent> when concrete values exist', () => {
+  const prod = uses(counterProd);
+
+  type MultiWorld = { readonly n: number; readonly mode: string; readonly tag?: string };
+
+  const multiInitModel = model<MultiWorld>({
+    subjects: { counter: prod },
+    init: [
+      { n: 0, mode: 'b' },
+      { n: 0, mode: 'a', tag: 'v1' },
+      { n: 0, mode: 'b', tag: 'v1' },
+    ],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ ...w, n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      negate: {
+        swap: { 'counter.inc': () => -1 },
+        breaks: ['nonNeg'],
+      },
+    },
+  });
+
+  const res = check(multiInitModel);
+  assert.equal(res.verdict, 'invalid_model');
+
+  const modeFailure = res.failures.find((f) => f.kind === 'vacuity' && f.message.includes('State field "mode"'));
+  assert.ok(modeFailure !== undefined, JSON.stringify(res.failures, null, 2));
+  assert.equal(
+    modeFailure.message,
+    'State field "mode" never changes value across reachable transitions (stuck at "a", "b")',
+  );
+
+  const tagFailure = res.failures.find((f) => f.kind === 'vacuity' && f.message.includes('State field "tag"'));
+  assert.ok(tagFailure !== undefined, JSON.stringify(res.failures, null, 2));
+  assert.equal(
+    tagFailure.message,
+    'State field "tag" never changes value across reachable transitions (stuck at "v1")',
+  );
+});
+
+test('check() distinguishes zero-goal reachable violations from unreachable-branch violations and preserves replay()', () => {
+  const prod = uses(counterProd);
+
+  const zeroGoalModel = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    reachable: {
+      reachTen: { claim: 'n can reach 10', goal: (w) => w.n === 10 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      negate: {
+        swap: { 'counter.inc': () => -1 },
+        breaks: ['nonNeg', 'reachTen'],
+      },
+    },
+  });
+
+  const zeroRes = check(zeroGoalModel);
+  assert.equal(zeroRes.verdict, 'counterexample');
+  const zeroFailure = zeroRes.failures.find((f) => f.kind === 'reachable' && f.property === 'reachTen');
+  assert.ok(zeroFailure !== undefined, JSON.stringify(zeroRes.failures, null, 2));
+  assert.equal(
+    zeroFailure.message,
+    '"reachTen" violated: n can reach 10 (no explored state satisfied goal())',
+  );
+  const zeroViol = zeroRes.violations.find((v) => v.property === 'reachTen');
+  assert.ok(zeroViol !== undefined);
+  assert.equal(zeroViol.claim, 'n can reach 10');
+  assert.equal(zeroViol.trace.steps.length, 0);
+  const zeroReplay = replay(zeroGoalModel, zeroViol.trace);
+  assert.equal(zeroReplay.status, 'violated');
+  assert.ok(zeroReplay.violated.includes('reachTen'));
+
+  const branchModel = model({
+    subjects: { counter: prod },
+    init: [{ n: 0, branch: 'start' }],
+    actions: {
+      goGood: {
+        when: (w) => w.branch === 'start',
+        next: (w) => ({ n: prod.inc(w.n), branch: 'good' }),
+      },
+      goBad: {
+        when: (w) => w.branch === 'start',
+        next: (w) => ({ n: prod.inc(w.n), branch: 'bad' }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    reachable: {
+      reachGood: { claim: 'every state can reach good', goal: (w) => w.branch === 'good' },
+    },
+    terminal: (w) => w.branch !== 'start',
+    faults: {
+      negate: {
+        swap: { 'counter.inc': () => -1 },
+        breaks: ['nonNeg', 'reachGood'],
+      },
+    },
+  });
+
+  const branchRes = check(branchModel);
+  assert.equal(branchRes.verdict, 'counterexample');
+  const branchFailure = branchRes.failures.find((f) => f.kind === 'reachable' && f.property === 'reachGood');
+  assert.ok(branchFailure !== undefined, JSON.stringify(branchRes.failures, null, 2));
+  assert.equal(
+    branchFailure.message,
+    '"reachGood" violated: every state can reach good',
+  );
+  const branchViol = branchRes.violations.find((v) => v.property === 'reachGood');
+  assert.ok(branchViol !== undefined);
+  assert.equal(branchViol.claim, 'every state can reach good');
+  const branchReplay = replay(branchModel, branchViol.trace);
+  assert.equal(branchReplay.status, 'violated');
+  assert.ok(branchReplay.violated.includes('reachGood'));
+});
