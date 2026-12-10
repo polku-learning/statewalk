@@ -6,7 +6,7 @@ import { argv, cwd, exit, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { isModel } from './brand.js';
 import { check, replay } from './index.js';
-import type { CheckResult, Model, Trace } from './index.js';
+import type { CheckResult, JsonValue, Model, Trace } from './index.js';
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
 
@@ -217,8 +217,8 @@ function sortedRecord(entries: readonly [string, string][]): Record<string, stri
 }
 
 function buildLock(
-  m: Model<unknown>,
-  result: Extract<CheckResult<unknown>, { readonly verdict: 'verified' | 'verified_within_bound' }>,
+  m: Model<JsonValue>,
+  result: Extract<CheckResult<JsonValue>, { readonly verdict: 'verified' | 'verified_within_bound' }>,
 ): string {
   const spec = m.spec;
   const subjects: Record<string, readonly string[]> = {};
@@ -382,7 +382,7 @@ function formatStateDiff(prev: unknown, next: unknown): string {
   return canonicalKey(prev) === canonicalKey(next) ? '(no state change)' : JSON.stringify(next);
 }
 
-function formatTrace(m: Model<unknown>, trace: Trace): string {
+function formatTrace(m: Model<JsonValue>, trace: Trace): string {
   const replayed = replay(m, trace);
   const lines: string[] = [];
   if (trace.fault !== undefined) {
@@ -486,7 +486,7 @@ async function main(): Promise<void> {
       continue;
     }
 
-    const foundModels = new Set<Model<unknown>>();
+    const foundModels = new Set<Model<JsonValue>>();
     for (const key of Object.keys(mod)) {
       const value = mod[key];
       if (isModel(value)) {
@@ -506,7 +506,7 @@ async function main(): Promise<void> {
     }
 
     const foundModel = Array.from(foundModels)[0]!;
-    let result: CheckResult<unknown>;
+    let result: CheckResult<JsonValue>;
     try {
       result = withDeterministicClockAndRng(() => check(foundModel));
     } catch (err) {

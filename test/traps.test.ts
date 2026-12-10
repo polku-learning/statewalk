@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isModel } from '../dist/brand.js';
 import { check, model, replay, uses } from '../dist/index.js';
+import type { JsonValue } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
 
 test('Pre-exploration invalidity returns invalid_model immediately with 0 explored states and no fake deadlock', () => {
@@ -49,7 +50,7 @@ test('Pre-exploration invalidity returns invalid_model immediately with 0 explor
     assert.ok(res.failures.some((f) => f.kind === 'soundness'));
   }
 
-  const mBareSwap = model({
+  const mBareSwap = model<{ readonly n: number }>({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: { step: { when: (w) => w.n < 1, next: (w) => ({ n: prod.inc(w.n) }) } },
@@ -277,7 +278,7 @@ test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ saf
     const rBad = check(
       model({
         subjects: { counter: prod },
-        init: [bad],
+        init: [bad as unknown as JsonValue],
         actions: { noop: { next: (w) => w } },
         invariants: { ok: { claim: 'ok', holds: () => true } },
         faults: {},
