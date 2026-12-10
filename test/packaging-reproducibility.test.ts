@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 
@@ -10,7 +11,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '..');
 const EXPECTED_PACK_FILES: readonly string[] = [
   'LICENSE',
   'README.md',
-  'dist/cli.d.ts',
+  'dist/brand.js',
   'dist/cli.js',
   'dist/index.d.ts',
   'dist/index.js',
@@ -152,8 +153,7 @@ test('package.json and package-lock.json metadata parity and strict dependency h
 });
 
 test('Dual isolated clean builds produce byte-identical dist/ outputs and verified .tgz SHA-512 integrity', async () => {
-  const baseTmp = process.env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
-  const rootTmp = mkdtempSync(join(baseTmp, 'statewalk-repro-'));
+  const rootTmp = mkdtempSync(join(tmpdir(), 'statewalk-repro-'));
   try {
     const first = buildAndPackIsolated(join(rootTmp, 'build-1'));
     await new Promise<void>((resolveTimer) => setTimeout(resolveTimer, 1100));

@@ -1451,3 +1451,90 @@ test('CLI lockfile detects verified to verified_within_bound degradation and sor
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI lockfile always emits environment and records deterministic shortest counterexample step counts per fault property', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-lock-visibility-'));
+  try {
+    const prodFile = join(dir, 'prod.ts');
+    const modelFile = join(dir, 'steps.model.ts');
+    const lockFile = join(dir, 'steps.model.lock.json');
+
+    writeFileSync(
+      prodFile,
+      [
+        'export function nextPhase(phase: number): number {',
+        '  return phase + 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const buildModelSource = (faultSwap: string, includeEnv: boolean): string =>
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { flow: prod },',
+        '  init: [{ phase: 0 }],',
+        '  actions: {',
+        '    advance: {',
+        '      when: (w) => w.phase < 2,',
+        '      next: (w) => ({ phase: prod.nextPhase(w.phase) }),',
+        '    },',
+        '  },',
+        ...(includeEnv
+          ? [
+              '  environment: {',
+              '    crashReset: {',
+              '      when: (w) => w.phase === 1,',
+              '      next: () => ({ phase: 0 }),',
+              '    },',
+              '  },',
+            ]
+          : []),
+        '  invariants: {',
+        '    safe: { claim: "phase never exceeds 2", holds: (w) => w.phase <= 2 },',
+        '  },',
+        '  terminal: (w) => w.phase === 2,',
+        '  faults: {',
+        `    overshoot: { swap: { "flow.nextPhase": ${faultSwap} }, breaks: ["safe"] },`,
+        '  },',
+        '});',
+        '',
+      ].join('\n');
+
+    writeFileSync(modelFile, buildModelSource('(p: number) => (p === 1 ? 3 : p + 1)', false), 'utf8');
+    const writeTwoStep = runCli(['check', '--write'], dir);
+    assert.equal(writeTwoStep.status, 0, writeTwoStep.stderr);
+
+    const twoStepLock = JSON.parse(readFileSync(lockFile, 'utf8')) as {
+      readonly verdict: string;
+      readonly environment: readonly string[];
+      readonly faults: Record<string, Record<string, number>>;
+    };
+    assert.equal(twoStepLock.verdict, 'verified');
+    assert.deepEqual(twoStepLock.environment, []);
+    assert.deepEqual(twoStepLock.faults, { overshoot: { safe: 2 } });
+
+    writeFileSync(modelFile, buildModelSource('() => 3', false), 'utf8');
+    const stepCountDrift = runCli(['check'], dir);
+    assert.equal(stepCountDrift.status, 1);
+    assert.match(stepCountDrift.stderr, /^- {7}"safe": 2$/m);
+    assert.match(stepCountDrift.stderr, /^\+ {7}"safe": 1$/m);
+
+    writeFileSync(modelFile, buildModelSource('(p: number) => (p === 1 ? 3 : p + 1)', true), 'utf8');
+    const writeWithEnv = runCli(['check', '--write'], dir);
+    assert.equal(writeWithEnv.status, 0, writeWithEnv.stderr);
+
+    const envLock = JSON.parse(readFileSync(lockFile, 'utf8')) as {
+      readonly environment: readonly string[];
+      readonly faults: Record<string, Record<string, number>>;
+    };
+    assert.deepEqual(envLock.environment, ['crashReset']);
+    assert.deepEqual(envLock.faults, { overshoot: { safe: 2 } });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
