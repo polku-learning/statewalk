@@ -3,6 +3,8 @@ import type { Model, ModelSpec } from '../../dist/index.js';
 import * as cacheProd from './cache-prod.ts';
 import type { CacheState } from './cache-prod.ts';
 import * as grantProd from './grant-prod.ts';
+import * as outboxProd from './outbox-prod.ts';
+import type { OutboxPhase, RelayEffect, RelayOutcome } from './outbox-prod.ts';
 import * as queueProd from './queue-prod.ts';
 import type { Effect, Outcome } from './queue-prod.ts';
 
@@ -32,6 +34,14 @@ export type CacheWorld = {
   readonly r2State: ReqState;
   readonly r2Gen: number;
   readonly r2AfterRecovery: boolean;
+};
+
+export type OutboxWorld = {
+  readonly dbCommitted: boolean;
+  readonly outboxPhase: OutboxPhase;
+  readonly brokerDelivered: boolean;
+  readonly attempts: number;
+  readonly effects: readonly RelayEffect[];
 };
 
 const MAX_ENVELOPES = 2;
@@ -354,4 +364,116 @@ export function buildConfigSecretCacheSpec(
 
 export function buildConfigSecretCache(): Model<CacheWorld> {
   return model(buildConfigSecretCacheSpec());
+}
+
+export function buildOutboxSpec(
+  subjectMod: typeof outboxProd = outboxProd,
+): ModelSpec<OutboxWorld> {
+  const prod = uses(subjectMod);
+  return {
+    subjects: { outbox: prod },
+    init: [
+      {
+        dbCommitted: false,
+        outboxPhase: 'empty',
+        brokerDelivered: false,
+        attempts: 0,
+        effects: [],
+      },
+    ],
+    actions: {
+      commitTx: {
+        when: (w) => !w.dbCommitted && w.outboxPhase === 'empty',
+        next: (w) => {
+          const plan = prod.planCommit();
+          return { ...w, dbCommitted: plan.dbCommitted, outboxPhase: plan.outboxPhase };
+        },
+      },
+      claimOutbox: {
+        when: (w) => w.outboxPhase === 'pending',
+        next: (w) => ({
+          ...w,
+          outboxPhase: 'publishing',
+          attempts: Math.min(w.attempts + 1, 2),
+        }),
+      },
+      relayResult: {
+        params: () => ['ack', 'retry'] as const,
+        when: (w) => w.outboxPhase === 'publishing' && w.effects.length === 0,
+        next: (w, outcome: RelayOutcome) => ({
+          ...w,
+          effects: prod.onRelayOutcome(outcome),
+        }),
+      },
+      applyRelayEffect: {
+        when: (w) => w.outboxPhase === 'publishing' && w.effects.length > 0,
+        next: (w) => {
+          const head = w.effects[0]!;
+          const rest = w.effects.slice(1);
+          if (head.type === 'deliver') {
+            return { ...w, brokerDelivered: true, effects: rest };
+          }
+          if (head.type === 'mark_published') {
+            return { ...w, outboxPhase: 'published', effects: rest };
+          }
+          return { ...w, outboxPhase: 'pending', effects: rest };
+        },
+      },
+    },
+    environment: {
+      relayCrash: {
+        when: (w) => w.outboxPhase === 'publishing',
+        next: (w) => ({ ...w, outboxPhase: 'pending', effects: [] }),
+      },
+    },
+    invariants: {
+      committedHasOutbox: {
+        claim: 'A committed transaction always has an outbox entry or published status',
+        holds: (w) => !w.dbCommitted || w.outboxPhase !== 'empty',
+      },
+      publishedImpliesDelivered: {
+        claim: 'An outbox entry is only marked published after broker delivery',
+        holds: (w) => w.outboxPhase !== 'published' || w.brokerDelivered,
+      },
+    },
+    steps: {
+      markPublishedRequiresDelivery: {
+        claim: 'Transitioning outboxPhase to published requires brokerDelivered to already be true',
+        holds: (prev, _step, next) =>
+          !(prev.outboxPhase !== 'published' && next.outboxPhase === 'published' && !prev.brokerDelivered),
+      },
+    },
+    reachable: {
+      canFinish: {
+        claim: 'Every reachable state can eventually deliver and mark the outbox published',
+        goal: (w) => w.dbCommitted && w.outboxPhase === 'published' && w.brokerDelivered,
+      },
+    },
+    terminal: (w) => w.dbCommitted && w.outboxPhase === 'published' && w.brokerDelivered,
+    faults: {
+      skipOutboxOnCommit: {
+        swap: {
+          'outbox.planCommit'() {
+            return { dbCommitted: true, outboxPhase: 'empty' as const };
+          },
+        },
+        breaks: ['committedHasOutbox', 'canFinish'],
+      },
+      markBeforeDeliver: {
+        swap: {
+          'outbox.onRelayOutcome'(outcome: RelayOutcome): readonly RelayEffect[] {
+            if (outcome === 'ack') {
+              return [{ type: 'mark_published' }, { type: 'deliver' }];
+            }
+            return [{ type: 'requeue' }];
+          },
+        },
+        breaks: ['publishedImpliesDelivered', 'markPublishedRequiresDelivery', 'canFinish'],
+      },
+    },
+  };
+}
+
+export function buildOutbox(): Model<OutboxWorld> {
+  return model(buildOutboxSpec());
 }
