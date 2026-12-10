@@ -453,3 +453,124 @@ test('Exhaustive 3-state all-edge-subsets (64 non-terminal + 15 terminal graphs)
     }
   }
 });
+
+test('Unbounded fault terminates early once expected properties break and round-trips through fresh replay', () => {
+  const makeUnboundedFaultModel = (maxStates: number, breaks: readonly string[]): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }],
+      maxStates,
+      actions: {
+        advance: {
+          when: (w) => w.s !== 3,
+          next: (w) => ({ s: sub.stepMod4(w.s) }),
+        },
+        wrap: {
+          when: (w) => w.s === 3,
+          next: (w) => ({ s: sub.stepMod4(w.s) }),
+        },
+      },
+      invariants: {
+        inRange: { claim: 's in 0..3', holds: (w) => w.s >= 0 && w.s <= 3 },
+      },
+      faults: {
+        unbounded: {
+          swap: { 'sub.stepMod4': (n: number) => n + 1 },
+          breaks,
+        },
+      },
+    });
+  };
+
+  const res = check(makeUnboundedFaultModel(20, ['inRange']));
+  assert.equal(res.verdict, 'verified', `expected verified, got ${res.verdict}: ${JSON.stringify(res.failures)}`);
+  assert.equal(res.states, 4);
+  const report = res.faults['unbounded'];
+  assert.ok(report !== undefined);
+  assert.deepEqual(report.broken, ['inRange']);
+  const violation = report.violations['inRange'];
+  assert.ok(violation !== undefined);
+  assert.equal(violation.kind, 'invariant');
+  assert.equal(violation.trace.steps.length, 4);
+  assert.equal(assertAllCounterexamplesRoundTrip('unbounded-fault', () => makeUnboundedFaultModel(20, ['inRange'])), 1);
+
+  const exactLimitRes = check(makeUnboundedFaultModel(5, ['inRange', 'inRange']));
+  assert.equal(exactLimitRes.verdict, 'verified', `expected verified at exact maxStates=5, got ${exactLimitRes.verdict}: ${JSON.stringify(exactLimitRes.failures)}`);
+  assert.equal(exactLimitRes.faults['unbounded']?.violations['inRange']?.trace.steps.length, 4);
+
+  const makeReachableLimitFaultModel = (): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }],
+      maxStates: 10,
+      actions: {
+        advance: {
+          when: (w) => w.s !== 3,
+          next: (w) => ({ s: sub.stepMod4(w.s) }),
+        },
+        wrap: {
+          when: (w) => w.s === 3,
+          next: (w) => ({ s: sub.stepMod4(w.s) }),
+        },
+      },
+      invariants: {
+        nonNeg: { claim: 's >= 0', holds: (w) => w.s >= 0 },
+      },
+      reachable: {
+        backToZero: { claim: 'always can reach 0', goal: (w) => w.s === 0 },
+      },
+      faults: {
+        neg: { swap: { 'sub.stepMod4': () => -1 }, breaks: ['nonNeg'] },
+        diverge: { swap: { 'sub.stepMod4': (n: number) => n + 1 }, breaks: ['backToZero'] },
+      },
+    });
+  };
+
+  const reachLimitRes = check(makeReachableLimitFaultModel());
+  assert.equal(reachLimitRes.verdict, 'invalid_model');
+  assert.ok(reachLimitRes.failures.some((f) => f.kind === 'limit'));
+  assert.ok(reachLimitRes.failures.some((f) => f.kind === 'fault' && f.property === 'backToZero'));
+});
+
+test('Deep violating chain runs in linear time with lazy trace building and round-trips shortest counterexamples', () => {
+  const makeDeepChain = (depth: number): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }],
+      maxStates: depth + 10,
+      actions: {
+        climb: {
+          next: (w) => ({ s: sub.inc(w.s) }),
+        },
+      },
+      bound: (w) => w.s <= depth,
+      invariants: {
+        stayZero: { claim: 's === 0', holds: (w) => w.s === 0 },
+      },
+      steps: {
+        noIncrease: { claim: 'next.s <= prev.s', holds: (prev, _st, next) => next.s <= prev.s },
+      },
+      faults: {},
+    });
+  };
+
+  const start = performance.now();
+  const res = check(makeDeepChain(4000));
+  const elapsedMs = performance.now() - start;
+
+  assert.equal(res.verdict, 'counterexample');
+  assert.equal(res.states, 4001);
+  assert.equal(res.violations.length, 2);
+  const invViol = res.violations.find((v) => v.property === 'stayZero');
+  const stepViol = res.violations.find((v) => v.property === 'noIncrease');
+  assert.ok(invViol !== undefined);
+  assert.ok(stepViol !== undefined);
+  assert.equal(invViol.trace.steps.length, 1);
+  assert.equal(stepViol.trace.steps.length, 1);
+  assert.ok(elapsedMs < 2000, `Expected linear-time deep chain exploration (<2000ms), took ${elapsedMs.toFixed(1)}ms`);
+  assert.equal(assertAllCounterexamplesRoundTrip('deep-chain', () => makeDeepChain(100)), 2);
+});
+

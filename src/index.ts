@@ -339,10 +339,18 @@ function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
   return entries;
 }
 
-function recordViolation<W>(violations: Map<string, PropertyViolation<W>>, failures: CheckFailure[], v: PropertyViolation<W>): void {
-  if (violations.has(v.property)) return;
-  violations.set(v.property, v);
-  failures.push({ kind: v.kind, property: v.property, message: `${v.kind} "${v.property}" violated: ${v.claim}`, trace: v.trace as Trace });
+function recordViolation<W>(
+  violations: Map<string, PropertyViolation<W>>,
+  failures: CheckFailure[],
+  property: string,
+  kind: PropertyViolation<W>['kind'],
+  claim: string,
+  getTrace: () => Trace<W>,
+): void {
+  if (violations.has(property)) return;
+  const trace = getTrace();
+  violations.set(property, { property, kind, claim, trace });
+  failures.push({ kind, property, message: `${kind} "${property}" violated: ${claim}`, trace: trace as Trace });
 }
 
 function isHardFailure(f: CheckFailure): boolean {
@@ -488,7 +496,13 @@ function evaluateStateTransitions<W>(
   return { transitions, hasNonSelfOut, truncatedByBound, isTerminal, isDeadlock };
 }
 
-function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, reverseActions = false): ExploreOutcome<W> {
+function explore<W>(
+  spec: ModelSpec<W>,
+  maxStates: number,
+  faultName?: string,
+  reverseActions = false,
+  stopWhenBroken?: ReadonlySet<string>,
+): ExploreOutcome<W> {
   const actions = listActions(spec, reverseActions);
   const violations = new Map<string, PropertyViolation<W>>();
   const failures: CheckFailure[] = [];
@@ -528,17 +542,19 @@ function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, r
     if (b1 !== b2) return fail('determinism', `${label} is non-deterministic`, nodeId, extraStep, property);
     return b1;
   };
+  const allTargetsBroken = (): boolean => {
+    if (stopWhenBroken === undefined || stopWhenBroken.size === 0) return false;
+    for (const prop of stopWhenBroken) {
+      if (!violations.has(prop)) return false;
+    }
+    return true;
+  };
   const checkInvariantsAt = (nodeId: number): void => {
     const node = nodes[nodeId]!;
     for (const invName of Object.keys(spec.invariants)) {
       const inv = spec.invariants[invName]!;
       if (!runDetBool(() => inv.holds(node.state), `Invariant "${invName}"`, nodeId, undefined, invName)) {
-        recordViolation(violations, failures, {
-          property: invName,
-          kind: 'invariant',
-          claim: inv.claim,
-          trace: buildTrace(nodes, nodeId, undefined, faultName),
-        });
+        recordViolation(violations, failures, invName, 'invariant', inv.claim, () => buildTrace(nodes, nodeId, undefined, faultName));
       }
     }
   };
@@ -568,14 +584,19 @@ function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, r
       frozenInits.push(frozenInit);
     }
 
+    let stoppedEarly = false;
     for (const frozenInit of frozenInits) {
       const key = canonicalKey(frozenInit);
       if (keyToId.has(key)) continue;
       addNode(frozenInit, key, null, null);
+      if (allTargetsBroken()) {
+        stoppedEarly = true;
+        break;
+      }
     }
 
     let head = 0;
-    while (head < nodes.length) {
+    while (!stoppedEarly && head < nodes.length) {
       const u = nodes[head]!;
       const currKey = canonicalKey(u.state);
       head += 1;
@@ -597,14 +618,13 @@ function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, r
           for (const stepName of Object.keys(spec.steps)) {
             const stepInv = spec.steps[stepName]!;
             if (!runDetBool(() => stepInv.holds(u.state, t.stepInfo, t.nextState), `Step invariant "${stepName}"`, u.id, t.stepInfo, stepName)) {
-              recordViolation(violations, failures, {
-                property: stepName,
-                kind: 'step',
-                claim: stepInv.claim,
-                trace: buildTrace(nodes, u.id, t.stepInfo, faultName),
-              });
+              recordViolation(violations, failures, stepName, 'step', stepInv.claim, () => buildTrace(nodes, u.id, t.stepInfo, faultName));
             }
           }
+        }
+        if (allTargetsBroken()) {
+          stoppedEarly = true;
+          break;
         }
 
         let targetId = keyToId.get(t.nextKey);
@@ -624,23 +644,29 @@ function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, r
           nodes[targetId]!.inEdges.push(u.id);
         }
         totalEdges += 1;
+
+        if (allTargetsBroken()) {
+          stoppedEarly = true;
+          break;
+        }
       }
+
+      if (stoppedEarly) break;
 
       if (spec.terminal !== undefined && evalRes.isTerminal && evalRes.hasNonSelfOut && faultName === undefined) {
         fail('soundness', 'Terminal state has outgoing non-self-loop transitions', u.id);
       }
 
       if (evalRes.isDeadlock) {
-        recordViolation(violations, failures, {
-          property: 'deadlock',
-          kind: 'deadlock',
-          claim: 'No non-terminal deadlock state',
-          trace: buildTrace(nodes, u.id, undefined, faultName),
-        });
+        recordViolation(violations, failures, 'deadlock', 'deadlock', 'No non-terminal deadlock state', () => buildTrace(nodes, u.id, undefined, faultName));
+        if (allTargetsBroken()) {
+          stoppedEarly = true;
+          break;
+        }
       }
     }
 
-    if (spec.reachable !== undefined) {
+    if (!stoppedEarly && spec.reachable !== undefined) {
       for (const reachName of Object.keys(spec.reachable)) {
         const reachSpec = spec.reachable[reachName]!;
         const canReach = new Uint8Array(nodes.length);
@@ -657,7 +683,7 @@ function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, r
           }
         }
         if (goalCount === 0) {
-          recordViolation(violations, failures, { property: reachName, kind: 'reachable', claim: reachSpec.claim, trace: buildTrace(nodes, 0, undefined, faultName) });
+          recordViolation(violations, failures, reachName, 'reachable', reachSpec.claim, () => buildTrace(nodes, 0, undefined, faultName));
           continue;
         }
         let rHead = 0;
@@ -673,7 +699,7 @@ function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, r
         }
         for (let i = 0; i < nodes.length; i += 1) {
           if (canReach[i] === 0) {
-            recordViolation(violations, failures, { property: reachName, kind: 'reachable', claim: reachSpec.claim, trace: buildTrace(nodes, i, undefined, faultName) });
+            recordViolation(violations, failures, reachName, 'reachable', reachSpec.claim, () => buildTrace(nodes, i, undefined, faultName));
             break;
           }
         }
@@ -937,7 +963,14 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         faultScopes.set(handle, { called: null, overrides: overridesByHandle.get(handle) ?? null });
       }
 
-      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false));
+      const stopWhenBroken = new Set<string>();
+      for (const expectedProp of faultSpec.breaks) {
+        if (declaredProps.has(expectedProp) || expectedProp === 'deadlock') {
+          stopWhenBroken.add(expectedProp);
+        }
+      }
+
+      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken));
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
           failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
