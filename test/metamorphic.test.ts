@@ -298,6 +298,28 @@ const CORRUPTIONS: readonly Corruption[] = [
     },
     expectedVerdicts: ['invalid_model'],
   },
+  {
+    name: 'getter smuggling in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          let reads = 0;
+          const out: AnyWorld = { ...next };
+          Object.defineProperty(out, 'smuggled', {
+            enumerable: true,
+            get() {
+              reads += 1;
+              return reads === 1 ? 1 : Number.NaN;
+            },
+          });
+          return out;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
 ];
 
 test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 3 reference models', () => {
@@ -325,6 +347,12 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         assert.ok(
           mutated.failures.some((f) => f.kind === 'vacuity'),
           `${target.name} + "${corruption.name}": must trigger vacuity failure`,
+        );
+      }
+      if (corruption.name === 'getter smuggling in next') {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'soundness'),
+          `${target.name} + "${corruption.name}": must trigger soundness failure`,
         );
       }
     }

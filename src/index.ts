@@ -156,52 +156,54 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function validateJson(value: unknown, path: string, seen: Set<object>): void {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') return;
+function validateAndFreezeValue(value: unknown, path: string, seen: Set<object>): unknown {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new Error(`Non-finite number at ${path}: ${String(value)}`);
-    return;
+    return value;
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) throw new Error(`Circular reference at ${path}`);
     seen.add(value);
-    for (let i = 0; i < value.length; i += 1) {
-      if (!(i in value)) throw new Error(`Sparse array hole at ${path}[${i}]`);
-      validateJson(value[i], `${path}[${i}]`, seen);
+    const len = value.length;
+    const out: unknown[] = [];
+    for (let i = 0; i < len; i += 1) {
+      const desc = Object.getOwnPropertyDescriptor(value, String(i));
+      if (desc === undefined) throw new Error(`Sparse array hole at ${path}[${i}]`);
+      if (desc.get !== undefined || desc.set !== undefined) {
+        throw new Error(`Accessor property not allowed at ${path}[${i}]`);
+      }
+      out.push(validateAndFreezeValue(desc.value, `${path}[${i}]`, seen));
     }
     seen.delete(value);
-    return;
+    return Object.freeze(out);
   }
   if (isPlainObject(value)) {
     if (seen.has(value)) throw new Error(`Circular reference at ${path}`);
     if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${path}`);
     seen.add(value);
-    for (const key of Object.keys(value)) validateJson(value[key], `${path}.${key}`, seen);
+    const dst: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (desc === undefined) throw new Error(`Missing property descriptor at ${path}.${key}`);
+      if (desc.get !== undefined || desc.set !== undefined) {
+        throw new Error(`Accessor property not allowed at ${path}.${key}`);
+      }
+      Object.defineProperty(dst, key, {
+        value: validateAndFreezeValue(desc.value, `${path}.${key}`, seen),
+        enumerable: true,
+        writable: false,
+        configurable: false,
+      });
+    }
     seen.delete(value);
-    return;
+    return Object.freeze(dst);
   }
   throw new Error(`Non-JSON value at ${path}: ${Object.prototype.toString.call(value)}`);
 }
 
-function deepCloneAndFreeze<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return Object.freeze(value.map((item) => deepCloneAndFreeze(item))) as unknown as T;
-  const src = value as Record<string, unknown>;
-  const dst: Record<string, unknown> = {};
-  for (const key of Object.keys(src)) {
-    Object.defineProperty(dst, key, {
-      value: deepCloneAndFreeze(src[key]),
-      enumerable: true,
-      writable: false,
-      configurable: false,
-    });
-  }
-  return Object.freeze(dst) as unknown as T;
-}
-
 function validateAndFreeze<T>(value: T, label: string): T {
-  validateJson(value, label, new Set<object>());
-  return deepCloneAndFreeze(value);
+  return validateAndFreezeValue(value, label, new Set<object>()) as T;
 }
 
 function canonicalKey(value: unknown): string {
