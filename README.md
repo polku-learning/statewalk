@@ -10,6 +10,107 @@ Minimal, zero-runtime-dependency bounded state-space explorer for TypeScript (No
 npm install --save-dev statewalk
 ```
 
+## Quickstart
+
+`check()` explores every reachable state within the model's explicit bounds (`init`, `params`, `bound`, and `maxStates`) and returns a shortest counterexample if a property fails—it does not prove unbounded properties outside those bounds.
+
+1. Create a production module (`counter.ts`):
+
+```ts counter.ts
+export function increment(count: number): number {
+  return count + 1;
+}
+```
+
+2. Wire the ES module namespace into a bounded model with `uses()` and `model()` (`counter.model.ts`):
+
+```ts counter.model.ts
+import { model, uses } from 'statewalk';
+import * as counterMod from './counter.ts';
+
+const counter = uses(counterMod);
+const LIMIT = 2;
+
+export const counterModel = model({
+  subjects: { counter },
+  init: [{ count: 0 }],
+  actions: {
+    step: {
+      when: (w) => w.count < LIMIT,
+      next: (w) => ({ count: counter.increment(w.count) }),
+    },
+  },
+  invariants: {
+    withinLimit: {
+      claim: 'count never exceeds 2',
+      holds: (w) => w.count <= LIMIT,
+    },
+  },
+  terminal: (w) => w.count === LIMIT,
+  faults: {
+    overshoot: {
+      swap: { 'counter.increment': (count: number) => count + 5 },
+      breaks: ['withinLimit'],
+    },
+  },
+});
+```
+
+3. Run `check()` and `replay()` programmatically (`run.ts`):
+
+```ts run.ts
+import { check, replay } from 'statewalk';
+import { counterModel } from './counter.model.ts';
+
+const result = check(counterModel);
+if (result.verdict !== 'verified') {
+  throw new Error(`Expected verified, got ${result.verdict}`);
+}
+
+const replayed = replay(counterModel, {
+  init: { count: 0 },
+  steps: [{ action: 'step', kind: 'action' }],
+});
+if (replayed.status !== 'ok') {
+  throw new Error(`Expected ok replay, got ${replayed.status}`);
+}
+
+console.log(JSON.stringify({ verdict: result.verdict, replay: replayed.status }));
+```
+
+4. Run the script or generate and verify the semantic approval lockfile with the CLI:
+
+```bash
+node run.ts
+npx statewalk check --write counter.model.ts
+npx statewalk check counter.model.ts
+```
+
+`statewalk check --write counter.model.ts` writes `counter.model.lock.json`:
+
+```json counter.model.lock.json
+{
+  "verdict": "verified",
+  "subjects": {
+    "counter": [
+      "increment"
+    ]
+  },
+  "actions": [
+    "step"
+  ],
+  "environment": [],
+  "invariants": {
+    "withinLimit": "count never exceeds 2"
+  },
+  "faults": {
+    "overshoot": {
+      "withinLimit": 1
+    }
+  }
+}
+```
+
 ## Public API
 
 `statewalk` exports 4 functions from its entrypoint (`statewalk`), with zero runtime dependencies, zero global mutable state, zero `globalThis` patching, and zero `node:*` imports so it can be imported directly in Cloudflare Workers and Node 22.18+:
