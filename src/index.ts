@@ -150,6 +150,14 @@ const DEFAULT_MAX_STATES = 100_000;
 const usesHandles = new WeakMap<object, UsesHandle>();
 const modelBrand = new WeakSet<object>();
 
+function resolveMaxStates(maxStates: number | undefined): { readonly value: number } | { readonly error: string } {
+  if (maxStates === undefined) return { value: DEFAULT_MAX_STATES };
+  if (typeof maxStates === 'number' && Number.isSafeInteger(maxStates) && maxStates >= 1) {
+    return { value: maxStates };
+  }
+  return { error: `maxStates must be a positive safe integer, got ${String(maxStates)}` };
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto: unknown = Object.getPrototypeOf(value);
@@ -577,8 +585,7 @@ function evaluateStateTransitions<W>(
   return { transitions, hasNonSelfOut, truncatedByBound, isTerminal, isDeadlock };
 }
 
-function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = false): ExploreOutcome<W> {
-  const maxStates = spec.maxStates ?? DEFAULT_MAX_STATES;
+function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, reverseActions = false): ExploreOutcome<W> {
   const actions = listActions(spec, reverseActions);
   const violations = new Map<string, PropertyViolation<W>>();
   const failures: CheckFailure[] = [];
@@ -637,6 +644,15 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
       }
     }
   };
+  const addNode = (state: W, key: string, parentId: number | null, viaStep: TraceStep | null): number => {
+    if (nodes.length >= maxStates) fail('limit', `State space exceeded maxStates (${maxStates})`);
+    const id = nodes.length;
+    nodes.push({ id, state, parentId, viaStep, truncatedByBound: false, outEdges: [], inEdges: [] });
+    keyToId.set(key, id);
+    recordFields(state);
+    checkInvariantsAt(id);
+    return id;
+  };
 
   try {
     if (spec.init.length === 0) fail('soundness', 'Model init must contain at least one state');
@@ -658,11 +674,7 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
     for (const frozenInit of frozenInits) {
       const key = canonicalKey(frozenInit);
       if (keyToId.has(key)) continue;
-      const id = nodes.length;
-      nodes.push({ id, state: frozenInit, parentId: null, viaStep: null, truncatedByBound: false, outEdges: [], inEdges: [] });
-      keyToId.set(key, id);
-      recordFields(frozenInit);
-      checkInvariantsAt(id);
+      addNode(frozenInit, key, null, null);
     }
 
     let head = 0;
@@ -700,12 +712,7 @@ function explore<W>(spec: ModelSpec<W>, faultName?: string, reverseActions = fal
 
         let targetId = keyToId.get(t.nextKey);
         if (targetId === undefined) {
-          if (nodes.length >= maxStates) fail('limit', `State space exceeded maxStates (${maxStates})`);
-          targetId = nodes.length;
-          nodes.push({ id: targetId, state: t.nextState, parentId: u.id, viaStep: t.stepInfo, truncatedByBound: false, outEdges: [], inEdges: [] });
-          keyToId.set(t.nextKey, targetId);
-          recordFields(t.nextState);
-          checkInvariantsAt(targetId);
+          targetId = addNode(t.nextState, t.nextKey, u.id, t.stepInfo);
         }
 
         if (!t.isSelfLoop) {
@@ -884,6 +891,11 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     failures.push({ kind: 'soundness', message: 'Model must bind at least one uses() subject' });
   }
 
+  const maxStatesRes = resolveMaxStates(spec.maxStates);
+  if ('error' in maxStatesRes) {
+    failures.push({ kind: 'soundness', message: maxStatesRes.error });
+  }
+
   if (failures.length > 0) {
     return {
       verdict: 'invalid_model',
@@ -897,6 +909,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     };
   }
 
+  const maxStates = 'value' in maxStatesRes ? maxStatesRes.value : DEFAULT_MAX_STATES;
+
   const baselineCalls = new Map<UsesHandle, Set<string>>();
   const baselineScopes = new Map<UsesHandle, HandleScope>();
   const emptyScopes = new Map<UsesHandle, HandleScope>();
@@ -909,7 +923,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const base = withSubjectScopes(baselineScopes, () => explore(spec, undefined, false));
+  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false));
   failures.push(...base.failures);
 
   const subjectCallsSummary: Record<string, readonly string[]> = {};
@@ -922,7 +936,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   }
 
   if (!base.failures.some(isHardFailure)) {
-    const rev = withSubjectScopes(emptyScopes, () => explore(spec, undefined, true));
+    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, undefined, true));
     const revHardFailures = rev.failures.filter(isHardFailure);
     if (revHardFailures.length > 0) {
       failures.push(...revHardFailures);
@@ -1002,7 +1016,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         faultScopes.set(handle, { called: null, overrides: overridesByHandle.get(handle) ?? null });
       }
 
-      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, faultName, false));
+      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false));
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
           failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
@@ -1082,13 +1096,12 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   };
 }
 
-function checkReplayReachable<W>(spec: ModelSpec<W>, actions: readonly ActionEntry<W>[], startState: W, hooks: EvalHooks, violated: Set<string>): void {
+function checkReplayReachable<W>(spec: ModelSpec<W>, maxStates: number, actions: readonly ActionEntry<W>[], startState: W, hooks: EvalHooks, violated: Set<string>): void {
   if (spec.reachable === undefined) return;
   const reachNames = Object.keys(spec.reachable);
   if (reachNames.length === 0) return;
 
   const remaining = new Set<string>(reachNames);
-  const maxStates = spec.maxStates ?? DEFAULT_MAX_STATES;
   const queue: W[] = [startState];
   const seen = new Set<string>([canonicalKey(startState)]);
 
@@ -1123,6 +1136,11 @@ function checkReplayReachable<W>(spec: ModelSpec<W>, actions: readonly ActionEnt
 
 export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
   const spec = m.spec;
+  const maxStatesRes = resolveMaxStates(spec.maxStates);
+  if ('error' in maxStatesRes) {
+    return { status: 'error', finalState: trace.init, violated: [], error: maxStatesRes.error };
+  }
+  const maxStates = maxStatesRes.value;
   const { map: subjectsMap, errors: subjectErrors } = resolveSubjects(spec.subjects);
   if (subjectErrors.length > 0) {
     return { status: 'error', finalState: trace.init, violated: [], error: subjectErrors[0]! };
@@ -1235,7 +1253,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       try {
         const evalRes = evaluateStateTransitions(spec, actions, current, canonicalKey(current), replayHooks);
         if (evalRes.isDeadlock) violated.add('deadlock');
-        checkReplayReachable(spec, actions, current, replayHooks, violated);
+        checkReplayReachable(spec, maxStates, actions, current, replayHooks, violated);
       } catch (err) {
         if (violated.size === 0) {
           return { status: 'error', finalState: current, violated: [], error: errorMessage(err) };
