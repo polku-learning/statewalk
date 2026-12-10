@@ -5,10 +5,12 @@ import type { ActionSpec, ModelSpec } from '../dist/index.js';
 import {
   buildConfigSecretCacheSpec,
   buildCoverageGrantSpec,
+  buildOutboxSpec,
   buildQueueOnceAckSpec,
 } from './fixtures/reference-models.ts';
 import * as constantCacheProd from './fixtures/constant-cache-prod.ts';
 import * as constantGrantProd from './fixtures/constant-grant-prod.ts';
+import * as constantOutboxProd from './fixtures/constant-outbox-prod.ts';
 import * as constantQueueProd from './fixtures/constant-queue-prod.ts';
 
 type AnyWorld = Record<string, unknown>;
@@ -37,6 +39,12 @@ const REFERENCE_TARGETS: readonly ReferenceTarget[] = [
     buildClean: () => buildConfigSecretCacheSpec() as unknown as ModelSpec<AnyWorld>,
     buildConstantSubject: () =>
       buildConfigSecretCacheSpec(constantCacheProd) as unknown as ModelSpec<AnyWorld>,
+  },
+  {
+    name: 'Outbox',
+    buildClean: () => buildOutboxSpec() as unknown as ModelSpec<AnyWorld>,
+    buildConstantSubject: () =>
+      buildOutboxSpec(constantOutboxProd) as unknown as ModelSpec<AnyWorld>,
   },
 ];
 
@@ -116,6 +124,24 @@ const CORRUPTIONS: readonly Corruption[] = [
         actions: wrapActions(base.actions, (next, prev) => ({ ...next, items: bumpItems(prev) })),
         ...(base.environment !== undefined
           ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, items: bumpItems(prev) })) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'multi-init immutable ghost field',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        init: base.init.flatMap((w) => [
+          { ...w, ghost: 'a' },
+          { ...w, ghost: 'b' },
+        ]),
+        actions: wrapActions(base.actions, (next, prev) => ({ ...next, ghost: prev['ghost'] })),
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, ghost: prev['ghost'] })) }
           : {}),
       };
     },
@@ -229,70 +255,52 @@ const CORRUPTIONS: readonly Corruption[] = [
     expectedVerdicts: ['invalid_model'],
   },
   {
-    name: 'Date.now() clock read in next',
+    name: 'observable Math.random() nondeterminism in next',
     apply: (t) => {
       const base = t.buildClean();
       return {
         ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void Date.now();
-          return next;
-        }),
+        init: base.init.map((w) => ({ ...w, nonce: 0 })),
+        actions: wrapActions(base.actions, (next) => ({ ...next, nonce: Math.random() })),
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, nonce: prev['nonce'] })) }
+          : {}),
       };
     },
     expectedVerdicts: ['invalid_model'],
   },
   {
-    name: 'new Date().getTime() clock read in next',
+    name: 'observable crypto.randomUUID() nondeterminism in next',
     apply: (t) => {
       const base = t.buildClean();
       return {
         ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void new Date().getTime();
-          return next;
-        }),
+        init: base.init.map((w) => ({ ...w, reqId: 'init' })),
+        actions: wrapActions(base.actions, (next) => ({ ...next, reqId: crypto.randomUUID() })),
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, reqId: prev['reqId'] })) }
+          : {}),
       };
     },
     expectedVerdicts: ['invalid_model'],
   },
   {
-    name: 'Math.floor(Date.now() / 60000) coarse clock read in next',
+    name: 'getter smuggling in next',
     apply: (t) => {
       const base = t.buildClean();
       return {
         ...base,
         actions: wrapActions(base.actions, (next) => {
-          void Math.floor(Date.now() / 60_000);
-          return next;
-        }),
-      };
-    },
-    expectedVerdicts: ['invalid_model'],
-  },
-  {
-    name: 'Math.random() read in next',
-    apply: (t) => {
-      const base = t.buildClean();
-      return {
-        ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void Math.random();
-          return next;
-        }),
-      };
-    },
-    expectedVerdicts: ['invalid_model'],
-  },
-  {
-    name: 'crypto.randomUUID() read in next',
-    apply: (t) => {
-      const base = t.buildClean();
-      return {
-        ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void crypto.randomUUID();
-          return next;
+          let reads = 0;
+          const out: AnyWorld = { ...next };
+          Object.defineProperty(out, 'smuggled', {
+            enumerable: true,
+            get() {
+              reads += 1;
+              return reads === 1 ? 1 : Number.NaN;
+            },
+          });
+          return out;
         }),
       };
     },
@@ -300,10 +308,22 @@ const CORRUPTIONS: readonly Corruption[] = [
   },
 ];
 
-test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 3 reference models', () => {
+test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 4 reference models', () => {
+  const origDate = globalThis.Date;
+  const origDateNow = Date.now;
+  const origMathRandom = Math.random;
+  const origPerfNow = performance.now;
+  const origRandomUUID = crypto.randomUUID;
+  const origGetRandomValues = crypto.getRandomValues;
   for (const target of REFERENCE_TARGETS) {
     const clean = check(model(target.buildClean()));
     assert.equal(clean.verdict, 'verified', `${target.name} clean baseline must verify`);
+    assert.equal(globalThis.Date, origDate);
+    assert.equal(Date.now, origDateNow);
+    assert.equal(Math.random, origMathRandom);
+    assert.equal(performance.now, origPerfNow);
+    assert.equal(crypto.randomUUID, origRandomUUID);
+    assert.equal(crypto.getRandomValues, origGetRandomValues);
 
     for (const corruption of CORRUPTIONS) {
       const mutated = check(model(corruption.apply(target)));
@@ -313,7 +333,6 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
       );
       if (
         corruption.name === 'shared mutable order-dependent state' ||
-        corruption.name.includes('Date') ||
         corruption.name.includes('random')
       ) {
         assert.ok(
@@ -321,10 +340,25 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
           `${target.name} + "${corruption.name}": must trigger determinism failure`,
         );
       }
-      if (corruption.name === 'array-nested constant ghost field' || corruption.name === 'nested constant ghost field') {
+      if (
+        corruption.name === 'array-nested constant ghost field' ||
+        corruption.name === 'nested constant ghost field'
+      ) {
         assert.ok(
-          mutated.failures.some((f) => f.kind === 'vacuity'),
-          `${target.name} + "${corruption.name}": must trigger vacuity failure`,
+          mutated.failures.some((f) => f.kind === 'vacuity' && f.message.includes('(stuck at "const")')),
+          `${target.name} + "${corruption.name}": must trigger vacuity failure with stuck value`,
+        );
+      }
+      if (corruption.name === 'multi-init immutable ghost field') {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'vacuity' && f.message.includes('(stuck at "a")')),
+          `${target.name} + "${corruption.name}": must trigger vacuity failure with stuck value`,
+        );
+      }
+      if (corruption.name === 'getter smuggling in next') {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'soundness'),
+          `${target.name} + "${corruption.name}": must trigger soundness failure`,
         );
       }
     }

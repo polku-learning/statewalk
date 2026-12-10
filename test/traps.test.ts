@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { check, isModel, model, replay, uses } from '../dist/index.js';
+import { isModel } from '../dist/brand.js';
+import { check, model, replay, uses } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
 
 test('Pre-exploration invalidity returns invalid_model immediately with 0 explored states and no fake deadlock', () => {
@@ -324,4 +325,471 @@ test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ saf
   const duckFake = { spec: { subjects: {}, init: [], actions: {}, invariants: {}, faults: {} } };
   assert.equal(isModel(mProto), true);
   assert.equal(isModel(duckFake), false);
+});
+
+test('Single-pass descriptor freeze rejects getter smuggling in next(), accessors in init/params/arrays/replay, and preserves DAGs', () => {
+  const prod = uses(counterProd);
+
+  const makeSmugglingGetter = (): Record<string, unknown> => {
+    let reads = 0;
+    return Object.defineProperty({}, 'smuggled', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return reads === 1 ? 1 : Number.NaN;
+      },
+    });
+  };
+
+  const mNextGetter = model<{ readonly n: number; readonly extra?: Record<string, unknown> }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n), extra: makeSmugglingGetter() }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rNextGetter = check(mNextGetter);
+  assert.equal(rNextGetter.verdict, 'invalid_model');
+  assert.ok(rNextGetter.failures.some((f) => f.kind === 'soundness'));
+
+  const getterInit = Object.defineProperty({}, 'n', {
+    enumerable: true,
+    get: () => 0,
+  }) as { readonly n: number };
+  const mInitGetter = model({
+    subjects: { counter: prod },
+    init: [getterInit],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rInitGetter = check(mInitGetter);
+  assert.equal(rInitGetter.verdict, 'invalid_model');
+  assert.ok(rInitGetter.failures.some((f) => f.kind === 'soundness'));
+
+  const mParamsGetter = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        params: () => [
+          Object.defineProperty({}, 'delta', { enumerable: true, get: () => 1 }),
+          Object.defineProperty({}, 'delta', { enumerable: true, get: () => 2 }),
+        ],
+        when: (w) => w.n === 0,
+        next: (w, p) => {
+          const delta = (p as { readonly delta: number }).delta;
+          return { n: prod.inc(w.n) + delta - 1 };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n > 0,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rParamsGetter = check(mParamsGetter);
+  assert.equal(rParamsGetter.verdict, 'invalid_model');
+  assert.ok(rParamsGetter.failures.some((f) => f.kind === 'soundness'));
+
+  const makeArrayAccessor = (): readonly number[] => {
+    let reads = 0;
+    const arr = [0];
+    Object.defineProperty(arr, '0', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return reads === 1 ? 1 : Number.NaN;
+      },
+    });
+    return arr;
+  };
+  const mArrayAccessor = model<{ readonly n: number; readonly items?: readonly number[] }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n), items: makeArrayAccessor() }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rArrayAccessor = check(mArrayAccessor);
+  assert.equal(rArrayAccessor.verdict, 'invalid_model');
+  assert.ok(rArrayAccessor.failures.some((f) => f.kind === 'soundness'));
+
+  const mReplayBase = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        params: () => [{ delta: 1 }, { delta: 2 }],
+        when: (w) => w.n === 0,
+        next: (w, p) => ({ n: prod.inc(w.n) + (p as { readonly delta: number }).delta - 1 }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n > 0,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+
+  const replayInitGetter = Object.defineProperty({}, 'n', {
+    enumerable: true,
+    get: () => 0,
+  }) as { readonly n: number };
+  const rReplayInit = replay(mReplayBase, { init: replayInitGetter, steps: [] });
+  assert.equal(rReplayInit.status, 'error');
+
+  const replayParamGetter = Object.defineProperty({}, 'delta', {
+    enumerable: true,
+    get: () => 1,
+  });
+  const rReplayParam = replay(mReplayBase, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step', param: replayParamGetter }],
+  });
+  assert.equal(rReplayParam.status, 'error');
+
+  const shared = { v: 0 };
+  const mDag = model<{ readonly a: { readonly v: number }; readonly b: { readonly v: number } }>({
+    subjects: { counter: prod },
+    init: [{ a: shared, b: shared }],
+    actions: {
+      step: {
+        when: (w) => w.a.v < 1,
+        next: (w) => {
+          const nextShared = { v: prod.inc(w.a.v) };
+          return { a: nextShared, b: nextShared };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'v <= 1', holds: (w) => w.a.v <= 1 && w.b.v <= 1 } },
+    terminal: (w) => w.a.v === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rDag = check(mDag);
+  assert.equal(rDag.verdict, 'verified', JSON.stringify(rDag.failures, null, 2));
+});
+
+
+test('StepInfo and nested step.param are frozen in both check() and replay(), and replay() strips extra step properties', () => {
+  const prod = uses(counterProd);
+
+  const mMutateAction = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    steps: {
+      corruptAction: {
+        claim: 'step.action cannot be mutated',
+        holds: (_prev, step) => {
+          (step as { action: string }).action = 'CORRUPTED';
+          return true;
+        },
+      },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {},
+  });
+
+  const checkMutateAction = check(mMutateAction);
+  assert.equal(checkMutateAction.verdict, 'invalid_model');
+  assert.ok(checkMutateAction.failures.some((f) => f.kind === 'purity'));
+
+  const callerActionStep = { kind: 'action' as const, action: 'step' };
+  const replayMutateAction = replay(mMutateAction, {
+    init: { n: 0 },
+    steps: [callerActionStep],
+  });
+  assert.equal(replayMutateAction.status, 'error');
+  assert.equal(callerActionStep.action, 'step');
+
+  const mMutateParam = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      add: {
+        params: () => [{ nested: { d: 1 } }, { nested: { d: 2 } }],
+        when: (w) => w.n === 0,
+        next: (w, p) => {
+          const param = p as { readonly nested: { readonly d: number } };
+          return { n: prod.inc(w.n) + param.nested.d };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 3', holds: (w) => w.n <= 3 } },
+    steps: {
+      corruptParam: {
+        claim: 'nested step.param cannot be mutated',
+        holds: (_prev, step) => {
+          (step.param as { nested: { d: number } }).nested.d = 999;
+          return true;
+        },
+      },
+    },
+    terminal: (w) => w.n > 0,
+    faults: {},
+  });
+
+  const checkMutateParam = check(mMutateParam);
+  assert.equal(checkMutateParam.verdict, 'invalid_model');
+  assert.ok(checkMutateParam.failures.some((f) => f.kind === 'purity'));
+
+  const callerParam = { nested: { d: 1 } };
+  const callerParamStep = { kind: 'action' as const, action: 'add', param: callerParam };
+  const replayMutateParam = replay(mMutateParam, {
+    init: { n: 0 },
+    steps: [callerParamStep],
+  });
+  assert.equal(replayMutateParam.status, 'error');
+  assert.equal(callerParam.nested.d, 1);
+
+  const mCleanStep = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    steps: {
+      cleanShape: {
+        claim: 'step is frozen, omits param when parameterless, and has no extra keys',
+        holds: (_prev, step) =>
+          Object.isFrozen(step) &&
+          !('param' in step) &&
+          !('extra' in step) &&
+          step.action === 'step' &&
+          step.kind === 'action',
+      },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] },
+    },
+  });
+
+  const replayClean = replay(mCleanStep, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step', extra: 'shouldBeStripped' } as { kind: 'action'; action: string }],
+  });
+  assert.equal(replayClean.status, 'ok');
+});
+
+
+test('check() and replay() reject invalid maxStates and explore() enforces maxStates during init seeding', () => {
+  const prod = uses(counterProd);
+  const invalidMaxStates: readonly number[] = [
+    Number.NaN,
+    0,
+    -1,
+    1.5,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+  ];
+
+  for (const maxStates of invalidMaxStates) {
+    const mInvalid = model({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          when: (w) => w.n < 1,
+          next: (w) => ({ n: prod.inc(w.n) }),
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+      terminal: (w) => w.n === 1,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+      maxStates,
+    });
+
+    const checkRes = check(mInvalid);
+    assert.equal(checkRes.verdict, 'invalid_model', `expected invalid_model for maxStates=${String(maxStates)}`);
+    assert.equal(checkRes.states, 0);
+    assert.equal(checkRes.violations.length, 0);
+    assert.ok(checkRes.failures.some((f) => f.kind === 'soundness'));
+
+    const replayRes = replay(mInvalid, { init: { n: 0 }, steps: [] });
+    assert.equal(replayRes.status, 'error', `expected replay error for maxStates=${String(maxStates)}`);
+    assert.deepEqual(replayRes.violated, []);
+    assert.ok(replayRes.error.length > 0);
+  }
+
+  const mInitExceeds = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }, { n: 1 }, { n: 2 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    maxStates: 1,
+  });
+  const rInitExceeds = check(mInitExceeds);
+  assert.equal(rInitExceeds.verdict, 'invalid_model');
+  assert.equal(rInitExceeds.states, 1);
+  assert.ok(rInitExceeds.failures.some((f) => f.kind === 'limit'));
+
+  const mDupInit = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }, { n: 0 }],
+    actions: {
+      step: {
+        when: () => false,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n === 0', holds: (w) => w.n === 0 } },
+    terminal: (w) => w.n === 0,
+    faults: {},
+    maxStates: 1,
+  });
+  const rDupInit = check(mDupInit);
+  assert.equal(rDupInit.states, 1);
+  assert.equal(rDupInit.failures.some((f) => f.kind === 'limit'), false);
+});
+
+
+test('uses() Proxy forwards ownKeys and getOwnPropertyDescriptor while preserving call tracking, fault swaps, and invariants', async () => {
+  const prod = uses(counterProd);
+  const expectedKeys = Object.keys(counterProd);
+
+  assert.deepEqual(Object.keys(prod), expectedKeys);
+  assert.deepEqual(
+    Object.entries(prod).map(([k]) => k),
+    expectedKeys,
+  );
+  assert.equal(Object.entries(prod).every(([, v]) => typeof v === 'function'), true);
+
+  const descriptors = Object.getOwnPropertyDescriptors(prod);
+  assert.deepEqual(Object.keys(descriptors), expectedKeys);
+  for (const key of expectedKeys) {
+    const desc = descriptors[key];
+    assert.ok(desc !== undefined);
+    assert.equal(desc.configurable, true);
+    assert.equal(desc.enumerable, true);
+    assert.equal(typeof desc.value, 'function');
+  }
+
+  const tagDesc = Object.getOwnPropertyDescriptor(prod, Symbol.toStringTag);
+  assert.ok(tagDesc !== undefined);
+  assert.equal(tagDesc.configurable, true);
+  assert.equal(tagDesc.enumerable, false);
+  assert.equal(tagDesc.value, 'Module');
+  assert.equal(Object.getOwnPropertyDescriptor(prod, 'doesNotExist'), undefined);
+
+  assert.throws(() => uses(prod), TypeError);
+
+  const spreadProd = { ...prod };
+  const assignedProd = Object.assign({}, prod);
+  assert.deepEqual(Object.keys(spreadProd), expectedKeys);
+  assert.deepEqual(Object.keys(assignedProd), expectedKeys);
+
+  const mSpread = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: spreadProd.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rSpread = check(mSpread);
+  assert.equal(rSpread.verdict, 'verified', JSON.stringify(rSpread.failures, null, 2));
+
+  const mAssigned = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: assignedProd.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rAssigned = check(mAssigned);
+  assert.equal(rAssigned.verdict, 'verified', JSON.stringify(rAssigned.failures, null, 2));
+
+  const descInc = descriptors.inc.value as (n: number) => number;
+  const mDesc = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: descInc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rDesc = check(mDesc);
+  assert.equal(rDesc.verdict, 'verified', JSON.stringify(rDesc.failures, null, 2));
+
+  const mixedUrl = 'data:text/javascript,export const STEP = 2; export function bump(n) { return n + STEP; }';
+  const mixedMod = (await import(mixedUrl)) as { readonly STEP: number; readonly bump: (n: number) => number };
+  const mixed = uses(mixedMod);
+  const spreadMixed = { ...mixed };
+  assert.deepEqual(Object.keys(mixed), ['STEP', 'bump']);
+  assert.equal(spreadMixed.STEP, 2);
+  assert.equal(Object.getOwnPropertyDescriptor(mixed, 'STEP')?.value, 2);
+  assert.equal(spreadMixed.bump(1), 3);
+});
+
+
+test('Multi-init transition into already-visited init state satisfies vacuity gate 3', () => {
+  const prod = uses(counterProd);
+  const m = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }, { n: 1 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const res = check(m);
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.states, 2);
+  assert.equal(res.edges, 1);
 });
