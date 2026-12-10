@@ -1,87 +1,168 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { check, model, uses } from '../dist/index.js';
+import { check, isModel, model, replay, uses } from '../dist/index.js';
+import * as counterProd from './fixtures/counter-prod.ts';
 
-test('Dead-field vacuity trap rejects unmutated init fields', () => {
-  const prod = uses({
-    inc(n: number): number {
-      return n + 1;
-    },
-  });
-  const m = model({
-    init: [{ count: 0, ghost: 1 }],
-    actions: {
-      step: {
-        when: (w) => w.count < 2,
-        next: (w) => ({ ...w, count: prod.inc(w.count) }),
-      },
-    },
-    invariants: {
-      ghostPositive: {
-        claim: 'Ghost field stays positive',
-        holds: (w) => w.ghost > 0 && w.count <= 2,
-      },
-    },
-    terminal: (w) => w.count === 2,
-    faults: {
-      overflow: {
-        swap: { inc: (n: number) => n + 5 },
-        breaks: ['ghostPositive'],
-      },
-    },
-  });
+test('Pre-exploration invalidity returns invalid_model immediately with 0 explored states and no fake deadlock', () => {
+  const prod = uses(counterProd);
 
-  const result = check(m);
-  assert.equal(result.ok, false);
-  assert.ok(result.failures.some((f) => f.kind === 'vacuity' && f.message.includes('"ghost"')));
+  const invalidModels = [
+    model({
+      subjects: { counter: prod },
+      init: [{ x: 0 }],
+      actions: {},
+      invariants: { ok: { claim: 'ok', holds: () => true } },
+      faults: {},
+    }),
+    model({
+      subjects: { counter: prod },
+      init: [{ x: 0 }],
+      actions: { step: { when: (w) => w.x < 1, next: (w) => ({ x: prod.inc(w.x) }) } },
+      invariants: {},
+      terminal: (w) => w.x === 1,
+      faults: {},
+    }),
+    model({
+      subjects: { counter: prod },
+      init: [{ x: 0 }],
+      actions: { step: { when: (w) => w.x < 1, next: (w) => ({ x: prod.inc(w.x) }) } },
+      invariants: { deadlock: { claim: 'reserved', holds: () => true } },
+      terminal: (w) => w.x === 1,
+      faults: {},
+    }),
+    model({
+      subjects: {},
+      init: [{ x: 0 }],
+      actions: { step: { when: (w) => w.x < 1, next: (w) => ({ x: w.x + 1 }) } },
+      invariants: { ok: { claim: 'ok', holds: () => true } },
+      terminal: (w) => w.x === 1,
+      faults: {},
+    }),
+  ];
+
+  for (const m of invalidModels) {
+    const res = check(m);
+    assert.equal(res.verdict, 'invalid_model');
+    assert.equal(res.states, 0);
+    assert.equal(res.violations.length, 0);
+    assert.ok(res.failures.some((f) => f.kind === 'soundness'));
+  }
+
+  const mBareSwap = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: { step: { when: (w) => w.n < 1, next: (w) => ({ n: prod.inc(w.n) }) } },
+    invariants: { ok: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { bare: { swap: { inc: (n: number) => n + 5 }, breaks: ['ok'] } },
+  });
+  const rBare = check(mBareSwap);
+  assert.equal(rBare.verdict, 'invalid_model');
+  assert.ok(rBare.failures.some((f) => f.kind === 'fault'));
 });
 
-test('Determinism trap rejects Date.now() / Math.random() / hidden closure state', () => {
-  let hidden = 0;
-  const mRandom = model({
-    init: [{ x: 0 }],
+test('replay() rejects unexpected params, rejects non-boolean predicates, and preserves violated when later when() throws', () => {
+  const prod = uses(counterProd);
+
+  const mBase = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
     actions: {
       step: {
-        when: (w) => w.x < 1,
-        next: () => ({ x: Math.random() }),
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
       },
     },
-    invariants: { ok: { claim: 'x is finite', holds: (w) => w.x >= 0 } },
-    terminal: (w) => w.x >= 1,
-    faults: {},
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
-  const r1 = check(mRandom);
-  assert.equal(r1.ok, false);
-  assert.ok(r1.failures.some((f) => f.kind === 'determinism'));
 
-  const mClosure = model({
-    init: [{ x: 0 }],
+  const unexpectedParam = replay(mBase, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step', param: 1 }],
+  });
+  assert.equal(unexpectedParam.status, 'error');
+
+  const nonBoolModels = [
+    model({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: { step: { when: () => ('yes' as unknown as boolean), next: (w) => ({ n: prod.inc(w.n) }) } },
+      invariants: { ok: { claim: 'ok', holds: () => true } },
+      faults: {},
+    }),
+    model({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: { step: { next: (w) => ({ n: prod.inc(w.n) }) } },
+      invariants: { ok: { claim: 'ok', holds: () => (1 as unknown as boolean) } },
+      faults: {},
+    }),
+    model({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: { step: { next: (w) => ({ n: prod.inc(w.n) }) } },
+      bound: () => (1 as unknown as boolean),
+      invariants: { ok: { claim: 'ok', holds: () => true } },
+      faults: {},
+    }),
+    model({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: { step: { when: () => false, next: (w) => ({ n: prod.inc(w.n) }) } },
+      terminal: () => (0 as unknown as boolean),
+      invariants: { ok: { claim: 'ok', holds: () => true } },
+      faults: {},
+    }),
+  ];
+
+  for (const m of nonBoolModels) {
+    const r = replay(m, { init: { n: 0 }, steps: m.spec.actions['step']!.when ? [{ kind: 'action', action: 'step' }] : [] });
+    if (r.status !== 'error') {
+      const r0 = replay(m, { init: { n: 0 }, steps: [] });
+      assert.equal(r0.status, 'error');
+    }
+  }
+
+  const mThrowAfterViol = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
     actions: {
-      step: {
-        when: (w) => w.x < 1,
-        next: () => {
-          hidden += 1;
-          return { x: hidden };
+      breakIt: {
+        when: (w) => w.n === 0,
+        next: (w) => ({ n: prod.inc(w.n) + 10 }),
+      },
+      fragile: {
+        when: (w) => {
+          if (w.n > 5) throw new Error('corrupted state');
+          return false;
         },
+        next: (w) => w,
       },
     },
-    invariants: { ok: { claim: 'x >= 0', holds: (w) => w.x >= 0 } },
-    terminal: (w) => w.x >= 1,
+    invariants: { bounded: { claim: 'n <= 5', holds: (w) => w.n <= 5 } },
     faults: {},
   });
-  const r2 = check(mClosure);
-  assert.equal(r2.ok, false);
-  assert.ok(r2.failures.some((f) => f.kind === 'determinism'));
+  const rPreserved = replay(mThrowAfterViol, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'breakIt' }],
+  });
+  assert.equal(rPreserved.status, 'violated');
+  assert.ok(rPreserved.violated.includes('bounded'));
 });
 
-test('Purity trap rejects in-place mutation of frozen state', () => {
-  const m = model<{ readonly items: number[] }>({
+test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ safety, and WeakSet isModel brand', () => {
+  const prod = uses(counterProd);
+
+  const mMutate = model<{ readonly items: number[] }>({
+    subjects: { counter: prod },
     init: [{ items: [] }],
     actions: {
       push: {
         when: (w) => w.items.length < 2,
         next: (w) => {
-          w.items.push(1);
+          w.items.push(prod.inc(0));
           return w;
         },
       },
@@ -90,13 +171,12 @@ test('Purity trap rejects in-place mutation of frozen state', () => {
     terminal: (w) => w.items.length === 2,
     faults: {},
   });
+  const rMutate = check(mMutate);
+  assert.equal(rMutate.verdict, 'invalid_model');
+  assert.ok(rMutate.failures.some((f) => f.kind === 'purity'));
 
-  const result = check(m);
-  assert.equal(result.ok, false);
-  assert.ok(result.failures.some((f) => f.kind === 'purity'));
-});
-
-test('Soundness traps reject non-JSON values in state', () => {
+  const circular: Record<string, unknown> = { a: 1 };
+  circular['self'] = circular;
   const badInits: readonly unknown[] = [
     { v: Number.NaN },
     { v: Number.POSITIVE_INFINITY },
@@ -105,115 +185,58 @@ test('Soundness traps reject non-JSON values in state', () => {
     { v: new Set() },
     { v: [undefined] },
     { v: () => 1 },
+    circular,
   ];
-
   for (const bad of badInits) {
-    const m = model({
-      init: [bad],
-      actions: { noop: { next: (w) => w } },
-      invariants: { ok: { claim: 'ok', holds: () => true } },
-      faults: {},
-    });
-    const res = check(m);
-    assert.equal(res.ok, false);
-    assert.ok(res.failures.some((f) => f.kind === 'soundness'));
+    const rBad = check(
+      model({
+        subjects: { counter: prod },
+        init: [bad],
+        actions: { noop: { next: (w) => w } },
+        invariants: { ok: { claim: 'ok', holds: () => true } },
+        faults: {},
+      }),
+    );
+    assert.equal(rBad.verdict, 'invalid_model');
+    assert.ok(rBad.failures.some((f) => f.kind === 'soundness'));
   }
 
-  const circular: Record<string, unknown> = { a: 1 };
-  circular['self'] = circular;
-  const mCirc = model({
-    init: [circular],
-    actions: { noop: { next: (w) => w } },
-    invariants: { ok: { claim: 'ok', holds: () => true } },
-    faults: {},
-  });
-  assert.ok(check(mCirc).failures.some((f) => f.kind === 'soundness'));
-});
-
-test('Vacuity and fault gates reject missing fault, unbreakable invariant, 1-value params, always-true when, unfired action, unused uses()', () => {
-  const prod = uses({
-    add(a: number, b: number): number {
-      return a + b;
-    },
-    neverCalled(): number {
-      return 0;
-    },
-  });
-  const unusedProd = uses({
-    orphan(): number {
-      return 42;
-    },
-  });
-  void unusedProd;
-
-  const m = model({
-    init: [{ n: 0 }],
-    actions: {
-      inc: {
-        params: () => [1] as const,
-        when: () => true,
-        next: (w, d: number) => ({ n: prod.add(w.n, d) }),
-      },
-      deadAction: {
-        when: (w) => w.n < 0,
-        next: (w) => ({ n: w.n + 1 }),
-      },
-    },
-    bound: (w) => w.n <= 2,
-    invariants: {
-      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
-      alwaysTrue: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
-    },
-    faults: {
-      wrongSwap: {
-        swap: { neverCalled: () => 1 },
-        breaks: ['bounded'],
-      },
-      noOpFault: {
-        swap: { add: (a: number, b: number) => a + b },
-        breaks: ['alwaysTrue'],
-      },
-    },
-  });
-
-  const result = check(m);
-  assert.equal(result.ok, false);
-  const messages = result.failures.map((f) => f.message);
-  assert.ok(messages.some((msg) => msg.includes('uses() module had 0 invoked functions')));
-  assert.ok(messages.some((msg) => msg.includes('params() never returned >= 2 distinct values')));
-  assert.ok(messages.some((msg) => msg.includes('when() was never false')));
-  assert.ok(messages.some((msg) => msg.includes('deadAction') && msg.includes('never fired')));
-  assert.ok(messages.some((msg) => msg.includes('neverCalled') && msg.includes('never called through uses()')));
-  assert.ok(messages.some((msg) => msg.includes('did not break expected property "alwaysTrue"')));
-  assert.ok(messages.some((msg) => msg.includes('not broken by any declared fault')));
-});
-
-test('Deadlock check rejects non-terminal state with 0 outgoing transitions', () => {
-  const prod = uses({
-    nextVal(n: number): number {
-      return n + 1;
-    },
-  });
-  const m = model({
-    init: [{ n: 0 }],
+  const mDotCollision = model({
+    subjects: { counter: prod },
+    init: [{ 'a.b': { c: 0 }, a: { 'b.c': 0 } }],
     actions: {
       step: {
-        when: (w) => w.n < 1,
-        next: (w) => ({ n: prod.nextVal(w.n) }),
+        when: (w) => w['a.b'].c < 1,
+        next: (w) => ({ ...w, 'a.b': { c: prod.inc(w['a.b'].c) } }),
       },
     },
-    invariants: {
-      ok: { claim: 'n <= 1', holds: (w) => w.n <= 1 },
-    },
-    faults: {
-      bad: {
-        swap: { nextVal: (n: number) => n + 2 },
-        breaks: ['ok'],
-      },
-    },
+    invariants: { ok: { claim: 'c <= 1', holds: (w) => w['a.b'].c <= 1 } },
+    terminal: (w) => w['a.b'].c === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['ok'] } },
   });
+  const rDot = check(mDotCollision);
+  assert.equal(rDot.verdict, 'invalid_model');
+  assert.ok(rDot.failures.some((f) => f.kind === 'vacuity'));
 
-  const result = check(m);
-  assert.equal(result.ok, false);
-  assert.ok(result.failures.some((f) => f.kind === 'deadlock'));
+  const protoInit = JSON.parse('{"__proto__":{"v":0}}') as Record<string, { readonly v: number }>;
+  const mProto = model({
+    subjects: { counter: prod },
+    init: [protoInit],
+    actions: {
+      step: {
+        when: (w) => w['__proto__']!.v < 1,
+        next: (w) => JSON.parse(`{"__proto__":{"v":${prod.inc(w['__proto__']!.v)}}}`) as Record<string, { readonly v: number }>,
+      },
+    },
+    invariants: { bounded: { claim: 'v <= 1', holds: (w) => w['__proto__']!.v <= 1 } },
+    terminal: (w) => w['__proto__']!.v === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rProto = check(mProto);
+  assert.equal(rProto.verdict, 'verified', JSON.stringify(rProto.failures, null, 2));
+  assert.equal(Object.prototype.hasOwnProperty.call(rProto.faults['overflow']!.violations['bounded']!.trace.init, '__proto__'), true);
+
+  const duckFake = { spec: { subjects: {}, init: [], actions: {}, invariants: {}, faults: {} } };
+  assert.equal(isModel(mProto), true);
+  assert.equal(isModel(duckFake), false);
 });

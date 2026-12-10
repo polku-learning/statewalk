@@ -1,0 +1,357 @@
+import { model, uses } from '../../dist/index.js';
+import type { Model, ModelSpec } from '../../dist/index.js';
+import * as cacheProd from './cache-prod.ts';
+import type { CacheState } from './cache-prod.ts';
+import * as grantProd from './grant-prod.ts';
+import * as queueProd from './queue-prod.ts';
+import type { Effect, Outcome } from './queue-prod.ts';
+
+export type QueueWorld = {
+  readonly phase: 'queued' | 'running' | 'applying' | 'dlq_queued' | 'dlq_running' | 'done' | 'lost';
+  readonly attempt: number;
+  readonly inQueue: boolean;
+  readonly inFlight: boolean;
+  readonly inDlq: boolean;
+  readonly done: boolean;
+  readonly effects: readonly Effect[];
+};
+
+export type GrantWorld = {
+  readonly remaining: number;
+  readonly frozen: boolean;
+};
+
+export type ReqState = 'idle' | 'waiting' | 'got_ok' | 'got_err';
+
+export type CacheWorld = {
+  readonly secretsHealthy: boolean;
+  readonly cacheState: CacheState;
+  readonly cacheGen: number;
+  readonly r1State: ReqState;
+  readonly r1Gen: number;
+  readonly r2State: ReqState;
+  readonly r2Gen: number;
+  readonly r2AfterRecovery: boolean;
+};
+
+const MAX_ENVELOPES = 2;
+
+function bothFinished(w: CacheWorld): boolean {
+  return (w.r1State === 'got_ok' || w.r1State === 'got_err') && (w.r2State === 'got_ok' || w.r2State === 'got_err');
+}
+
+export function buildQueueOnceAckSpec(
+  subjectMod: typeof queueProd = queueProd,
+): ModelSpec<QueueWorld> {
+  const prod = uses(subjectMod);
+  return {
+    subjects: { queue: prod },
+    init: [
+      {
+        phase: 'queued',
+        attempt: 1,
+        inQueue: true,
+        inFlight: false,
+        inDlq: false,
+        done: false,
+        effects: [],
+      },
+    ],
+    actions: {
+      deliver: {
+        when: (w) => w.phase === 'queued' && w.inQueue,
+        next: (w) => ({ ...w, phase: 'running', inFlight: true }),
+      },
+      handle: {
+        params: () => ['ok', 'temp_fail', 'perm_fail'] as const,
+        when: (w) => w.phase === 'running' && w.inFlight,
+        next: (w, outcome: Outcome) => ({
+          ...w,
+          phase: 'applying',
+          effects: prod.onResult(outcome, w.attempt, MAX_ENVELOPES),
+        }),
+      },
+      applyEffect: {
+        when: (w) => w.phase === 'applying' && w.effects.length > 0,
+        next: (w) => {
+          const head = w.effects[0]!;
+          const rest = w.effects.slice(1);
+          if (head.type === 'send') {
+            return { ...w, attempt: head.attempt, inQueue: true, effects: rest };
+          }
+          if (head.type === 'dlq') {
+            return { ...w, inDlq: true, effects: rest };
+          }
+          if (w.inDlq) {
+            return { ...w, phase: 'dlq_queued', inQueue: false, inFlight: false, effects: rest };
+          }
+          if (rest.length === 0 && w.attempt === 1) {
+            return { ...w, phase: 'done', inQueue: false, inFlight: false, done: true, effects: rest };
+          }
+          if (rest.length === 0 && w.attempt > 1) {
+            return { ...w, phase: 'queued', inQueue: true, inFlight: false, effects: rest };
+          }
+          return { ...w, inQueue: false, effects: rest };
+        },
+      },
+      dlqDeliver: {
+        when: (w) => w.phase === 'dlq_queued' && w.inDlq,
+        next: (w) => ({ ...w, phase: 'dlq_running', inFlight: true }),
+      },
+      dlqFinalize: {
+        when: (w) => w.phase === 'dlq_running' && w.inFlight,
+        next: (w) => ({ ...w, phase: 'done', inDlq: false, inFlight: false, done: true }),
+      },
+    },
+    environment: {
+      crash: {
+        when: (w) => w.inFlight && (w.phase === 'running' || w.phase === 'applying' || w.phase === 'dlq_running'),
+        next: (w) => {
+          if (w.inDlq) {
+            return { ...w, phase: 'dlq_queued', inFlight: false, effects: [] };
+          }
+          if (w.inQueue) {
+            return { ...w, phase: 'queued', inFlight: false, effects: [] };
+          }
+          return { ...w, phase: 'lost', inFlight: false, effects: [] };
+        },
+      },
+      sendFails: {
+        when: (w) => w.phase === 'applying' && w.effects[0]?.type === 'send',
+        next: (w) => {
+          if (w.inQueue) {
+            return { ...w, phase: 'dlq_queued', inQueue: false, inFlight: false, inDlq: true, effects: [] };
+          }
+          return { ...w, phase: 'lost', inFlight: false, effects: [] };
+        },
+      },
+    },
+    invariants: {
+      noSilentJobLoss: {
+        claim: 'A job is always done, queued, in DLQ, or in flight',
+        holds: (w) => w.done || w.inQueue || w.inDlq || w.inFlight,
+      },
+    },
+    reachable: {
+      canFinish: {
+        claim: 'Every reachable state can eventually complete',
+        goal: (w) => w.done,
+      },
+    },
+    terminal: (w) => w.done,
+    faults: {
+      ackBeforeSend: {
+        swap: {
+          'queue.onResult'(outcome: Outcome, attempt: number, maxEnvelopes: number): readonly Effect[] {
+            if (outcome === 'ok') {
+              return [{ type: 'ack' }];
+            }
+            if (outcome === 'perm_fail' || attempt >= maxEnvelopes) {
+              return [{ type: 'dlq' }, { type: 'ack' }];
+            }
+            return [{ type: 'ack' }, { type: 'send', attempt: attempt + 1 }];
+          },
+        },
+        breaks: ['noSilentJobLoss', 'canFinish'],
+      },
+    },
+  };
+}
+
+export function buildQueueOnceAck(): Model<QueueWorld> {
+  return model(buildQueueOnceAckSpec());
+}
+
+export function buildCoverageGrantSpec(
+  subjectMod: typeof grantProd = grantProd,
+): ModelSpec<GrantWorld> {
+  const prod = uses(subjectMod);
+  return {
+    subjects: { grant: prod },
+    init: [{ remaining: 2, frozen: false }],
+    actions: {
+      apply: {
+        params: () => [1, 2] as const,
+        when: (w, amount: number) => prod.canApply(w.remaining, w.frozen, amount),
+        next: (w, amount: number) => ({ ...w, remaining: prod.applyGrant(w.remaining, amount) }),
+      },
+      freeze: {
+        when: (w) => !w.frozen && w.remaining > 0,
+        next: (w) => ({ ...w, frozen: true }),
+      },
+      unfreeze: {
+        when: (w) => w.frozen,
+        next: (w) => ({ ...w, frozen: false }),
+      },
+    },
+    invariants: {
+      nonNegative: {
+        claim: 'Remaining grant count is never negative',
+        holds: (w) => w.remaining >= 0,
+      },
+    },
+    steps: {
+      neverApplyWhileFrozen: {
+        claim: 'A frozen grant never has remaining coverage applied',
+        holds: (prev, step, next) => !(prev.frozen && step.action === 'apply' && next.remaining < prev.remaining),
+      },
+    },
+    reachable: {
+      canExhaust: {
+        claim: 'Every reachable state can eventually exhaust remaining coverage',
+        goal: (w) => w.remaining === 0,
+      },
+    },
+    terminal: (w) => w.remaining === 0 && !w.frozen,
+    faults: {
+      skipFrozenCheck: {
+        swap: {
+          'grant.canApply'(remaining: number, _frozen: boolean, amount: number): boolean {
+            return remaining >= amount;
+          },
+        },
+        breaks: ['neverApplyWhileFrozen'],
+      },
+      allowOverdraw: {
+        swap: {
+          'grant.canApply'(remaining: number, frozen: boolean, _amount: number): boolean {
+            return !frozen && remaining > 0;
+          },
+        },
+        breaks: ['nonNegative', 'canExhaust'],
+      },
+    },
+  };
+}
+
+export function buildCoverageGrant(): Model<GrantWorld> {
+  return model(buildCoverageGrantSpec());
+}
+
+export function buildConfigSecretCacheSpec(
+  subjectMod: typeof cacheProd = cacheProd,
+): ModelSpec<CacheWorld> {
+  const prod = uses(subjectMod);
+  return {
+    subjects: { cache: prod },
+    init: [
+      {
+        secretsHealthy: false,
+        cacheState: 'empty',
+        cacheGen: 0,
+        r1State: 'idle',
+        r1Gen: 0,
+        r2State: 'idle',
+        r2Gen: 0,
+        r2AfterRecovery: false,
+      },
+    ],
+    actions: {
+      r1StartMiss: {
+        when: (w) => w.r1State === 'idle' && w.cacheState === 'empty' && w.cacheGen < 2,
+        next: (w) => ({
+          ...w,
+          cacheState: 'pending',
+          cacheGen: w.cacheGen + 1,
+          r1State: 'waiting',
+          r1Gen: w.cacheGen + 1,
+        }),
+      },
+      r1JoinOrHit: {
+        when: (w) => w.r1State === 'idle' && w.cacheState !== 'empty',
+        next: (w) => ({
+          ...w,
+          r1State: 'waiting',
+          r1Gen: w.cacheGen,
+        }),
+      },
+      r2JoinOrHit: {
+        when: (w) => w.r2State === 'idle' && w.cacheState !== 'empty',
+        next: (w) => ({
+          ...w,
+          r2State: 'waiting',
+          r2Gen: w.cacheGen,
+          r2AfterRecovery: w.secretsHealthy && w.r1State === 'got_err',
+        }),
+      },
+      r2StartMiss: {
+        when: (w) => w.r2State === 'idle' && w.cacheState === 'empty' && w.cacheGen < 2,
+        next: (w) => ({
+          ...w,
+          cacheState: 'pending',
+          cacheGen: w.cacheGen + 1,
+          r2State: 'waiting',
+          r2Gen: w.cacheGen + 1,
+          r2AfterRecovery: w.secretsHealthy && w.r1State === 'got_err',
+        }),
+      },
+      r1CompleteOk: {
+        when: (w) => w.r1State === 'waiting' && w.cacheState === 'resolved_ok' && w.cacheGen === w.r1Gen,
+        next: (w) => ({ ...w, r1State: 'got_ok' }),
+      },
+      r1CompleteErr: {
+        when: (w) =>
+          w.r1State === 'waiting' &&
+          (w.cacheState === 'resolved_err' || w.r1Gen < w.cacheGen || (w.cacheState === 'empty' && w.r1Gen === w.cacheGen)),
+        next: (w) => ({
+          ...w,
+          r1State: 'got_err',
+          cacheState: prod.nextCacheOnError(w.cacheState, w.cacheGen === w.r1Gen),
+        }),
+      },
+      r2CompleteOk: {
+        when: (w) => w.r2State === 'waiting' && w.cacheState === 'resolved_ok' && w.cacheGen === w.r2Gen,
+        next: (w) => ({ ...w, r2State: 'got_ok' }),
+      },
+      r2CompleteErr: {
+        when: (w) =>
+          w.r2State === 'waiting' &&
+          (w.cacheState === 'resolved_err' || w.r2Gen < w.cacheGen || (w.cacheState === 'empty' && w.r2Gen === w.cacheGen)),
+        next: (w) => ({
+          ...w,
+          r2State: 'got_err',
+          cacheState: prod.nextCacheOnError(w.cacheState, w.cacheGen === w.r2Gen),
+        }),
+      },
+    },
+    environment: {
+      secretsRecover: {
+        when: (w) => !w.secretsHealthy && !bothFinished(w),
+        next: (w) => ({ ...w, secretsHealthy: true }),
+      },
+      resolveOk: {
+        when: (w) => w.cacheState === 'pending' && w.secretsHealthy,
+        next: (w) => ({ ...w, cacheState: 'resolved_ok' }),
+      },
+      resolveErr: {
+        when: (w) => w.cacheState === 'pending' && !w.secretsHealthy,
+        next: (w) => ({ ...w, cacheState: 'resolved_err' }),
+      },
+    },
+    invariants: {
+      noPermanentFailureLatch: {
+        claim: 'Failed first request does not leave cache latched in resolved_err for idle second request',
+        holds: (w) => !(w.r1State === 'got_err' && w.r2State === 'idle') || w.cacheState !== 'resolved_err',
+      },
+      postRecoveryRequestSucceeds: {
+        claim: 'A second request arriving after recovery never receives got_err',
+        holds: (w) => !w.r2AfterRecovery || w.r2State !== 'got_err',
+      },
+    },
+    terminal: (w) => bothFinished(w),
+    faults: {
+      LatchOnError: {
+        swap: {
+          'cache.nextCacheOnError'(cacheState: CacheState): CacheState {
+            return cacheState;
+          },
+        },
+        breaks: ['noPermanentFailureLatch', 'postRecoveryRequestSucceeds'],
+      },
+    },
+  };
+}
+
+export function buildConfigSecretCache(): Model<CacheWorld> {
+  return model(buildConfigSecretCacheSpec());
+}
