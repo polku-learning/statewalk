@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { env, execPath } from 'node:process';
 import test from 'node:test';
 import * as statewalk from '../dist/index.js';
+import * as counterProd from './fixtures/counter-prod.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_PATH = resolve(REPO_ROOT, 'dist/cli.js');
@@ -61,6 +62,108 @@ test('Static Workers-safety and hygiene checks on src/index.ts, src/cli.ts, and 
   }
 });
 
+test('Runtime globalThis immutability: check() and replay() never patch Date, Math.random, performance.now, or crypto even with frozen globalThis.Date', () => {
+  const origDate = globalThis.Date;
+  const origDateNow = Date.now;
+  const origMathRandom = Math.random;
+  const origPerfNow = performance.now;
+  const origRandomUUID = crypto.randomUUID;
+  const origGetRandomValues = crypto.getRandomValues;
+
+  let sawAllIdentical = 0;
+  const assertGlobalsUnchanged = (): void => {
+    assert.equal(globalThis.Date, origDate, 'globalThis.Date was mutated');
+    assert.equal(Date.now, origDateNow, 'Date.now was mutated');
+    assert.equal(Math.random, origMathRandom, 'Math.random was mutated');
+    assert.equal(performance.now, origPerfNow, 'performance.now was mutated');
+    assert.equal(crypto.randomUUID, origRandomUUID, 'crypto.randomUUID was mutated');
+    assert.equal(crypto.getRandomValues, origGetRandomValues, 'crypto.getRandomValues was mutated');
+    sawAllIdentical += 1;
+  };
+
+  const prod = statewalk.uses(counterProd);
+  const m = statewalk.model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => {
+          assertGlobalsUnchanged();
+          return w.n < 2;
+        },
+        next: (w) => {
+          assertGlobalsUnchanged();
+          return { n: prod.inc(w.n) };
+        },
+      },
+    },
+    invariants: {
+      bounded: {
+        claim: 'n <= 2',
+        holds: (w) => {
+          assertGlobalsUnchanged();
+          return w.n <= 2;
+        },
+      },
+    },
+    terminal: (w) => {
+      assertGlobalsUnchanged();
+      return w.n === 2;
+    },
+    faults: {
+      jump: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] },
+    },
+  });
+
+  const checked = statewalk.check(m);
+  assert.equal(checked.verdict, 'holds', JSON.stringify(checked.failures, null, 2));
+  assert.ok(sawAllIdentical > 0);
+
+  const countBeforeReplay = sawAllIdentical;
+  const faultViol = checked.faults['jump']?.violations['bounded'];
+  assert.ok(faultViol !== undefined);
+  const replayed = statewalk.replay(m, faultViol.trace);
+  assert.equal(replayed.status, 'violated');
+  assert.ok(sawAllIdentical > countBeforeReplay);
+
+  const frozenScript = [
+    `import assert from 'node:assert/strict';`,
+    `import { check, model, replay, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+    `import * as counterProd from ${JSON.stringify(new URL('./fixtures/counter-prod.ts', import.meta.url).href)};`,
+    `const origDate = globalThis.Date;`,
+    `const origDateNow = Date.now;`,
+    `const origMathRandom = Math.random;`,
+    `const origPerfNow = performance.now;`,
+    `const origRandomUUID = crypto.randomUUID;`,
+    `const origGetRandomValues = crypto.getRandomValues;`,
+    `Object.defineProperty(globalThis, 'Date', { value: origDate, writable: false, configurable: false });`,
+    `const assertUnchanged = () => {`,
+    `  assert.equal(globalThis.Date, origDate);`,
+    `  assert.equal(Date.now, origDateNow);`,
+    `  assert.equal(Math.random, origMathRandom);`,
+    `  assert.equal(performance.now, origPerfNow);`,
+    `  assert.equal(crypto.randomUUID, origRandomUUID);`,
+    `  assert.equal(crypto.getRandomValues, origGetRandomValues);`,
+    `};`,
+    `const prod = uses(counterProd);`,
+    `const m = model({`,
+    `  subjects: { counter: prod },`,
+    `  init: [{ n: 0 }],`,
+    `  actions: { step: { when: (w) => { assertUnchanged(); return w.n < 2; }, next: (w) => { assertUnchanged(); return { n: prod.inc(w.n) }; } } },`,
+    `  invariants: { bounded: { claim: 'n <= 2', holds: (w) => { assertUnchanged(); return w.n <= 2; } } },`,
+    `  terminal: (w) => { assertUnchanged(); return w.n === 2; },`,
+    `  faults: { jump: { swap: { 'counter.inc': (n) => n + 5 }, breaks: ['bounded'] } },`,
+    `});`,
+    `const res = check(m);`,
+    `assert.equal(res.verdict, 'holds');`,
+    `const rep = replay(m, res.faults.jump.violations.bounded.trace);`,
+    `assert.equal(rep.status, 'violated');`,
+  ].join('\n');
+
+  const frozenRun = runCmd(execPath, ['--input-type=module', '-e', frozenScript], REPO_ROOT);
+  assert.equal(frozenRun.status, 0, frozenRun.stderr);
+});
+
 test('CLI statewalk check & --write end-to-end with extensionless TS imports, lock summary, orphan lockfiles, multi-model rejection, and exit codes', () => {
   const baseTmp = env['TMPDIR'] ?? resolve(REPO_ROOT, '..');
   const dir = mkdtempSync(join(baseTmp, 'statewalk-cli-'));
@@ -109,6 +212,7 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
 
     const written = runCli(['check', '--write'], dir);
     assert.equal(written.status, 0, written.stderr);
+    assert.match(written.stdout, /PASS counter\.model\.ts \(holds; wrote counter\.model\.lock\.json\)/);
     const lockObj = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
     assert.deepEqual(Object.keys(lockObj), [
       'subjects',
@@ -129,7 +233,46 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
     assert.equal(lockObj['hasTerminal'], true);
     assert.equal(lockObj['maxStates'], 100_000);
 
-    assert.equal(runCli(['check'], dir).status, 0);
+    const checked = runCli(['check'], dir);
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.match(checked.stdout, /PASS counter\.model\.ts \(holds\)/);
+
+    const boundedFile = join(dir, 'bounded.model.ts');
+    const boundedLock = join(dir, 'bounded.model.lock.json');
+    writeFileSync(
+      boundedFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        '  bound: (w) => w.n <= 2,',
+        '  invariants: {',
+        '    nonNeg: { claim: "n >= 0", holds: (w) => w.n >= 0 },',
+        '  },',
+        '  faults: {',
+        '    neg: { swap: { "counter.inc": () => -1 }, breaks: ["nonNeg"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const boundedWrite = runCli(['check', boundedFile, '--write'], dir);
+    assert.equal(boundedWrite.status, 0, boundedWrite.stderr);
+    assert.match(boundedWrite.stdout, /PASS bounded\.model\.ts \(holds_within_bound, 1 states truncated by bound; wrote bounded\.model\.lock\.json\)/);
+    const boundedCheck = runCli(['check', boundedFile], dir);
+    assert.equal(boundedCheck.status, 0, boundedCheck.stderr);
+    assert.match(boundedCheck.stdout, /PASS bounded\.model\.ts \(holds_within_bound, 1 states truncated by bound\)/);
+    rmSync(boundedFile);
+    rmSync(boundedLock);
 
     writeFileSync(lockFile, '{}\n', 'utf8');
     assert.equal(runCli(['check'], dir).status, 1);

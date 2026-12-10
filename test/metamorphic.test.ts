@@ -58,14 +58,14 @@ function wrapActions(
 type Corruption = {
   readonly name: string;
   readonly apply: (target: ReferenceTarget) => ModelSpec<AnyWorld>;
-  readonly expectedVerdicts: readonly ('counterexample' | 'invalid_model')[];
+  readonly expectedVerdicts: readonly ('violated' | 'invalid_model')[];
 };
 
 const CORRUPTIONS: readonly Corruption[] = [
   {
     name: 'constant-returning subject function',
     apply: (t) => t.buildConstantSubject(),
-    expectedVerdicts: ['counterexample', 'invalid_model'],
+    expectedVerdicts: ['violated', 'invalid_model'],
   },
   {
     name: 'deleted fault',
@@ -139,7 +139,7 @@ const CORRUPTIONS: readonly Corruption[] = [
         },
       };
     },
-    expectedVerdicts: ['counterexample', 'invalid_model'],
+    expectedVerdicts: ['violated', 'invalid_model'],
   },
   {
     name: 'bound tightening',
@@ -151,7 +151,7 @@ const CORRUPTIONS: readonly Corruption[] = [
         bound: (w) => JSON.stringify(w) === initKey,
       };
     },
-    expectedVerdicts: ['counterexample', 'invalid_model'],
+    expectedVerdicts: ['violated', 'invalid_model'],
   },
   {
     name: 'duplicate params',
@@ -229,71 +229,23 @@ const CORRUPTIONS: readonly Corruption[] = [
     expectedVerdicts: ['invalid_model'],
   },
   {
-    name: 'Date.now() clock read in next',
+    name: 'Math.random() written into next state',
     apply: (t) => {
       const base = t.buildClean();
       return {
         ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void Date.now();
-          return next;
-        }),
+        actions: wrapActions(base.actions, (next) => ({ ...next, rng: Math.random() })),
       };
     },
     expectedVerdicts: ['invalid_model'],
   },
   {
-    name: 'new Date().getTime() clock read in next',
+    name: 'crypto.randomUUID() written into next state',
     apply: (t) => {
       const base = t.buildClean();
       return {
         ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void new Date().getTime();
-          return next;
-        }),
-      };
-    },
-    expectedVerdicts: ['invalid_model'],
-  },
-  {
-    name: 'Math.floor(Date.now() / 60000) coarse clock read in next',
-    apply: (t) => {
-      const base = t.buildClean();
-      return {
-        ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void Math.floor(Date.now() / 60_000);
-          return next;
-        }),
-      };
-    },
-    expectedVerdicts: ['invalid_model'],
-  },
-  {
-    name: 'Math.random() read in next',
-    apply: (t) => {
-      const base = t.buildClean();
-      return {
-        ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void Math.random();
-          return next;
-        }),
-      };
-    },
-    expectedVerdicts: ['invalid_model'],
-  },
-  {
-    name: 'crypto.randomUUID() read in next',
-    apply: (t) => {
-      const base = t.buildClean();
-      return {
-        ...base,
-        actions: wrapActions(base.actions, (next) => {
-          void crypto.randomUUID();
-          return next;
-        }),
+        actions: wrapActions(base.actions, (next) => ({ ...next, reqId: crypto.randomUUID() })),
       };
     },
     expectedVerdicts: ['invalid_model'],
@@ -303,17 +255,16 @@ const CORRUPTIONS: readonly Corruption[] = [
 test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 3 reference models', () => {
   for (const target of REFERENCE_TARGETS) {
     const clean = check(model(target.buildClean()));
-    assert.equal(clean.verdict, 'verified', `${target.name} clean baseline must verify`);
+    assert.equal(clean.verdict, 'holds', `${target.name} clean baseline must hold`);
 
     for (const corruption of CORRUPTIONS) {
       const mutated = check(model(corruption.apply(target)));
       assert.ok(
-        corruption.expectedVerdicts.includes(mutated.verdict as 'counterexample' | 'invalid_model'),
+        corruption.expectedVerdicts.includes(mutated.verdict as 'violated' | 'invalid_model'),
         `${target.name} + "${corruption.name}": expected ${corruption.expectedVerdicts.join('|')}, got "${mutated.verdict}"`,
       );
       if (
         corruption.name === 'shared mutable order-dependent state' ||
-        corruption.name.includes('Date') ||
         corruption.name.includes('random')
       ) {
         assert.ok(

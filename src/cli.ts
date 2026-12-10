@@ -247,7 +247,7 @@ async function main(): Promise<void> {
 
     const foundModel = Array.from(foundModels)[0]!;
     const result = check(foundModel);
-    if (result.verdict === 'counterexample' || result.verdict === 'invalid_model') {
+    if (result.verdict === 'violated' || result.verdict === 'invalid_model') {
       hasCheckFailure = true;
       stderr.write(`FAIL ${relPath} (${result.verdict})\n`);
       for (const failure of result.failures) {
@@ -262,10 +262,14 @@ async function main(): Promise<void> {
     const expectedLock = buildLock(foundModel, result);
     const lockFile = lockPathFor(filePath);
     const relLock = relative(cwd(), lockFile) || lockFile;
+    const verdictDetail =
+      result.verdict === 'holds_within_bound'
+        ? `holds_within_bound, ${result.truncatedByBound} states truncated by bound`
+        : result.verdict;
 
     if (writeLock) {
       writeFileSync(lockFile, expectedLock, 'utf8');
-      stdout.write(`PASS ${relPath} (wrote ${relLock})\n`);
+      stdout.write(`PASS ${relPath} (${verdictDetail}; wrote ${relLock})\n`);
     } else {
       let existingLock: string | null = null;
       try {
@@ -280,7 +284,7 @@ async function main(): Promise<void> {
         hasCheckFailure = true;
         stderr.write(`FAIL ${relPath}: lockfile ${relLock} is out of date (run with --write)\n`);
       } else {
-        stdout.write(`PASS ${relPath}\n`);
+        stdout.write(`PASS ${relPath} (${verdictDetail})\n`);
       }
     }
   }
