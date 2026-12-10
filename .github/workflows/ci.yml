@@ -25,3 +25,45 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Verify tarball SHA-512 digest
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+
+          const packDir = mkdtempSync(join(tmpdir(), 'statewalk-ci-pack-'));
+          try {
+            const raw = execFileSync('npm', ['pack', '--json', '--pack-destination', packDir], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'inherit'],
+            });
+            const [entry] = JSON.parse(raw);
+            assert.ok(entry && typeof entry.filename === 'string' && typeof entry.integrity === 'string');
+
+            const tgzBytes = readFileSync(join(packDir, entry.filename));
+            assert.equal(tgzBytes.byteLength, entry.size, 'tarball byte size mismatch');
+
+            const computedSri = `sha512-${createHash('sha512').update(tgzBytes).digest('base64')}`;
+            assert.equal(computedSri, entry.integrity, 'tarball SHA-512 SRI integrity mismatch');
+
+            const summary = [
+              '### Verified npm Tarball Integrity',
+              '',
+              `- **Filename:** \`${entry.filename}\``,
+              `- **Size:** \`${tgzBytes.byteLength}\` bytes`,
+              `- **SHA-512 (SRI):** \`${computedSri}\``,
+              '',
+            ].join('\n');
+
+            process.stdout.write(summary);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary, 'utf8');
+            }
+          } finally {
+            rmSync(packDir, { recursive: true, force: true });
+          }
+          EOF
