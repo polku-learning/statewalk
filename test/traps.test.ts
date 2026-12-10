@@ -240,3 +240,98 @@ test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ saf
   assert.equal(isModel(mProto), true);
   assert.equal(isModel(duckFake), false);
 });
+
+test('uses() Proxy forwards ownKeys and getOwnPropertyDescriptor while preserving call tracking, fault swaps, and invariants', async () => {
+  const prod = uses(counterProd);
+  const expectedKeys = Object.keys(counterProd);
+
+  assert.deepEqual(Object.keys(prod), expectedKeys);
+  assert.deepEqual(
+    Object.entries(prod).map(([k]) => k),
+    expectedKeys,
+  );
+  assert.equal(Object.entries(prod).every(([, v]) => typeof v === 'function'), true);
+
+  const descriptors = Object.getOwnPropertyDescriptors(prod);
+  assert.deepEqual(Object.keys(descriptors), expectedKeys);
+  for (const key of expectedKeys) {
+    const desc = descriptors[key];
+    assert.ok(desc !== undefined);
+    assert.equal(desc.configurable, true);
+    assert.equal(desc.enumerable, true);
+    assert.equal(typeof desc.value, 'function');
+  }
+
+  const tagDesc = Object.getOwnPropertyDescriptor(prod, Symbol.toStringTag);
+  assert.ok(tagDesc !== undefined);
+  assert.equal(tagDesc.configurable, true);
+  assert.equal(tagDesc.enumerable, false);
+  assert.equal(tagDesc.value, 'Module');
+  assert.equal(Object.getOwnPropertyDescriptor(prod, 'doesNotExist'), undefined);
+
+  assert.throws(() => uses(prod), TypeError);
+
+  const spreadProd = { ...prod };
+  const assignedProd = Object.assign({}, prod);
+  assert.deepEqual(Object.keys(spreadProd), expectedKeys);
+  assert.deepEqual(Object.keys(assignedProd), expectedKeys);
+
+  const mSpread = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: spreadProd.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rSpread = check(mSpread);
+  assert.equal(rSpread.verdict, 'verified', JSON.stringify(rSpread.failures, null, 2));
+
+  const mAssigned = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: assignedProd.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rAssigned = check(mAssigned);
+  assert.equal(rAssigned.verdict, 'verified', JSON.stringify(rAssigned.failures, null, 2));
+
+  const descInc = descriptors.inc.value as (n: number) => number;
+  const mDesc = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: descInc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rDesc = check(mDesc);
+  assert.equal(rDesc.verdict, 'verified', JSON.stringify(rDesc.failures, null, 2));
+
+  const mixedUrl = 'data:text/javascript,export const STEP = 2; export function bump(n) { return n + STEP; }';
+  const mixedMod = (await import(mixedUrl)) as { readonly STEP: number; readonly bump: (n: number) => number };
+  const mixed = uses(mixedMod);
+  const spreadMixed = { ...mixed };
+  assert.deepEqual(Object.keys(mixed), ['STEP', 'bump']);
+  assert.equal(spreadMixed.STEP, 2);
+  assert.equal(Object.getOwnPropertyDescriptor(mixed, 'STEP')?.value, 2);
+  assert.equal(spreadMixed.bump(1), 3);
+});
+
