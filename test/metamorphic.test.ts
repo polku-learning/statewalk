@@ -306,6 +306,53 @@ const CORRUPTIONS: readonly Corruption[] = [
     },
     expectedVerdicts: ['invalid_model'],
   },
+  {
+    name: 'second-call getter smuggling in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      let calls = 0;
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          calls += 1;
+          if (calls % 2 === 1) return next;
+          const out: AnyWorld = { ...next };
+          Object.defineProperty(out, 'smuggledSecond', {
+            enumerable: true,
+            get() {
+              return 1;
+            },
+          });
+          return out;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call nondeterminism in params',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      let calls = 0;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: (w) => {
+              calls += 1;
+              const baseParams = targetAction.params !== undefined ? targetAction.params(w) : [1, 2];
+              return calls % 2 === 1 ? [...baseParams] : [...baseParams, { extra: calls }];
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
 ];
 
 test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 4 reference models', () => {
@@ -333,7 +380,8 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
       );
       if (
         corruption.name === 'shared mutable order-dependent state' ||
-        corruption.name.includes('random')
+        corruption.name.includes('random') ||
+        corruption.name === 'second-call nondeterminism in params'
       ) {
         assert.ok(
           mutated.failures.some((f) => f.kind === 'determinism'),
@@ -363,7 +411,10 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
           `${target.name} + "${corruption.name}": must trigger vacuity failure with all stuck values`,
         );
       }
-      if (corruption.name === 'getter smuggling in next') {
+      if (
+        corruption.name === 'getter smuggling in next' ||
+        corruption.name === 'second-call getter smuggling in next'
+      ) {
         assert.ok(
           mutated.failures.some((f) => f.kind === 'soundness'),
           `${target.name} + "${corruption.name}": must trigger soundness failure`,
