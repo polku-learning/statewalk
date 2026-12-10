@@ -955,8 +955,10 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       if (!base.terminalStats.sawFalse) failures.push({ kind: 'vacuity', message: 'terminal() was never false in any reachable state' });
     }
     for (const [pathKey, segments] of base.initPaths.entries()) {
-      if (base.fieldValues.get(pathKey)!.size < 2) {
-        failures.push({ kind: 'vacuity', message: `State field "${formatPath(segments)}" never changes value across reachable states` });
+      const observed = base.fieldValues.get(pathKey)!;
+      if (observed.size < 2) {
+        const stuck = observed.values().next().value ?? '<absent>';
+        failures.push({ kind: 'vacuity', message: `State field "${formatPath(segments)}" never changes value across reachable states (stuck at ${stuck})` });
       }
     }
   }
@@ -1011,6 +1013,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       const broken: string[] = [];
       const faultViolations: Record<string, PropertyViolation<W>> = {};
       for (const [propName, viol] of faultOutcome.violations.entries()) faultViolations[propName] = viol;
+      const actualBroken = Array.from(faultOutcome.violations.keys()).sort();
+      const actualSummary = actualBroken.length > 0 ? actualBroken.join(', ') : 'none';
       for (const expectedProp of faultSpec.breaks) {
         if (!declaredProps.has(expectedProp) && expectedProp !== 'deadlock') {
           failures.push({ kind: 'fault', message: `Fault "${faultName}" references unknown property "${expectedProp}" in breaks` });
@@ -1018,7 +1022,11 @@ export function check<W>(m: Model<W>): CheckResult<W> {
           broken.push(expectedProp);
           brokenByAnyFault.add(expectedProp);
         } else {
-          failures.push({ kind: 'fault', property: expectedProp, message: `Fault "${faultName}" did not break expected property "${expectedProp}"` });
+          failures.push({
+            kind: 'fault',
+            property: expectedProp,
+            message: `Fault "${faultName}" did not break expected property "${expectedProp}" (actually broke: ${actualSummary})`,
+          });
         }
       }
       faultReports[faultName] = { broken: broken.sort(), violations: faultViolations };

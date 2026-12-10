@@ -5,10 +5,12 @@ import type { ActionSpec, ModelSpec } from '../dist/index.js';
 import {
   buildConfigSecretCacheSpec,
   buildCoverageGrantSpec,
+  buildOutboxSpec,
   buildQueueOnceAckSpec,
 } from './fixtures/reference-models.ts';
 import * as constantCacheProd from './fixtures/constant-cache-prod.ts';
 import * as constantGrantProd from './fixtures/constant-grant-prod.ts';
+import * as constantOutboxProd from './fixtures/constant-outbox-prod.ts';
 import * as constantQueueProd from './fixtures/constant-queue-prod.ts';
 
 type AnyWorld = Record<string, unknown>;
@@ -37,6 +39,12 @@ const REFERENCE_TARGETS: readonly ReferenceTarget[] = [
     buildClean: () => buildConfigSecretCacheSpec() as unknown as ModelSpec<AnyWorld>,
     buildConstantSubject: () =>
       buildConfigSecretCacheSpec(constantCacheProd) as unknown as ModelSpec<AnyWorld>,
+  },
+  {
+    name: 'Outbox',
+    buildClean: () => buildOutboxSpec() as unknown as ModelSpec<AnyWorld>,
+    buildConstantSubject: () =>
+      buildOutboxSpec(constantOutboxProd) as unknown as ModelSpec<AnyWorld>,
   },
 ];
 
@@ -300,7 +308,7 @@ const CORRUPTIONS: readonly Corruption[] = [
   },
 ];
 
-test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 3 reference models', () => {
+test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 4 reference models', () => {
   for (const target of REFERENCE_TARGETS) {
     const clean = check(model(target.buildClean()));
     assert.equal(clean.verdict, 'verified', `${target.name} clean baseline must verify`);
@@ -323,8 +331,8 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
       }
       if (corruption.name === 'array-nested constant ghost field' || corruption.name === 'nested constant ghost field') {
         assert.ok(
-          mutated.failures.some((f) => f.kind === 'vacuity'),
-          `${target.name} + "${corruption.name}": must trigger vacuity failure`,
+          mutated.failures.some((f) => f.kind === 'vacuity' && f.message.includes('(stuck at "const")')),
+          `${target.name} + "${corruption.name}": must trigger vacuity failure with stuck value`,
         );
       }
     }
