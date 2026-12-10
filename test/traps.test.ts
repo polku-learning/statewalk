@@ -859,7 +859,7 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   const expectedExploreCount = 3;
   assert.equal(stateFreezes, expectedExploreCount + nextCalls / 2);
   assert.equal(paramFreezes, (paramsCalls / 2) * 3);
-  assert.equal(stateKeyScans, expectedExploreCount * 2 + nextCalls);
+  assert.equal(stateKeyScans, expectedExploreCount + 1 + nextCalls);
   assert.equal(paramKeyScans, paramsCalls * 3);
 
   let replayNextCalls = 0;

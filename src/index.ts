@@ -256,12 +256,12 @@ type EvaluatedTransition<W> = {
   readonly nextKey: string;
   readonly isSelfLoop: boolean;
 };
-type StateEvaluation<W> = {
-  readonly transitions: readonly EvaluatedTransition<W>[];
+type StateEvaluation = {
   readonly hasNonSelfOut: boolean;
   readonly truncatedByBound: boolean;
   readonly isTerminal: boolean;
   readonly isDeadlock: boolean;
+  readonly stoppedEarly: boolean;
 };
 type EvalHooks = {
   readonly doubleCheck: boolean;
@@ -279,10 +279,10 @@ type ExploreOutcome<W> = {
   readonly stateKeys: ReadonlySet<string>;
   readonly violations: Map<string, PropertyViolation<W>>;
   readonly failures: CheckFailure<W>[];
-  readonly actionStats: Map<string, ActionStats>;
-  readonly terminalStats: TerminalStats;
-  readonly initPaths: Map<string, readonly PathSegment[]>;
-  readonly changedFields: Set<string>;
+  readonly actionStats: Map<string, ActionStats> | undefined;
+  readonly terminalStats: TerminalStats | undefined;
+  readonly initPaths: Map<string, readonly PathSegment[]> | undefined;
+  readonly changedFields: Set<string> | undefined;
   readonly frozenInits: readonly W[];
 };
 
@@ -706,12 +706,13 @@ function evaluateStateTransitions<W>(
   state: W,
   currKey: string,
   hooks: EvalHooks,
-): StateEvaluation<W> {
-  const transitions: EvaluatedTransition<W>[] = [];
+  onTransition: (t: EvaluatedTransition<W>) => boolean,
+): StateEvaluation {
   let hasNonSelfOut = false;
   let truncatedByBound = false;
+  let stoppedEarly = false;
 
-  for (const entry of actions) {
+  outer: for (const entry of actions) {
     const stats = hooks.actionStats?.get(entry.key);
     const hasParams = entry.spec.params !== undefined;
     let paramList: readonly unknown[] = [undefined];
@@ -766,8 +767,15 @@ function evaluateStateTransitions<W>(
         hasNonSelfOut = true;
         if (stats !== undefined) stats.fired = true;
       }
-      transitions.push({ entry, stepInfo, nextState: fn1, nextKey, isSelfLoop });
+      if (!onTransition({ entry, stepInfo, nextState: fn1, nextKey, isSelfLoop })) {
+        stoppedEarly = true;
+        break outer;
+      }
     }
+  }
+
+  if (stoppedEarly) {
+    return { hasNonSelfOut, truncatedByBound, isTerminal: false, isDeadlock: false, stoppedEarly: true };
   }
 
   const isTerminal = spec.terminal !== undefined ? hooks.runBool(() => spec.terminal!(state), 'terminal()') : false;
@@ -780,7 +788,7 @@ function evaluateStateTransitions<W>(
   }
 
   const isDeadlock = !hasNonSelfOut && !truncatedByBound && !isTerminal;
-  return { transitions, hasNonSelfOut, truncatedByBound, isTerminal, isDeadlock };
+  return { hasNonSelfOut, truncatedByBound, isTerminal, isDeadlock, stoppedEarly: false };
 }
 
 function explore<W>(
@@ -789,27 +797,30 @@ function explore<W>(
   faultName?: string,
   reverseActions = false,
   stopWhenBroken?: ReadonlySet<string>,
+  collectVacuity = true,
 ): ExploreOutcome<W> {
   const actions = listActions(spec, reverseActions);
   const violations = new Map<string, PropertyViolation<W>>();
   const failures: CheckFailure<W>[] = [];
-  const actionStats = new Map<string, ActionStats>();
-  const terminalStats: TerminalStats = { sawTrue: false, sawFalse: false };
-  const initPaths = new Map<string, readonly PathSegment[]>();
-  const changedFields = new Set<string>();
+  const actionStats = collectVacuity ? new Map<string, ActionStats>() : undefined;
+  const terminalStats: TerminalStats | undefined = collectVacuity ? { sawTrue: false, sawFalse: false } : undefined;
+  const initPaths = collectVacuity ? new Map<string, readonly PathSegment[]>() : undefined;
+  const changedFields = collectVacuity ? new Set<string>() : undefined;
   const nodes: GraphNode<W>[] = [];
   const keyToId = new Map<string, number>();
   let totalEdges = 0;
 
-  for (const a of actions) {
-    actionStats.set(a.key, {
-      fired: false,
-      sawTrue: false,
-      sawFalse: false,
-      sawMultiParams: false,
-      sawSelfLoop: false,
-      sawBoundPruned: false,
-    });
+  if (actionStats !== undefined) {
+    for (const a of actions) {
+      actionStats.set(a.key, {
+        fired: false,
+        sawTrue: false,
+        sawFalse: false,
+        sawMultiParams: false,
+        sawSelfLoop: false,
+        sawBoundPruned: false,
+      });
+    }
   }
 
   const fail: (kind: FailureKind, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
@@ -876,9 +887,16 @@ function explore<W>(
       if (spec.bound !== undefined && !runDetBool(() => spec.bound!(frozenInit.value), 'bound()')) {
         fail('soundness', `init[${i}] violates bound()`);
       }
-      collectLeafPaths(frozenInit.value, [], initPaths);
+      if (initPaths !== undefined) {
+        collectLeafPaths(frozenInit.value, [], initPaths);
+      }
       frozenInits.push(frozenInit);
     }
+
+    const remainingPaths: Array<{ readonly pathKey: string; readonly segments: readonly PathSegment[] }> | undefined =
+      initPaths !== undefined
+        ? Array.from(initPaths.entries(), ([pathKey, segments]) => ({ pathKey, segments }))
+        : undefined;
 
     let stoppedEarly = false;
     for (const frozenInit of frozenInits) {
@@ -890,24 +908,24 @@ function explore<W>(
       }
     }
 
+    let currentNodeId = 0;
+    const evalHooks: EvalHooks = {
+      doubleCheck: true,
+      runGuard: (fn, label, extraStep) => runGuard(fn, label, currentNodeId, extraStep),
+      runBool: (fn, label, extraStep) => runDetBool(fn, label, currentNodeId, extraStep),
+      failDeterminism: (label, extraStep) => fail('determinism', `${label} is non-deterministic`, currentNodeId, extraStep),
+      failSoundness: (message) => fail('soundness', message, currentNodeId),
+      ...(actionStats !== undefined ? { actionStats } : {}),
+      ...(terminalStats !== undefined ? { terminalStats } : {}),
+    };
+
     let head = 0;
     while (!stoppedEarly && head < nodes.length) {
       const u = nodes[head]!;
+      currentNodeId = u.id;
       head += 1;
 
-      const evalRes = evaluateStateTransitions(spec, actions, u.state, u.key, {
-        doubleCheck: true,
-        runGuard: (fn, label, extraStep) => runGuard(fn, label, u.id, extraStep),
-        runBool: (fn, label, extraStep) => runDetBool(fn, label, u.id, extraStep),
-        failDeterminism: (label, extraStep) => fail('determinism', `${label} is non-deterministic`, u.id, extraStep),
-        failSoundness: (message) => fail('soundness', message, u.id),
-        actionStats,
-        terminalStats,
-      });
-
-      u.truncatedByBound = evalRes.truncatedByBound;
-
-      for (const t of evalRes.transitions) {
+      const evalRes = evaluateStateTransitions(spec, actions, u.state, u.key, evalHooks, (t) => {
         if (spec.steps !== undefined) {
           for (const stepName of Object.keys(spec.steps)) {
             const stepInv = spec.steps[stepName]!;
@@ -918,7 +936,7 @@ function explore<W>(
         }
         if (allTargetsBroken()) {
           stoppedEarly = true;
-          break;
+          return false;
         }
 
         let targetId = keyToId.get(t.nextKey);
@@ -927,10 +945,16 @@ function explore<W>(
         }
 
         if (!t.isSelfLoop) {
-          if (changedFields.size < initPaths.size) {
-            for (const [pathKey, segments] of initPaths.entries()) {
-              if (!changedFields.has(pathKey) && readPathKey(u.state, segments) !== readPathKey(t.nextState, segments)) {
-                changedFields.add(pathKey);
+          if (remainingPaths !== undefined && changedFields !== undefined && remainingPaths.length > 0) {
+            for (let i = remainingPaths.length - 1; i >= 0; i -= 1) {
+              const entry = remainingPaths[i]!;
+              if (readPathKey(u.state, entry.segments) !== readPathKey(t.nextState, entry.segments)) {
+                changedFields.add(entry.pathKey);
+                const lastIdx = remainingPaths.length - 1;
+                if (i !== lastIdx) {
+                  remainingPaths[i] = remainingPaths[lastIdx]!;
+                }
+                remainingPaths.pop();
               }
             }
           }
@@ -941,9 +965,12 @@ function explore<W>(
 
         if (allTargetsBroken()) {
           stoppedEarly = true;
-          break;
+          return false;
         }
-      }
+        return true;
+      });
+
+      u.truncatedByBound = evalRes.truncatedByBound;
 
       if (stoppedEarly) break;
 
@@ -1079,10 +1106,15 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
       scopes.pop();
     },
   };
+  const wrapperCache = new Map<string, { readonly targetFn: Function; readonly wrapper: SwapFn }>();
   const readProp = (prop: PropertyKey): unknown => {
     const value: unknown = Reflect.get(prodModule, prop, prodModule);
     if (typeof prop === 'string' && typeof value === 'function') {
-      return (...args: readonly unknown[]): unknown => {
+      const cached = wrapperCache.get(prop);
+      if (cached !== undefined && cached.targetFn === value) {
+        return cached.wrapper;
+      }
+      const wrapper: SwapFn = (...args: readonly unknown[]): unknown => {
         const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
         if (active?.called !== null && active?.called !== undefined) {
           active.called.add(prop);
@@ -1090,6 +1122,8 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
         const swapped = active?.overrides?.get(prop);
         return Reflect.apply(swapped !== undefined ? swapped : value, prodModule, args);
       };
+      wrapperCache.set(prop, { targetFn: value, wrapper });
+      return wrapper;
     }
     return value;
   };
@@ -1198,7 +1232,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false));
+  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false, undefined, true));
   failures.push(...base.failures);
 
   const subjectCallsSummary: Record<string, readonly string[]> = {};
@@ -1211,7 +1245,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   }
 
   if (!base.failures.some(isHardFailure)) {
-    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, undefined, true));
+    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, undefined, true, undefined, false));
     const revHardFailures = rev.failures.filter(isHardFailure);
     if (revHardFailures.length > 0) {
       failures.push(...revHardFailures);
@@ -1229,7 +1263,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   const hardFail = failures.some(isHardFailure);
   if (!hardFail) {
     for (const entry of listActions(spec)) {
-      const stats = base.actionStats.get(entry.key)!;
+      const stats = base.actionStats!.get(entry.key)!;
       if (!stats.fired) {
         failures.push({
           kind: 'vacuity',
@@ -1245,11 +1279,11 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       }
     }
     if (spec.terminal !== undefined) {
-      if (!base.terminalStats.sawTrue) failures.push({ kind: 'vacuity', message: 'terminal() was never true in any reachable state' });
-      if (!base.terminalStats.sawFalse) failures.push({ kind: 'vacuity', message: 'terminal() was never false in any reachable state' });
+      if (!base.terminalStats!.sawTrue) failures.push({ kind: 'vacuity', message: 'terminal() was never true in any reachable state' });
+      if (!base.terminalStats!.sawFalse) failures.push({ kind: 'vacuity', message: 'terminal() was never false in any reachable state' });
     }
-    for (const [pathKey, segments] of base.initPaths.entries()) {
-      if (!base.changedFields.has(pathKey)) {
+    for (const [pathKey, segments] of base.initPaths!.entries()) {
+      if (!base.changedFields!.has(pathKey)) {
         const stuck = formatStuckValues(base.frozenInits, segments);
         failures.push({
           kind: 'vacuity',
@@ -1307,7 +1341,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
 
-      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken));
+      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken, false));
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
           failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
@@ -1422,8 +1456,7 @@ function checkReplayReachable<W>(
     }
     if (remaining.size === 0) break;
 
-    const evalRes = evaluateStateTransitions(spec, actions, curr, currKey, hooks);
-    for (const t of evalRes.transitions) {
+    evaluateStateTransitions(spec, actions, curr, currKey, hooks, (t) => {
       if (!seen.has(t.nextKey)) {
         if (seen.size >= maxStates) {
           throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
@@ -1431,7 +1464,8 @@ function checkReplayReachable<W>(
         seen.add(t.nextKey);
         queue.push({ state: t.nextState, key: t.nextKey });
       }
-    }
+      return true;
+    });
   }
 
   for (const name of remaining) {
@@ -1584,7 +1618,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       };
 
       try {
-        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks);
+        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, () => true);
         if (evalRes.isDeadlock) violated.add('deadlock');
         checkReplayReachable(spec, maxStates, actions, current, currentKey, replayHooks, violated);
       } catch (err) {
