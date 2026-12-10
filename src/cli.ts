@@ -362,21 +362,53 @@ function canonicalKey(value: unknown): string {
   return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
 }
 
+const SAFE_DIFF_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function joinDiffPath(prefix: string, key: string): string {
+  if (SAFE_DIFF_KEY.test(key)) {
+    return prefix.length === 0 ? key : `${prefix}.${key}`;
+  }
+  const quoted = JSON.stringify(key);
+  return prefix.length === 0 ? quoted : `${prefix}[${quoted}]`;
+}
+
+function collectObjectDiffs(
+  prev: Record<string, unknown>,
+  next: Record<string, unknown>,
+  prefix: string,
+  changes: string[],
+): void {
+  for (const key of Object.keys(prev)) {
+    const path = joinDiffPath(prefix, key);
+    if (!Object.prototype.hasOwnProperty.call(next, key)) {
+      changes.push(`-${path}`);
+    } else {
+      const prevVal = prev[key];
+      const nextVal = next[key];
+      if (canonicalKey(prevVal) === canonicalKey(nextVal)) {
+        continue;
+      }
+      if (isPlainObject(prevVal) && isPlainObject(nextVal)) {
+        collectObjectDiffs(prevVal, nextVal, path, changes);
+      } else {
+        changes.push(`${path}: ${JSON.stringify(prevVal)} -> ${JSON.stringify(nextVal)}`);
+      }
+    }
+  }
+  for (const key of Object.keys(next)) {
+    if (!Object.prototype.hasOwnProperty.call(prev, key)) {
+      changes.push(`+${joinDiffPath(prefix, key)}: ${JSON.stringify(next[key])}`);
+    }
+  }
+}
+
 function formatStateDiff(prev: unknown, next: unknown): string {
   if (isPlainObject(prev) && isPlainObject(next)) {
+    if (canonicalKey(prev) === canonicalKey(next)) {
+      return '(no state change)';
+    }
     const changes: string[] = [];
-    for (const key of Object.keys(prev)) {
-      if (!Object.prototype.hasOwnProperty.call(next, key)) {
-        changes.push(`-${key}`);
-      } else if (canonicalKey(prev[key]) !== canonicalKey(next[key])) {
-        changes.push(`${key}: ${JSON.stringify(prev[key])} -> ${JSON.stringify(next[key])}`);
-      }
-    }
-    for (const key of Object.keys(next)) {
-      if (!Object.prototype.hasOwnProperty.call(prev, key)) {
-        changes.push(`+${key}: ${JSON.stringify(next[key])}`);
-      }
-    }
+    collectObjectDiffs(prev, next, '', changes);
     return changes.length === 0 ? '(no state change)' : changes.join(', ');
   }
   return canonicalKey(prev) === canonicalKey(next) ? '(no state change)' : JSON.stringify(next);
