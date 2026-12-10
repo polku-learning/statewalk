@@ -731,24 +731,40 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): T {
       scopes.pop();
     },
   };
+  const readProp = (prop: PropertyKey): unknown => {
+    const value: unknown = Reflect.get(prodModule, prop, prodModule);
+    if (typeof prop === 'string' && typeof value === 'function') {
+      return (...args: readonly unknown[]): unknown => {
+        const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
+        if (active?.called !== null && active?.called !== undefined) {
+          active.called.add(prop);
+        }
+        const swapped = active?.overrides?.get(prop);
+        return Reflect.apply(swapped !== undefined ? swapped : value, prodModule, args);
+      };
+    }
+    return value;
+  };
   const shadow: Record<string, unknown> = {};
   const proxy = new Proxy(shadow, {
     get(_target, prop): unknown {
-      const value: unknown = Reflect.get(prodModule, prop, prodModule);
-      if (typeof prop === 'string' && typeof value === 'function') {
-        return (...args: readonly unknown[]): unknown => {
-          const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
-          if (active?.called !== null && active?.called !== undefined) {
-            active.called.add(prop);
-          }
-          const swapped = active?.overrides?.get(prop);
-          return Reflect.apply(swapped !== undefined ? swapped : value, prodModule, args);
-        };
-      }
-      return value;
+      return readProp(prop);
     },
     has(_target, prop): boolean {
       return Reflect.has(prodModule, prop);
+    },
+    ownKeys(): (string | symbol)[] {
+      return Reflect.ownKeys(prodModule);
+    },
+    getOwnPropertyDescriptor(_target, prop): PropertyDescriptor | undefined {
+      const desc = Reflect.getOwnPropertyDescriptor(prodModule, prop);
+      if (desc === undefined) return undefined;
+      return {
+        configurable: true,
+        enumerable: desc.enumerable === true,
+        writable: desc.writable === true,
+        value: readProp(prop),
+      };
     },
   });
   usesHandles.set(proxy, handle);
