@@ -132,6 +132,7 @@ type ExploreOutcome<W> = {
   readonly terminalStats: TerminalStats;
   readonly initPaths: Map<string, readonly PathSegment[]>;
   readonly changedFields: Set<string>;
+  readonly firstInit: W | undefined;
 };
 
 class AbortExplore extends Error {
@@ -550,10 +551,11 @@ function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, r
     return id;
   };
 
+  const frozenInits: W[] = [];
+
   try {
     if (spec.init.length === 0) fail('soundness', 'Model init must contain at least one state');
 
-    const frozenInits: W[] = [];
     for (let i = 0; i < spec.init.length; i += 1) {
       const frozenInit = (() => {
         try { return validateAndFreeze(spec.init[i]!, `init[${i}]`); }
@@ -701,6 +703,7 @@ function explore<W>(spec: ModelSpec<W>, maxStates: number, faultName?: string, r
     terminalStats,
     initPaths,
     changedFields,
+    firstInit: frozenInits[0],
   };
 }
 
@@ -884,7 +887,11 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
     for (const [pathKey, segments] of base.initPaths.entries()) {
       if (!base.changedFields.has(pathKey)) {
-        failures.push({ kind: 'vacuity', message: `State field "${formatPath(segments)}" never changes value across reachable transitions` });
+        const stuck = base.firstInit !== undefined ? readPathKey(base.firstInit, segments) : '<absent>';
+        failures.push({
+          kind: 'vacuity',
+          message: `State field "${formatPath(segments)}" never changes value across reachable transitions (stuck at ${stuck})`,
+        });
       }
     }
   }
@@ -939,6 +946,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       const broken: string[] = [];
       const faultViolations: Record<string, PropertyViolation<W>> = {};
       for (const [propName, viol] of faultOutcome.violations.entries()) faultViolations[propName] = viol;
+      const actualBroken = Array.from(faultOutcome.violations.keys()).sort();
+      const actualSummary = actualBroken.length > 0 ? actualBroken.join(', ') : 'none';
       for (const expectedProp of faultSpec.breaks) {
         if (!declaredProps.has(expectedProp) && expectedProp !== 'deadlock') {
           failures.push({ kind: 'fault', message: `Fault "${faultName}" references unknown property "${expectedProp}" in breaks` });
@@ -946,7 +955,11 @@ export function check<W>(m: Model<W>): CheckResult<W> {
           broken.push(expectedProp);
           brokenByAnyFault.add(expectedProp);
         } else {
-          failures.push({ kind: 'fault', property: expectedProp, message: `Fault "${faultName}" did not break expected property "${expectedProp}"` });
+          failures.push({
+            kind: 'fault',
+            property: expectedProp,
+            message: `Fault "${faultName}" did not break expected property "${expectedProp}" (actually broke: ${actualSummary})`,
+          });
         }
       }
       faultReports[faultName] = { broken: broken.sort(), violations: faultViolations };
