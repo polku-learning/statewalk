@@ -12,14 +12,13 @@ npm install --save-dev statewalk
 
 ## Public API
 
-`statewalk` exports 5 functions from its entrypoint (`statewalk`), with zero runtime dependencies, zero global mutable state, zero `globalThis` patching, and zero `node:*` imports so it can be imported directly in Cloudflare Workers and Node 22.18+:
+`statewalk` exports 4 functions from its entrypoint (`statewalk`), with zero runtime dependencies, zero global mutable state, zero `globalThis` patching, and zero `node:*` imports so it can be imported directly in Cloudflare Workers and Node 22.18+:
 
 - `uses(prodModule)` — wraps a module object (`import * as prod from ...`) in a `Proxy` that tracks invoked functions and applies exploration-scoped function substitutions during fault verification (handling frozen module namespaces safely without Proxy invariant errors).
 - `model<W>(spec)` — defines a branded, bounded state machine with explicit `subjects` (bound `uses()` modules), `init`, `actions`, optional `environment`, `invariants`, optional 2-state `steps`, optional reverse-BFS `reachable`, `faults` (qualified `"subject.fn"` swap keys), optional `bound`, optional `terminal`, and optional `maxStates` (default `100_000`).
-- `isModel(value)` — `WeakSet`-branded type guard identifying values constructed by `model()`.
 - `check(m)` — runs BFS exploration and returns a discriminated union `CheckResult<W>` with 4-valued `verdict`: `"verified" | "verified_within_bound" | "counterexample" | "invalid_model"`, enforcing mandatory, non-disableable gates:
   - **Correctness**: `invariants`, 2-state `steps`, non-terminal deadlock detection (excluding self-loops and `bound`-truncated frontier states), `bound` validation on `init` and transitions, and strict reverse-BFS `reachable` checks over explored transitions (distinguishing `"verified"` vs `"verified_within_bound"`).
-  - **Soundness**: JSON-value-only states (preserving own `__proto__` safely), `deepFreeze` purity enforcement, pre-exploration model validation (>= 1 action, >= 1 property, >= 1 bound `uses()` subject, reserved `"deadlock"` property rejection), and pure determinism checks via double-execution AND reversed-action-order re-exploration (catching order-dependent shared mutable state with zero global side effects).
+  - **Soundness**: JSON-value-only states (preserving own `__proto__` safely), `deepFreeze` purity enforcement, pre-exploration model validation (>= 1 action, >= 1 property, >= 1 bound `uses()` subject, reserved `"deadlock"` property rejection), and pure determinism checks via double-execution AND reversed-action-order re-exploration (catching observable output drift and order-dependent shared mutable state with zero `globalThis` patching or global side effects; inject clocks through `uses()` for coarse-clock coverage outside the CLI).
   - **Vacuity**: every declared action/environment action fires a non-self-loop transition, every explicit `when` and `terminal` observes both `true` and `false`, terminal states have no non-self-loop outgoing transitions, every recursive leaf path in `init` (including objects nested inside arrays) changes value across reachable states, every bound `uses()` subject is invoked, every `params` returns at least 2 distinct values (deduplicated) at least once, every fault breaks all listed `breaks` properties via a called qualified `"subject.fn"` key, and every declared property is broken by at least one fault.
 - `replay(m, trace)` — replays a JSON counterexample trace step-by-step against `m` (including `fault.swap` even on a brand-new never-`check()`ed model), sharing transition/deadlock/reachable evaluation with `check()`, and returns a discriminated union `ReplayResult<W>` (`status: "ok" | "violated" | "error"`).
 
@@ -30,15 +29,16 @@ statewalk check [files...] [--write]
 ```
 
 - Requires Node 22.18+ (native TypeScript type stripping) and installs a lightweight `node:module` resolve hook so bundler-style extensionless relative TypeScript imports (`import * as prod from './prod'`) load cleanly with zero runtime dependencies.
+- Installs a fail-closed ambient clock and RNG guard (`globalThis.Date`, `Date.now`, `Math.random`, `performance.now`, `crypto.randomUUID`, and `crypto.getRandomValues`) around model exploration in Node, rejecting ambient clock or RNG reads (including coarse clocks) and failing closed with exit code `1` if any guarded descriptor is locked.
 - With no file arguments, recursively discovers `**/*.model.ts` (ignoring `node_modules/`, `.git/`, and `dist/`) and fails if any orphan `*.model.lock.json` exists without its matching `*.model.ts`.
-- Uses branded `isModel()` discovery (ignoring non-model helper exports) and rejects files that export 0 or more than 1 model.
-- Generates a deterministic, 1-item-per-line semantic approval summary lockfile (`<name>.model.lock.json`) containing sorted `subjects`, `actions`, `invariants`, `faults`, and non-empty optional `environment`, `steps`, and `reachable` sections (omitting exploration knobs like `bound`, `terminal`, and `maxStates`, and numeric state or edge counts); prints a line-level `-` / `+` diff to `stderr` on lockfile drift.
+- Uses internal `WeakSet`-branded model discovery (ignoring non-model helper exports and duck-typed objects) and rejects files that export 0 or more than 1 model.
+- Generates a deterministic, 1-item-per-line semantic approval summary lockfile (`<name>.model.lock.json`) containing `verdict` (`verified` or `verified_within_bound`), sorted `subjects`, `actions`, an always-present `environment` list (`[]` when the model has no environment transitions), `invariants`, non-empty optional `steps` and `reachable` sections, and `faults` mapping each fault to the shortest counterexample step count for every property it breaks (omitting exploration knobs like `bound`, `terminal`, and `maxStates`, and numeric state or edge counts); prints a line-level `-` / `+` diff to `stderr` on lockfile drift.
 - Exit codes: `0` on pass, `1` on model/lock failures, `2` on CLI usage or module load errors.
 - On failure, prints a human-readable shortest counterexample trace and a JSON trace suitable for `replay()`.
 
 ## Scope & Limitations
 
-`statewalk` explores only the finite, reachable states within your model's `init`, `params`, `bound`, and `maxStates` limits. Passing `check(m)` means no counterexample exists within those bounds under the modeled environment actions—not an unbounded formal proof over arbitrary inputs, real I/O, or unmodeled concurrency.
+`statewalk` explores only the finite, reachable states within your model's `init`, `params`, `bound`, and `maxStates` limits. Passing `check(m)` means no counterexample exists within those bounds under the modeled environment actions—not an unbounded formal proof over arbitrary inputs, real I/O, or unmodeled concurrency. Direct library calls to `check()` and `replay()` perform zero `globalThis` patching and therefore do not intercept discarded or slow-ticking wall-clock calls unless clocks are injected through `uses()` or models are checked via `statewalk check`.
 
 ## License
 
