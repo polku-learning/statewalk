@@ -7,20 +7,16 @@ import { pathToFileURL } from 'node:url';
 import { check, isModel, replay } from './index.js';
 import type { CheckResult, Model, Trace } from './index.js';
 
-const DEFAULT_MAX_STATES = 100_000;
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
 
 type LockSummary = {
   readonly subjects: Readonly<Record<string, readonly string[]>>;
   readonly actions: readonly string[];
-  readonly environment: readonly string[];
+  readonly environment?: readonly string[];
   readonly invariants: Readonly<Record<string, string>>;
-  readonly steps: Readonly<Record<string, string>>;
-  readonly reachable: Readonly<Record<string, string>>;
+  readonly steps?: Readonly<Record<string, string>>;
+  readonly reachable?: Readonly<Record<string, string>>;
   readonly faults: Readonly<Record<string, readonly string[]>>;
-  readonly hasBound: boolean;
-  readonly hasTerminal: boolean;
-  readonly maxStates: number;
 };
 
 function installTsResolveHooks(): void {
@@ -110,16 +106,92 @@ function buildLock(m: Model<unknown>, result: CheckResult<unknown>): string {
   const summary: LockSummary = {
     subjects,
     actions,
-    environment,
+    ...(environment.length > 0 ? { environment } : {}),
     invariants,
-    steps,
-    reachable,
+    ...(Object.keys(steps).length > 0 ? { steps } : {}),
+    ...(Object.keys(reachable).length > 0 ? { reachable } : {}),
     faults,
-    hasBound: spec.bound !== undefined,
-    hasTerminal: spec.terminal !== undefined,
-    maxStates: spec.maxStates ?? DEFAULT_MAX_STATES,
   };
   return JSON.stringify(summary, null, 2) + '\n';
+}
+
+function splitLines(text: string): readonly string[] {
+  const normalized = text.replace(/\r\n/g, '\n');
+  const trimmed = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+  return trimmed.length === 0 ? [] : trimmed.split('\n');
+}
+
+function diffLineArrays(before: readonly string[], after: readonly string[]): readonly string[] {
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) {
+    start += 1;
+  }
+  let beforeEnd = before.length;
+  let afterEnd = after.length;
+  while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) {
+    beforeEnd -= 1;
+    afterEnd -= 1;
+  }
+
+  const a = before.slice(start, beforeEnd);
+  const b = after.slice(start, afterEnd);
+  const m = a.length;
+  const n = b.length;
+
+  if (m === 0 && n === 0) {
+    return [];
+  }
+
+  if (m * n > 250_000) {
+    return [...a.map((line) => `- ${line}`), ...b.map((line) => `+ ${line}`)];
+  }
+
+  const cols = n + 1;
+  const table = new Int32Array((m + 1) * cols);
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (a[i] === b[j]) {
+        table[i * cols + j] = (table[(i + 1) * cols + (j + 1)] ?? 0) + 1;
+      } else {
+        const down = table[(i + 1) * cols + j] ?? 0;
+        const right = table[i * cols + (j + 1)] ?? 0;
+        table[i * cols + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const lines: string[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      i += 1;
+      j += 1;
+    } else if ((table[(i + 1) * cols + j] ?? 0) >= (table[i * cols + (j + 1)] ?? 0)) {
+      lines.push(`- ${a[i]!}`);
+      i += 1;
+    } else {
+      lines.push(`+ ${b[j]!}`);
+      j += 1;
+    }
+  }
+  while (i < m) {
+    lines.push(`- ${a[i]!}`);
+    i += 1;
+  }
+  while (j < n) {
+    lines.push(`+ ${b[j]!}`);
+    j += 1;
+  }
+  return lines;
+}
+
+function formatLineDiff(before: string, after: string): string {
+  const diff = diffLineArrays(splitLines(before), splitLines(after));
+  if (diff.length > 0) {
+    return diff.join('\n');
+  }
+  return diffLineArrays(before.split('\n'), after.split('\n')).join('\n');
 }
 
 function lockPathFor(modelPath: string): string {
@@ -278,7 +350,12 @@ async function main(): Promise<void> {
         stderr.write(`FAIL ${relPath}: missing lockfile ${relLock} (run with --write)\n`);
       } else if (existingLock !== expectedLock) {
         hasCheckFailure = true;
-        stderr.write(`FAIL ${relPath}: lockfile ${relLock} is out of date (run with --write)\n`);
+        stderr.write(`FAIL ${relPath}: lockfile ${relLock} is out of date\n`);
+        const diff = formatLineDiff(existingLock, expectedLock);
+        if (diff.length > 0) {
+          stderr.write(`${diff}\n`);
+        }
+        stderr.write(`Run with --write to update ${relLock}\n`);
       } else {
         stdout.write(`PASS ${relPath}\n`);
       }

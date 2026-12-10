@@ -32,7 +32,7 @@ statewalk check [files...] [--write]
 - Requires Node 22.18+ (native TypeScript type stripping) and installs a lightweight `node:module` resolve hook so bundler-style extensionless relative TypeScript imports (`import * as prod from './prod'`) load cleanly with zero runtime dependencies.
 - With no file arguments, recursively discovers `**/*.model.ts` (ignoring `node_modules/`, `.git/`, and `dist/`) and fails if any orphan `*.model.lock.json` exists without its matching `*.model.ts`.
 - Uses branded `isModel()` discovery (ignoring non-model helper exports) and rejects files that export 0 or more than 1 model.
-- Generates a deterministic, 1-item-per-line approval summary lockfile (`<name>.model.lock.json`) containing sorted `subjects`, `actions`, `environment`, `invariants`, `steps`, `reachable`, `faults`, `hasBound`, `hasTerminal`, and `maxStates` (no numeric state or edge counts).
+- Generates a deterministic, 1-item-per-line semantic approval summary lockfile (`<name>.model.lock.json`) containing sorted `subjects`, `actions`, `invariants`, `faults`, and non-empty optional `environment`, `steps`, and `reachable` sections (omitting exploration knobs like `bound`, `terminal`, and `maxStates`, and numeric state or edge counts); prints a line-level `-` / `+` diff to `stderr` on lockfile drift.
 - Exit codes: `0` on pass, `1` on model/lock failures, `2` on CLI usage or module load errors.
 - On failure, prints a human-readable shortest counterexample trace and a JSON trace suitable for `replay()`.
 

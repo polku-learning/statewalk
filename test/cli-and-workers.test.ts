@@ -109,8 +109,147 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
 
     const written = runCli(['check', '--write'], dir);
     assert.equal(written.status, 0, written.stderr);
-    const lockObj = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(lockObj), [
+    const initialLockText = readFileSync(lockFile, 'utf8');
+    assert.equal(initialLockText.endsWith('\n'), true);
+    const lockObj = JSON.parse(initialLockText) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(lockObj), ['subjects', 'actions', 'invariants', 'faults']);
+    assert.deepEqual(lockObj['subjects'], { counter: ['inc'] });
+    assert.deepEqual(lockObj['actions'], ['step']);
+    assert.deepEqual(lockObj['invariants'], { bounded: 'n never exceeds 2' });
+    assert.deepEqual(lockObj['faults'], { jump: ['bounded'] });
+    assert.equal('environment' in lockObj, false);
+    assert.equal('steps' in lockObj, false);
+    assert.equal('reachable' in lockObj, false);
+    assert.equal('hasBound' in lockObj, false);
+    assert.equal('hasTerminal' in lockObj, false);
+    assert.equal('maxStates' in lockObj, false);
+    assert.equal(initialLockText, JSON.stringify(lockObj, null, 2) + '\n');
+
+    assert.equal(runCli(['check'], dir).status, 0);
+
+    writeFileSync(
+      modelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        '  environment: {},',
+        '  invariants: {',
+        '    bounded: { claim: "n never exceeds 2", holds: (w) => w.n <= 2 },',
+        '  },',
+        '  steps: {},',
+        '  reachable: {},',
+        '  bound: (w) => w.n <= 10,',
+        '  terminal: (w) => w.n >= 2,',
+        '  maxStates: 50,',
+        '  faults: {',
+        '    jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const knobCheck = runCli(['check'], dir);
+    assert.equal(knobCheck.status, 0, knobCheck.stderr);
+    assert.equal(readFileSync(lockFile, 'utf8'), initialLockText);
+
+    writeFileSync(
+      modelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    bounded: { claim: "n stays at most 2", holds: (w) => w.n <= 2 },',
+        '  },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const driftRes = runCli(['check'], dir);
+    assert.equal(driftRes.status, 1);
+    assert.match(driftRes.stderr, /counter\.model\.lock\.json/);
+    assert.match(driftRes.stderr, /^- {5}"bounded": "n never exceeds 2"$/m);
+    assert.match(driftRes.stderr, /^\+ {5}"bounded": "n stays at most 2"$/m);
+    assert.match(driftRes.stderr, /--write/);
+
+    writeFileSync(lockFile, 'not valid json\n', 'utf8');
+    const malformedDriftRes = runCli(['check'], dir);
+    assert.equal(malformedDriftRes.status, 1);
+    assert.match(malformedDriftRes.stderr, /^- not valid json$/m);
+    assert.match(malformedDriftRes.stderr, /^\+ \{$/m);
+
+    runCli(['check', '--write'], dir);
+
+    const richModelFile = join(dir, 'rich.model.ts');
+    const richLockFile = join(dir, 'rich.model.lock.json');
+    writeFileSync(
+      richModelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        '  environment: {',
+        '    reset: {',
+        '      when: (w) => w.n === 1,',
+        '      next: () => ({ n: 0 }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    bounded: { claim: "n never exceeds 2", holds: (w) => w.n <= 2 },',
+        '  },',
+        '  steps: {',
+        '    smallJump: { claim: "n increases by at most 1", holds: (prev, _step, next) => next.n - prev.n <= 1 },',
+        '  },',
+        '  reachable: {',
+        '    done: { claim: "n reaches 2", goal: (w) => w.n === 2 },',
+        '  },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded", "smallJump", "done"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const richWrite = runCli(['check', richModelFile, '--write'], dir);
+    assert.equal(richWrite.status, 0, richWrite.stderr);
+    const richLockObj = JSON.parse(readFileSync(richLockFile, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(richLockObj), [
       'subjects',
       'actions',
       'environment',
@@ -118,23 +257,12 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
       'steps',
       'reachable',
       'faults',
-      'hasBound',
-      'hasTerminal',
-      'maxStates',
     ]);
-    assert.deepEqual(lockObj['subjects'], { counter: ['inc'] });
-    assert.deepEqual(lockObj['actions'], ['step']);
-    assert.deepEqual(lockObj['faults'], { jump: ['bounded'] });
-    assert.equal(lockObj['hasBound'], false);
-    assert.equal(lockObj['hasTerminal'], true);
-    assert.equal(lockObj['maxStates'], 100_000);
-
-    assert.equal(runCli(['check'], dir).status, 0);
-
-    writeFileSync(lockFile, '{}\n', 'utf8');
-    assert.equal(runCli(['check'], dir).status, 1);
-
-    runCli(['check', '--write'], dir);
+    assert.deepEqual(richLockObj['environment'], ['reset']);
+    assert.deepEqual(richLockObj['steps'], { smallJump: 'n increases by at most 1' });
+    assert.deepEqual(richLockObj['reachable'], { done: 'n reaches 2' });
+    rmSync(richModelFile);
+    rmSync(richLockFile);
 
     const orphanLock = join(dir, 'deleted.model.lock.json');
     writeFileSync(orphanLock, '{}\n', 'utf8');
@@ -232,7 +360,7 @@ test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run
       'utf8',
     );
 
-    const modelSource = (extraLine: string): string =>
+    const modelSource = (extraLine: string, claim = 'n never exceeds LIMIT'): string =>
       [
         'import { model, uses } from "statewalk";',
         'import * as prodMod from "./prod";',
@@ -250,7 +378,7 @@ test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run
         '  },',
         extraLine,
         '  invariants: {',
-        '    bounded: { claim: "n never exceeds LIMIT", holds: (w) => w.n <= LIMIT },',
+        `    bounded: { claim: ${JSON.stringify(claim)}, holds: (w) => w.n <= LIMIT },`,
         '  },',
         '  terminal: (w) => w.n === LIMIT,',
         '  faults: {',
@@ -292,9 +420,15 @@ test('Real npm pack .tgz end-to-end smoke test: install, import "statewalk", run
     const monorepoCheck = runCmd(binPath, ['check'], consumerDir);
     assert.equal(monorepoCheck.status, 0, monorepoCheck.stderr);
 
-    writeFileSync(modelFile, modelSource('  bound: (w) => w.n <= LIMIT,'), 'utf8');
+    writeFileSync(modelFile, modelSource('  bound: (w) => w.n <= 10,\n  maxStates: 50,'), 'utf8');
+    const knobCheckRes = runCmd(binPath, ['check'], consumerDir);
+    assert.equal(knobCheckRes.status, 0, knobCheckRes.stderr);
+
+    writeFileSync(modelFile, modelSource('  bound: (w) => w.n <= 10,\n  maxStates: 50,', 'n stays within LIMIT'), 'utf8');
     const staleLockRes = runCmd(binPath, ['check'], consumerDir);
     assert.equal(staleLockRes.status, 1);
+    assert.match(staleLockRes.stderr, /^- {5}"bounded": "n never exceeds LIMIT"$/m);
+    assert.match(staleLockRes.stderr, /^\+ {5}"bounded": "n stays within LIMIT"$/m);
   } finally {
     rmSync(rootTmp, { recursive: true, force: true });
   }
