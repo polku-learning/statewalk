@@ -683,3 +683,276 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('replay() evaluates final-state transitions once when checking reachable and supports multiple goals on the same state', () => {
+  const prod = uses(counterProd);
+  const nextCallsByState = new Map<number, number>();
+  const m = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 3,
+        next: (w) => {
+          nextCallsByState.set(w.n, (nextCallsByState.get(w.n) ?? 0) + 1);
+          return { n: prod.inc(w.n) };
+        },
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 3', holds: (w) => w.n <= 3 },
+    },
+    reachable: {
+      reachThree: { claim: 'can reach n === 3', goal: (w) => w.n === 3 },
+      reachAtLeastThree: { claim: 'can reach n >= 3', goal: (w) => w.n >= 3 },
+    },
+    terminal: (w) => w.n === 3,
+    faults: {},
+  });
+
+  const okRes = replay(m, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(okRes.status, 'ok');
+  assert.equal(nextCallsByState.get(0), 1);
+  assert.equal(nextCallsByState.get(1), 1);
+  assert.equal(nextCallsByState.get(2), 1);
+
+  const mUnreachable = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    reachable: {
+      reachOne: { claim: 'can reach 1', goal: (w) => w.n === 1 },
+      reachNever: { claim: 'can reach 5', goal: (w) => w.n === 5 },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {},
+  });
+
+  const violRes = replay(mUnreachable, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(violRes.status, 'violated');
+  assert.deepEqual(violRes.violated, ['reachNever']);
+});
+
+test('replay() validates params via O(1) canonical key lookup with key-order normalization and rejects unknown params', () => {
+  const prod = uses(counterProd);
+  type Param = { readonly a: number; readonly b: string };
+  const paramsList: Param[] = [];
+  for (let i = 0; i < 400; i += 1) {
+    paramsList.push({ a: i, b: `k${i}` });
+  }
+  paramsList.push({ a: 399, b: 'k399' });
+
+  const m = model({
+    subjects: { counter: prod },
+    init: [{ last: 0 }],
+    actions: {
+      pick: {
+        params: () => paramsList,
+        when: (w) => w.last === 0,
+        next: (_w, p) => ({ last: prod.inc(p.a) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'last >= 0', holds: (w) => w.last >= 0 },
+    },
+    terminal: (w) => w.last > 0,
+    faults: {},
+  });
+
+  const okRes = replay(m, {
+    init: { last: 0 },
+    steps: [{ kind: 'action', action: 'pick', param: { b: 'k399', a: 399 } }],
+  });
+  assert.equal(okRes.status, 'ok');
+  assert.deepEqual(okRes.finalState, { last: 400 });
+
+  const errRes = replay(m, {
+    init: { last: 0 },
+    steps: [{ kind: 'action', action: 'pick', param: { a: 999, b: 'missing' } }],
+  });
+  assert.equal(errRes.status, 'error');
+  assert.equal(errRes.failedStep, 0);
+  assert.match(errRes.error, /param not in params\(\)/);
+});
+
+test('explore() deduplicates parallel inEdges during reverse-BFS for passing and failing reachable properties', () => {
+  const prod = uses(counterProd);
+  const parallelParams = Array.from({ length: 16 }, (_v, i) => i);
+
+  const mPass = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      advance: {
+        params: () => parallelParams,
+        when: (w) => w.n < 3,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 3', holds: (w) => w.n <= 3 },
+    },
+    reachable: {
+      done: { claim: 'always reaches n === 3', goal: (w) => w.n === 3 },
+    },
+    terminal: (w) => w.n === 3,
+    faults: {
+      stuckAtOne: {
+        swap: {
+          'counter.inc': (n: number) => (n >= 1 ? 1 : n + 1),
+        },
+        breaks: ['done'],
+      },
+      overflow: {
+        swap: {
+          'counter.inc': (n: number) => n + 4,
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const passRes = check(mPass);
+  assert.equal(passRes.verdict, 'verified');
+  assert.equal(passRes.states, 4);
+  assert.equal(passRes.edges, 48);
+  const faultViol = passRes.faults['stuckAtOne']?.violations['done'];
+  assert.ok(faultViol !== undefined);
+  assert.equal(faultViol.trace.steps.length, 0);
+  const faultReplay = replay(mPass, faultViol.trace);
+  assert.equal(faultReplay.status, 'violated');
+  assert.ok(faultReplay.violated.includes('done'));
+
+  const mFail = model<{ readonly n: number; readonly dead: boolean }>({
+    subjects: { counter: prod },
+    init: [{ n: 0, dead: false }],
+    actions: {
+      advance: {
+        params: () => parallelParams,
+        when: (w) => !w.dead && w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n), dead: false }),
+      },
+      sidetrack: {
+        params: () => parallelParams,
+        when: (w) => !w.dead && w.n === 1,
+        next: (w) => ({ n: w.n, dead: true }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    reachable: {
+      done: { claim: 'always reaches n === 2', goal: (w) => w.n === 2 },
+    },
+    terminal: (w) => w.n === 2 || w.dead,
+    faults: {},
+  });
+
+  const failRes = check(mFail);
+  assert.equal(failRes.verdict, 'counterexample');
+  const reachViol = failRes.violations.find((v) => v.property === 'done');
+  assert.ok(reachViol !== undefined);
+  assert.equal(reachViol.trace.steps.length, 2);
+  const failReplay = replay(mFail, reachViol.trace);
+  assert.equal(failReplay.status, 'violated');
+  assert.ok(failReplay.violated.includes('done'));
+});
+
+test('CLI formatTrace skips reachability BFS while preserving post-step terminal errors', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-cli-reach-skip-'));
+  try {
+    const countFile = join(dir, 'reach-call-count.txt');
+    writeFileSync(
+      join(dir, 'counted-prod.ts'),
+      [
+        'import { writeFileSync } from "node:fs";',
+        'let calls = 0;',
+        'export function inc(n: number): number {',
+        '  calls += 1;',
+        `  writeFileSync(${JSON.stringify(countFile)}, String(calls), "utf8");`,
+        '  return n + 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const reachModel = join(dir, 'reach-fail.model.ts');
+    writeFileSync(
+      reachModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./counted-prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: { when: (w) => w.n < 8, next: (w) => ({ n: prod.inc(w.n) }) },',
+        '  },',
+        '  invariants: {',
+        '    lt2: { claim: "n < 2", holds: (w) => w.n < 2 },',
+        '  },',
+        '  reachable: {',
+        '    reachEnd: { claim: "reaches 8", goal: (w) => w.n === 8 },',
+        '  },',
+        '  terminal: (w) => w.n === 8,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const reachRes = runCli(['check', reachModel], dir);
+    assert.equal(reachRes.status, 1);
+    assert.ok(reachRes.stderr.includes('  1. [action] step -> n: 0 -> 1'), reachRes.stderr);
+    assert.ok(reachRes.stderr.includes('  2. [action] step -> n: 1 -> 2'), reachRes.stderr);
+    const totalCalls = Number(readFileSync(countFile, 'utf8'));
+    assert.equal(totalCalls, 35, `Expected 32 check calls + 2 step replay calls + 1 final-state eval = 35, got ${totalCalls}`);
+
+    const postErrReachModel = join(dir, 'post-err-reach.model.ts');
+    writeFileSync(
+      postErrReachModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./counted-prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+        '  invariants: { ok: { claim: "ok", holds: () => true } },',
+        '  reachable: { reachTwo: { claim: "reaches 2", goal: (w) => w.n === 2 } },',
+        '  terminal: (w) => {',
+        '    if (w.n === 1) throw new Error("post-step terminal error with reachable");',
+        '    return w.n === 2;',
+        '  },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const postErrRes = runCli(['check', postErrReachModel], dir);
+    assert.equal(postErrRes.status, 1);
+    assert.ok(postErrRes.stderr.includes('  1. [action] step -> n: 0 -> 1'), postErrRes.stderr);
+    assert.ok(postErrRes.stderr.includes('  error: post-step terminal error with reachable'), postErrRes.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

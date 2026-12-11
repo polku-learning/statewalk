@@ -117,7 +117,7 @@ test('replay() checkReplayReachable aborts immediately on maxStates without eval
   const res = replay(m, { init: { n: 0 }, steps: [] });
   assert.equal(res.status, 'error');
   assert.match(res.error, /maxStates/);
-  assert.equal(nextCalls, fanout + maxStates);
+  assert.equal(nextCalls, maxStates);
 });
 
 test('uses() caches wrapper identity, refreshes on live ES module binding change, and isolates faults per proxy', async () => {

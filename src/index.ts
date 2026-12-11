@@ -801,6 +801,8 @@ function explore<W>(
   retainKeys = false,
 ): ExploreOutcome<W> {
   const actions = listActions(spec, reverseActions);
+  const invariantNames = Object.keys(spec.invariants);
+  const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
   const violations = new Map<string, PropertyViolation<W>>();
   const failures: CheckFailure<W>[] = [];
   const actionStats = collectVacuity ? new Map<string, ActionStats>() : undefined;
@@ -898,7 +900,7 @@ function explore<W>(
     return true;
   };
   const checkInvariantsAt = (nodeId: number, state: W): void => {
-    for (const invName of Object.keys(spec.invariants)) {
+    for (const invName of invariantNames) {
       const inv = spec.invariants[invName]!;
       if (!runDetBool(() => inv.holds(state), `Invariant "${invName}"`, nodeId, undefined, invName)) {
         recordViolation(violations, failures, invName, 'invariant', inv.claim, () => buildTrace(nodes, nodeId, undefined, faultName));
@@ -970,7 +972,7 @@ function explore<W>(
 
       const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (t) => {
         if (spec.steps !== undefined) {
-          for (const stepName of Object.keys(spec.steps)) {
+          for (const stepName of stepNames) {
             const stepInv = spec.steps[stepName]!;
             if (!runDetBool(() => stepInv.holds(uState, t.stepInfo, t.nextState), `Step invariant "${stepName}"`, u.id, t.stepInfo, stepName)) {
               recordViolation(violations, failures, stepName, 'step', stepInv.claim, () => buildTrace(nodes, u.id, t.stepInfo, faultName));
@@ -1505,24 +1507,19 @@ function checkReplayReachable<W>(
   spec: ModelSpec<W>,
   maxStates: number,
   actions: readonly ActionEntry<W>[],
-  startState: W,
-  startKey: string,
+  remaining: Set<string>,
+  seen: Set<string>,
+  queue: Array<{ readonly state: W; readonly key: string }>,
   hooks: EvalHooks,
   violated: Set<string>,
 ): void {
-  if (spec.reachable === undefined) return;
-  const reachNames = Object.keys(spec.reachable);
-  if (reachNames.length === 0) return;
-
-  const remaining = new Set<string>(reachNames);
-  const queue: Array<{ readonly state: W; readonly key: string }> = [{ state: startState, key: startKey }];
-  const seen = new Set<string>([startKey]);
+  if (spec.reachable === undefined || remaining.size === 0) return;
 
   let head = 0;
   while (head < queue.length && remaining.size > 0) {
     const { state: curr, key: currKey } = queue[head]!;
     head += 1;
-    for (const name of Array.from(remaining)) {
+    for (const name of remaining) {
       const reachSpec = spec.reachable[name]!;
       if (expectBool(reachSpec.goal(curr), `Reachable "${name}" goal()`)) {
         remaining.delete(name);
@@ -1606,8 +1603,10 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       }
       states.push(current);
 
+      const invariantNames = Object.keys(spec.invariants);
+      const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
       const checkInvs = (state: W): void => {
-        for (const invName of Object.keys(spec.invariants)) {
+        for (const invName of invariantNames) {
           if (!expectBool(spec.invariants[invName]!.holds(state), `Invariant "${invName}"`)) {
             violated.add(invName);
           }
@@ -1665,7 +1664,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         }
         if (spec.steps !== undefined) {
           const stepInfo = makeStep(step.kind, step.action, actionSpec.params !== undefined, param);
-          for (const stepName of Object.keys(spec.steps)) {
+          for (const stepName of stepNames) {
             if (!expectBool(spec.steps[stepName]!.holds(current, stepInfo, next), `Step invariant "${stepName}"`)) {
               violated.add(stepName);
             }
@@ -1692,9 +1691,38 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       };
 
       try {
-        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, () => true);
+        const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
+        const hasReachable = reachNames.length > 0;
+        const seen = hasReachable ? new Set<string>([currentKey]) : undefined;
+        const queue: Array<{ readonly state: W; readonly key: string }> = [];
+        let hitMaxStatesOnStart = false;
+        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (t) => {
+          if (seen !== undefined && !seen.has(t.nextKey)) {
+            if (seen.size >= maxStates) {
+              hitMaxStatesOnStart = true;
+              return false;
+            }
+            seen.add(t.nextKey);
+            queue.push({ state: t.nextState, key: t.nextKey });
+          }
+          return true;
+        });
         if (evalRes.isDeadlock) violated.add('deadlock');
-        checkReplayReachable(spec, maxStates, actions, current, currentKey, replayHooks, violated);
+        if (hasReachable && seen !== undefined) {
+          const remaining = new Set<string>(reachNames);
+          for (const name of remaining) {
+            const reachSpec = spec.reachable![name]!;
+            if (expectBool(reachSpec.goal(current), `Reachable "${name}" goal()`)) {
+              remaining.delete(name);
+            }
+          }
+          if (remaining.size > 0) {
+            if (hitMaxStatesOnStart) {
+              throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
+            }
+            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated);
+          }
+        }
       } catch (err) {
         if (violated.size === 0) {
           return { status: 'error', finalState: current, states, violated: [], error: errorMessage(err) };
