@@ -1,6 +1,6 @@
 {
   "name": "statewalk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Minimal, zero-runtime-dependency bounded state-space explorer for TypeScript",
   "type": "module",
   "sideEffects": false,
