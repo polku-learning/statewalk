@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   cpSync,
   existsSync,
@@ -2218,6 +2218,60 @@ test('CLI lockfile drift invariant holds across all reference models', () => {
         assertEveryEditHasEnclosingContext(driftedText, expectedLock, checkRes.stderr);
       }
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI flushes large (>64KB) stderr lockfile diffs completely under pipe backpressure before exiting', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-stderr-flush-'));
+  const refModelsUrl = new URL('./fixtures/reference-models.ts', import.meta.url).href;
+  try {
+    const modelFile = join(dir, 'coverage-grant.model.ts');
+    const lockFile = join(dir, 'coverage-grant.model.lock.json');
+    writeFileSync(
+      modelFile,
+      [
+        `import { buildCoverageGrant } from ${JSON.stringify(refModelsUrl)};`,
+        'export default buildCoverageGrant();',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const writeRes = runCli(['check', modelFile, '--write'], dir);
+    assert.equal(writeRes.status, 0, writeRes.stderr);
+
+    const lineCount = 20000;
+    const largeLock = `${Array.from({ length: lineCount }, (_, i) => `junk-${i}`).join('\n')}\n`;
+    writeFileSync(lockFile, largeLock, 'utf8');
+
+    const child = spawn(execPath, [CLI_PATH, 'check', modelFile], {
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderrText = '';
+    let pausedOnce = false;
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrText += chunk.toString('utf8');
+      if (!pausedOnce) {
+        pausedOnce = true;
+        child.stderr.pause();
+        setTimeout(() => {
+          child.stderr.resume();
+        }, 50);
+      }
+    });
+    const status = await new Promise<number | null>((resolveExit) => {
+      child.on('close', (code) => {
+        resolveExit(code);
+      });
+    });
+
+    assert.equal(status, 1);
+    assert.ok(Buffer.byteLength(stderrText) > 200_000, `expected >200KB stderr diff, got ${Buffer.byteLength(stderrText)} bytes`);
+    const hunks = parseUnifiedDiffHunks(stderrText);
+    assert.equal(hunks.length, 1);
+    assert.equal(hunks[0]!.beforeCount, lineCount);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

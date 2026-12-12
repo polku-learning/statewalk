@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { extname, relative, resolve } from 'node:path';
-import { argv, cwd, exit, stderr, stdout } from 'node:process';
+import process, { argv, cwd, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { isModel } from './brand.js';
 import { check, replay } from './index.js';
@@ -639,11 +639,11 @@ function usage(): void {
   stderr.write('Usage: statewalk check [files...] [--write]\n');
 }
 
-async function main(): Promise<void> {
+async function main(): Promise<number> {
   const args = argv.slice(2);
   if (args.length === 0 || args[0] !== 'check') {
     usage();
-    exit(2);
+    return 2;
   }
 
   let writeLock = false;
@@ -656,7 +656,7 @@ async function main(): Promise<void> {
     } else if (arg.startsWith('-')) {
       stderr.write(`Unknown option: ${arg}\n`);
       usage();
-      exit(2);
+      return 2;
     } else {
       fileArgs.push(resolve(cwd(), arg));
     }
@@ -674,7 +674,7 @@ async function main(): Promise<void> {
       }
       if (!exists) {
         stderr.write(`Model file not found: ${f}\n`);
-        exit(2);
+        return 2;
       }
       files.push(f);
     }
@@ -684,7 +684,7 @@ async function main(): Promise<void> {
 
   if (files.length === 0) {
     stderr.write('No *.model.ts files found.\n');
-    exit(2);
+    return 2;
   }
 
   installTsResolveHooks();
@@ -790,11 +790,12 @@ async function main(): Promise<void> {
   }
 
   if (hasLoadError) {
-    exit(2);
+    return 2;
   }
   if (hasCheckFailure) {
-    exit(1);
+    return 1;
   }
+  return 0;
 }
 
-await main();
+process.exitCode = await main();
