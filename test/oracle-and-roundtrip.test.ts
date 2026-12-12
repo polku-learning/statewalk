@@ -697,4 +697,218 @@ test('Canonical key equivalence across -0, __proto__, empty objects, nested arra
   assert.equal(Object.prototype.hasOwnProperty.call(rep.finalState, '__proto__'), true);
 });
 
+test('Oracle-only uses() models fail Gate 4 vacuity and fault swap validation across invariants, steps, reachable, bound, and terminal', () => {
+  const cases: readonly { readonly name: string; readonly build: () => Model<S> }[] = [
+    {
+      name: 'invariants-only',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            inc: { when: (w) => w.s < 2, next: (w) => ({ s: w.s + 1 }) },
+          },
+          invariants: {
+            inRange: { claim: 's <= 2', holds: (w) => w.s <= sub.identity(2) },
+          },
+          terminal: (w) => w.s === 2,
+          faults: {
+            mutateInv: { swap: { 'sub.identity': () => -1 }, breaks: ['inRange'] },
+          },
+        });
+      },
+    },
+    {
+      name: 'steps-only',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            inc: { when: (w) => w.s < 2, next: (w) => ({ s: w.s + 1 }) },
+          },
+          invariants: {
+            inRange: { claim: 's <= 2', holds: (w) => w.s <= 2 },
+          },
+          steps: {
+            stepByOne: {
+              claim: 'delta <= 1',
+              holds: (prev, _st, next) => next.s - prev.s <= sub.identity(1),
+            },
+          },
+          terminal: (w) => w.s === 2,
+          faults: {
+            mutateStep: { swap: { 'sub.identity': () => 0 }, breaks: ['stepByOne'] },
+          },
+        });
+      },
+    },
+    {
+      name: 'reachable-only',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            inc: { when: (w) => w.s < 2, next: (w) => ({ s: w.s + 1 }) },
+          },
+          invariants: {
+            inRange: { claim: 's <= 2', holds: (w) => w.s <= 2 },
+          },
+          reachable: {
+            reach2: { claim: 'can reach 2', goal: (w) => w.s === sub.identity(2) },
+          },
+          terminal: (w) => w.s === 2,
+          faults: {
+            mutateGoal: { swap: { 'sub.identity': () => 99 }, breaks: ['reach2'] },
+          },
+        });
+      },
+    },
+    {
+      name: 'bound-only',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            inc: { when: (w) => w.s < 2, next: (w) => ({ s: w.s + 1 }) },
+          },
+          bound: (w) => w.s <= sub.identity(2),
+          invariants: {
+            inRange: { claim: 's <= 2', holds: (w) => w.s <= 2 },
+          },
+          terminal: (w) => w.s === 2,
+          faults: {
+            mutateBound: { swap: { 'sub.identity': () => 0 }, breaks: ['inRange'] },
+          },
+        });
+      },
+    },
+    {
+      name: 'terminal-only',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            inc: { when: (w) => w.s < 2, next: (w) => ({ s: w.s + 1 }) },
+          },
+          invariants: {
+            inRange: { claim: 's <= 2', holds: (w) => w.s <= 2 },
+          },
+          terminal: (w) => w.s === sub.identity(2),
+          faults: {
+            mutateTerminal: { swap: { 'sub.identity': () => 99 }, breaks: ['deadlock'] },
+          },
+        });
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const res = check(tc.build());
+    assert.equal(res.verdict, 'invalid_model', `${tc.name}: expected invalid_model, got ${res.verdict}`);
+    assert.deepEqual(res.subjects['sub'], [], `${tc.name}: oracle-only calls must not populate baseline subjects`);
+    assert.ok(
+      res.failures.some((f) => f.kind === 'vacuity' && f.message.includes('0 invoked functions')),
+      `${tc.name}: must fail Gate 4 vacuity`,
+    );
+    assert.ok(
+      res.failures.some((f) => f.kind === 'fault' && f.message.includes('never called through uses()')),
+      `${tc.name}: must reject fault targeting oracle-only function`,
+    );
+  }
+});
+
+test('Faults on shared uses() helpers mutate only transitions and preserve check() -> replay() parity', () => {
+  const makeSharedModel = (): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }],
+      actions: {
+        advance: {
+          when: (w) => w.s < 2,
+          next: (w) => ({ s: sub.identity(w.s + 1) }),
+        },
+      },
+      bound: (w) => w.s <= sub.identity(20),
+      invariants: {
+        inRange: { claim: 's <= 2', holds: (w) => w.s <= sub.identity(2) },
+      },
+      steps: {
+        maxDelta1: { claim: 'delta <= 1', holds: (prev, _st, next) => next.s - prev.s <= sub.identity(1) },
+      },
+      reachable: {
+        canReach2: { claim: 'can reach 2', goal: (w) => w.s === sub.identity(2) },
+      },
+      terminal: (w) => w.s === sub.identity(2),
+      faults: {
+        overshoot: {
+          swap: { 'sub.identity': (n: number) => n + 10 },
+          breaks: ['inRange', 'maxDelta1', 'canReach2'],
+        },
+      },
+    });
+  };
+
+  const res = check(makeSharedModel());
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.deepEqual(res.subjects['sub'], ['identity']);
+  assert.deepEqual(res.faults['overshoot']?.broken, ['canReach2', 'inRange', 'maxDelta1']);
+  assert.equal(assertAllCounterexamplesRoundTrip('shared-helper-fault', makeSharedModel), 4);
+
+  const makeOracleOnlySwapAttempt = (): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }],
+      actions: {
+        advance: {
+          when: (w) => w.s < 2,
+          next: (w) => {
+            sub.identity(0);
+            return { s: sub.inc(w.s) };
+          },
+        },
+      },
+      invariants: {
+        inRange: { claim: 's <= 2', holds: (w) => w.s <= sub.identity(2) },
+      },
+      terminal: (w) => w.s === 2,
+      faults: {
+        onlyOracleWouldBreak: {
+          swap: { 'sub.identity': () => -1 },
+          breaks: ['inRange'],
+        },
+      },
+    });
+  };
+
+  const attemptRes = check(makeOracleOnlySwapAttempt());
+  assert.equal(attemptRes.verdict, 'invalid_model');
+  assert.ok(
+    attemptRes.failures.some((f) => f.kind === 'fault' && f.property === 'inRange'),
+    `expected fault failure for inRange, got ${JSON.stringify(attemptRes.failures)}`,
+  );
+  assert.ok(
+    attemptRes.failures.some((f) => f.kind === 'vacuity' && f.property === 'inRange'),
+    `expected vacuity gate 6 failure for inRange, got ${JSON.stringify(attemptRes.failures)}`,
+  );
+
+  const repOk = replay(makeOracleOnlySwapAttempt(), {
+    init: { s: 0 },
+    steps: [{ kind: 'action', action: 'advance' }],
+    fault: 'onlyOracleWouldBreak',
+  });
+  assert.equal(repOk.status, 'ok');
+  assert.deepEqual(repOk.finalState, { s: 1 });
+});
+
 
