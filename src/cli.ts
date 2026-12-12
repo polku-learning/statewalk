@@ -5,7 +5,7 @@ import { extname, relative, resolve } from 'node:path';
 import { argv, cwd, exit, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { isModel } from './brand.js';
-import { check, replay } from './index.js';
+import { check, model, replay } from './index.js';
 import type { CheckResult, JsonValue, Model, Trace } from './index.js';
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
@@ -417,7 +417,7 @@ function formatStateDiff(prev: unknown, next: unknown): string {
 function modelWithoutReachable(m: Model<JsonValue>): Model<JsonValue> {
   if (m.spec.reachable === undefined) return m;
   const { reachable: _ignored, ...specWithoutReachable } = m.spec;
-  return { spec: specWithoutReachable };
+  return model(specWithoutReachable);
 }
 
 function formatTrace(m: Model<JsonValue>, trace: Trace): string {

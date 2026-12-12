@@ -1,6 +1,7 @@
-import { brandModel } from './brand.js';
+import { brandModel, isModel } from './brand.js';
 
 declare const usesBrand: unique symbol;
+declare const modelBrand: unique symbol;
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
@@ -139,7 +140,7 @@ type TypedModelSpec<
   readonly maxStates?: number;
 };
 
-export type Model<W = JsonValue> = { readonly spec: ModelSpec<W> };
+export type Model<W = JsonValue> = { readonly spec: ModelSpec<W>; readonly [modelBrand]: true };
 export type Trace<W = JsonValue> = {
   readonly init: W;
   readonly steps: readonly TraceStep[];
@@ -1242,10 +1243,23 @@ export function model<
 ): Model<W> {
   const m = Object.freeze({ spec: spec as unknown as ModelSpec<W> });
   brandModel(m);
-  return m;
+  return m as unknown as Model<W>;
 }
 
 export function check<W>(m: Model<W>): CheckResult<W> {
+  const candidate: unknown = m;
+  if (!isModel(candidate)) {
+    return {
+      verdict: 'invalid_model',
+      states: 0,
+      edges: 0,
+      truncatedByBound: 0,
+      subjects: {},
+      violations: [],
+      failures: [{ kind: 'soundness', message: 'Expected a model created by model()' }],
+      faults: {},
+    };
+  }
   const spec = m.spec;
   const failures: CheckFailure<W>[] = [];
   const declaredProps = new Set<string>();
@@ -1545,6 +1559,10 @@ function checkReplayReachable<W>(
 }
 
 export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
+  const candidate: unknown = m;
+  if (!isModel(candidate)) {
+    return { status: 'error', finalState: trace.init, states: [], violated: [], error: 'Expected a model created by model()' };
+  }
   const spec = m.spec;
   const maxStatesRes = resolveMaxStates(spec.maxStates);
   if ('error' in maxStatesRes) {
