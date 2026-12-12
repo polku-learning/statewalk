@@ -156,27 +156,41 @@ function compareCodePoints(a: string, b: string): number {
 
 function installTsResolveHooks(): void {
   const selfIndexUrl = new URL('./index.js', import.meta.url).href;
+  const withTsxFormat = <T extends { readonly url: string; readonly format?: string | null | undefined }>(res: T): T =>
+    res.format == null && res.url.endsWith('.tsx') ? { ...res, format: 'module-typescript' } : res;
   registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier === 'statewalk') {
         return { url: selfIndexUrl, shortCircuit: true };
       }
       try {
-        return nextResolve(specifier, context);
+        return withTsxFormat(nextResolve(specifier, context));
       } catch (err) {
-        const isRelative = specifier.startsWith('./') || specifier.startsWith('../');
+        const isRelative =
+          specifier === '.' || specifier === '..' || specifier.startsWith('./') || specifier.startsWith('../');
         if (!isRelative) throw err;
         const candidates: string[] = [];
         if (specifier.endsWith('.js')) {
-          candidates.push(`${specifier.slice(0, -3)}.ts`);
+          const stem = specifier.slice(0, -3);
+          candidates.push(`${stem}.ts`, `${stem}.tsx`);
         } else if (specifier.endsWith('.mjs')) {
           candidates.push(`${specifier.slice(0, -4)}.mts`);
-        } else if (extname(specifier) === '') {
-          candidates.push(`${specifier}.ts`, `${specifier}/index.ts`, `${specifier}.mts`);
+        } else if (specifier === '.' || specifier === '..' || specifier.endsWith('/')) {
+          const base = specifier.replace(/\/+$/, '');
+          candidates.push(`${base}/index.ts`, `${base}/index.mts`, `${base}/index.tsx`);
+        } else {
+          candidates.push(
+            `${specifier}.ts`,
+            `${specifier}.mts`,
+            `${specifier}.tsx`,
+            `${specifier}/index.ts`,
+            `${specifier}/index.mts`,
+            `${specifier}/index.tsx`,
+          );
         }
         for (const candidate of candidates) {
           try {
-            return nextResolve(candidate, context);
+            return withTsxFormat(nextResolve(candidate, context));
           } catch {
             continue;
           }

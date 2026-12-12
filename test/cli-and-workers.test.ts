@@ -868,6 +868,135 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
   }
 });
 
+test('CLI installTsResolveHooks resolves dotted, bare directory, trailing-slash, mts, and tsx relative imports without masking missing explicit extensions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-rel-ts-'));
+  try {
+    const nestedDir = join(dir, 'nested');
+    const mtsDir = join(nestedDir, 'mtsdir');
+    const tsxDir = join(nestedDir, 'tsxdir');
+    const dottedDir = join(nestedDir, 'v1.2');
+    mkdirSync(mtsDir, { recursive: true });
+    mkdirSync(tsxDir, { recursive: true });
+    mkdirSync(dottedDir, { recursive: true });
+
+    writeFileSync(join(dir, 'index.ts'), 'export function parentStep(n: number): number { return n + 1; }\n', 'utf8');
+    writeFileSync(join(nestedDir, 'index.ts'), 'export function currentStep(n: number): number { return n; }\n', 'utf8');
+    writeFileSync(join(nestedDir, 'auth.service.ts'), 'export function authStep(n: number): number { return n; }\n', 'utf8');
+    writeFileSync(join(mtsDir, 'index.mts'), 'export function mtsStep(n: number): number { return n; }\n', 'utf8');
+    writeFileSync(join(tsxDir, 'index.tsx'), 'export function tsxDirStep(n: number): number { return n; }\n', 'utf8');
+    writeFileSync(join(nestedDir, 'view.tsx'), 'export function viewStep(n: number): number { return n; }\n', 'utf8');
+    writeFileSync(join(dottedDir, 'index.ts'), 'export function dottedDirStep(n: number): number { return n; }\n', 'utf8');
+    writeFileSync(join(nestedDir, 'explicit.mts'), 'export function explicitMtsStep(n: number): number { return n; }\n', 'utf8');
+
+    const modelFile = join(nestedDir, 'relative.model.ts');
+    writeFileSync(
+      modelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as parentMod from "..";',
+        'import * as currentMod from ".";',
+        'import * as authMod from "./auth.service";',
+        'import * as mtsMod from "./mtsdir";',
+        'import * as mtsSlashMod from "./mtsdir/";',
+        'import * as tsxDirMod from "./tsxdir";',
+        'import * as viewMod from "./view";',
+        'import * as viewJsMod from "./view.js";',
+        'import * as dottedDirMod from "./v1.2";',
+        'import * as explicitMtsMod from "./explicit.mjs";',
+        'const parent = uses(parentMod);',
+        'const current = uses(currentMod);',
+        'const auth = uses(authMod);',
+        'const mts = uses(mtsMod);',
+        'const mtsSlash = uses(mtsSlashMod);',
+        'const tsxDir = uses(tsxDirMod);',
+        'const view = uses(viewMod);',
+        'const viewJs = uses(viewJsMod);',
+        'const dottedDir = uses(dottedDirMod);',
+        'const explicitMts = uses(explicitMtsMod);',
+        'export default model({',
+        '  subjects: { parent, current, auth, mts, mtsSlash, tsxDir, view, viewJs, dottedDir, explicitMts },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({',
+        '        n: parent.parentStep(',
+        '          current.currentStep(',
+        '            auth.authStep(',
+        '              mts.mtsStep(',
+        '                mtsSlash.mtsStep(',
+        '                  tsxDir.tsxDirStep(',
+        '                    view.viewStep(',
+        '                      viewJs.viewStep(',
+        '                        dottedDir.dottedDirStep(',
+        '                          explicitMts.explicitMtsStep(w.n),',
+        '                        ),',
+        '                      ),',
+        '                    ),',
+        '                  ),',
+        '                ),',
+        '              ),',
+        '            ),',
+        '          ),',
+        '        ),',
+        '      }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    bounded: { claim: "n never exceeds 2", holds: (w) => w.n <= 2 },',
+        '  },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    jump: { swap: { "parent.parentStep": (n: number) => n + 5 }, breaks: ["bounded"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const writeRes = runCli(['check', modelFile, '--write'], dir);
+    assert.equal(writeRes.status, 0, writeRes.stderr);
+    const checkRes = runCli(['check', modelFile], dir);
+    assert.equal(checkRes.status, 0, checkRes.stderr);
+
+    writeFileSync(join(nestedDir, 'missing.js.ts'), 'export const decoy = 1;\n', 'utf8');
+    writeFileSync(join(nestedDir, 'missing.mjs.ts'), 'export const decoy = 1;\n', 'utf8');
+
+    const missingJsModel = join(nestedDir, 'missing-js.model.ts');
+    writeFileSync(
+      missingJsModel,
+      [
+        `import { model } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import "./missing.js";',
+        'export default model({ subjects: {}, init: [{ n: 0 }], actions: {}, invariants: {}, faults: {} });',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const missingJsRes = runCli(['check', missingJsModel], dir);
+    assert.equal(missingJsRes.status, 2);
+    assert.match(missingJsRes.stderr, /missing\.js/);
+
+    const missingMjsModel = join(nestedDir, 'missing-mjs.model.ts');
+    writeFileSync(
+      missingMjsModel,
+      [
+        `import { model } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import "./missing.mjs";',
+        'export default model({ subjects: {}, init: [{ n: 0 }], actions: {}, invariants: {}, faults: {} });',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const missingMjsRes = runCli(['check', missingMjsModel], dir);
+    assert.equal(missingMjsRes.status, 2);
+    assert.match(missingMjsRes.stderr, /missing\.mjs/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, repository metadata, strict tsc consumer, and packed CLI', () => {
   const rootTmp = mkdtempSync(join(tmpdir(), 'statewalk-pack-'));
   try {
@@ -1132,6 +1261,49 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
     const packClockRes = runCmd(binPath, ['check', coarseClockModel], consumerDir);
     assert.equal(packClockRes.status, 1, packClockRes.stdout);
     assert.match(packClockRes.stderr, /\[determinism\]/);
+
+    const relPkgDir = join(consumerDir, 'rel-imports');
+    const relSubDir = join(relPkgDir, 'sub');
+    const relMtsDir = join(relSubDir, 'mtsdir');
+    mkdirSync(relMtsDir, { recursive: true });
+    writeFileSync(join(relPkgDir, 'index.ts'), 'export function inc(n: number): number { return n + 1; }\n', 'utf8');
+    writeFileSync(join(relSubDir, 'index.ts'), 'export function id(n: number): number { return n; }\n', 'utf8');
+    writeFileSync(join(relSubDir, 'auth.service.ts'), 'export function pass(n: number): number { return n; }\n', 'utf8');
+    writeFileSync(join(relMtsDir, 'index.mts'), 'export function keep(n: number): number { return n; }\n', 'utf8');
+    const relModelFile = join(relSubDir, 'rel.model.ts');
+    writeFileSync(
+      relModelFile,
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as parentMod from "..";',
+        'import * as selfMod from ".";',
+        'import * as authMod from "./auth.service";',
+        'import * as mtsMod from "./mtsdir";',
+        'const parent = uses(parentMod);',
+        'const self = uses(selfMod);',
+        'const auth = uses(authMod);',
+        'const mts = uses(mtsMod);',
+        'export default model({',
+        '  subjects: { parent, self, auth, mts },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: parent.inc(self.id(auth.pass(mts.keep(w.n)))) }),',
+        '    },',
+        '  },',
+        '  invariants: { bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: { jump: { swap: { "parent.inc": (n: number) => n + 5 }, breaks: ["bounded"] } },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const packRelWrite = runCmd(binPath, ['check', relModelFile, '--write'], consumerDir);
+    assert.equal(packRelWrite.status, 0, packRelWrite.stderr);
+    const packRelCheck = runCmd(binPath, ['check', relModelFile], consumerDir);
+    assert.equal(packRelCheck.status, 0, packRelCheck.stderr);
   } finally {
     rmSync(rootTmp, { recursive: true, force: true });
   }
