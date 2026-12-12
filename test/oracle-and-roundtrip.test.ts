@@ -426,7 +426,7 @@ test('Exhaustive 3-state all-edge-subsets (64 non-terminal + 15 terminal graphs)
 
     const makeGraphModel = (): Model<S> => {
       const sub = uses(oracleSub);
-      return model<S>({
+      return model<S>()({
         subjects: { sub },
         init: [{ s: 0 }],
         actions: {
@@ -461,9 +461,9 @@ test('Exhaustive 3-state all-edge-subsets (64 non-terminal + 15 terminal graphs)
 });
 
 test('Unbounded fault terminates early once expected properties break and round-trips through fresh replay', () => {
-  const makeUnboundedFaultModel = (maxStates: number, breaks: readonly string[]): Model<S> => {
+  const makeUnboundedFaultModel = (maxStates: number, breaks: readonly ('inRange' | 'deadlock')[]): Model<S> => {
     const sub = uses(oracleSub);
-    return model<S>({
+    return model<S>()({
       subjects: { sub },
       init: [{ s: 0 }],
       maxStates,
@@ -507,7 +507,7 @@ test('Unbounded fault terminates early once expected properties break and round-
 
   const makeReachableLimitFaultModel = (): Model<S> => {
     const sub = uses(oracleSub);
-    return model<S>({
+    return model<S>()({
       subjects: { sub },
       init: [{ s: 0 }],
       maxStates: 10,
@@ -543,7 +543,7 @@ test('Unbounded fault terminates early once expected properties break and round-
 test('Deep violating chain runs in linear time with lazy trace building and round-trips shortest counterexamples', () => {
   const makeDeepChain = (depth: number): Model<S> => {
     const sub = uses(oracleSub);
-    return model<S>({
+    return model<S>()({
       subjects: { sub },
       init: [{ s: 0 }],
       maxStates: depth + 10,
@@ -617,7 +617,7 @@ test('Canonical key equivalence across -0, __proto__, empty objects, nested arra
   const makeComplexModel = (): Model<ComplexState> => {
     const sub = uses(oracleSub);
     let callParity = 0;
-    return model<ComplexState>({
+    return model<ComplexState>()({
       subjects: { sub },
       init: [buildState(0, false)],
       actions: {

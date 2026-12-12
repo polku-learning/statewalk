@@ -290,7 +290,7 @@ test('check() reports deduplicated sorted stuck values across all init states an
 
   type MultiWorld = { readonly n: number; readonly mode: string; readonly tag?: string };
 
-  const multiInitModel = model<MultiWorld>({
+  const multiInitModel = model<MultiWorld>()({
     subjects: { counter: prod },
     init: [
       { n: 0, mode: 'b' },

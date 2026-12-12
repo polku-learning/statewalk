@@ -153,7 +153,7 @@ test('Multi-init reachable violations, duplicate multi-edges, and action-order m
 
   const makeMultiInitModel = () => {
     const sub = uses(oracleSub);
-    return model<MultiState>({
+    return model<MultiState>()({
       subjects: { sub },
       init: [
         { branch: 0, step: 0 },
@@ -201,7 +201,7 @@ test('Multi-init reachable violations, duplicate multi-edges, and action-order m
 
   let sawActionA = false;
   const subOrder = uses(oracleSub);
-  const orderMismatchModel = model<{ readonly s: number }>({
+  const orderMismatchModel = model<{ readonly s: number }>()({
     subjects: { subOrder },
     init: [{ s: 0 }],
     actions: {
@@ -234,7 +234,7 @@ test('Multi-init reachable violations, duplicate multi-edges, and action-order m
 
   let sawFirst = false;
   const subPrecedence = uses(oracleSub);
-  const precedenceModel = model<{ readonly s: number }>({
+  const precedenceModel = model<{ readonly s: number }>()({
     subjects: { subPrecedence },
     init: [{ s: 0 }],
     maxStates: 3,
@@ -277,7 +277,7 @@ test('stopWhenBroken guards reachable goal() during early-stopping faults while 
   let faultActive = false;
   let goalCallsDuringFault = 0;
 
-  const mEarlyStop = model<{ readonly n: number }>({
+  const mEarlyStop = model<{ readonly n: number }>()({
     subjects: { sub },
     init: [{ n: 0 }],
     actions: {
@@ -332,7 +332,7 @@ test('stopWhenBroken guards reachable goal() during early-stopping faults while 
   assert.equal(goalCallsDuringFault, 0);
 
   const subFallback = uses(oracleSub);
-  const mFallbackDiag = model<{ readonly n: number }>({
+  const mFallbackDiag = model<{ readonly n: number }>()({
     subjects: { sub: subFallback },
     init: [{ n: 0 }],
     actions: {

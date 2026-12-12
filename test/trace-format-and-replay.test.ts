@@ -33,7 +33,7 @@ function runCli(args: readonly string[], cwd: string): { readonly status: number
 
 test('replay() returns full state history on ok/violated traces and failedStep with prefix states on errors', () => {
   const prod = uses(counterProd);
-  const m = model<{ readonly n: number; readonly tag: string }>({
+  const m = model<{ readonly n: number; readonly tag: string }>()({
     subjects: { counter: prod },
     init: [{ n: 0, tag: 'init' }],
     actions: {
@@ -112,7 +112,7 @@ test('replay() returns full state history on ok/violated traces and failedStep w
   assert.equal(initErr.failedStep, undefined);
   assert.deepEqual(initErr.states, []);
 
-  const mPostErr = model<{ readonly n: number }>({
+  const mPostErr = model<{ readonly n: number }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -202,7 +202,7 @@ test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object st
         'import * as prodMod from "./prod";',
         'const prod = uses(prodMod);',
         'type W = { readonly queued: number; readonly sent: number; readonly acked: number; readonly extra?: string };',
-        'export default model<W>({',
+        'export default model<W>()({',
         '  subjects: { q: prod },',
         '  init: [{ queued: 1, sent: 0, acked: 0 }],',
         '  actions: {',
@@ -248,7 +248,7 @@ test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object st
         `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
         'import * as prodMod from "./prod";',
         'const prod = uses(prodMod);',
-        'export default model<{ readonly items: number[] }>({',
+        'export default model<{ readonly items: number[] }>()({',
         '  subjects: { s: prod },',
         '  init: [{ items: [] }],',
         '  actions: {',
@@ -319,7 +319,7 @@ test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object st
         `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
         'import * as prodMod from "./prod";',
         'const prod = uses(prodMod);',
-        'export default model<number>({',
+        'export default model<number>()({',
         '  subjects: { counter: prod },',
         '  init: [0],',
         '  actions: {',
@@ -471,7 +471,7 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
         '  };',
         '  readonly meta: { readonly env: string; readonly region: string };',
         '};',
-        'export default model<W>({',
+        'export default model<W>()({',
         '  subjects: { q: prod },',
         '  init: [{',
         '    job: { id: "j1", status: "pending", retries: 0, tag: "old", tags: ["a"], deep: { a: { b: 0 } } },',
@@ -540,7 +540,7 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
         '    readonly "": number;',
         '  };',
         '};',
-        'export default model<W>({',
+        'export default model<W>()({',
         '  subjects: { q: prod },',
         '  init: [{',
         '    "a.b": 0,',
@@ -592,7 +592,7 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
         'const prod = uses(prodMod);',
         'type Box = Record<string, unknown> | null | readonly number[] | string;',
         'type W = { readonly box: Box; readonly phase: number };',
-        'export default model<W>({',
+        'export default model<W>()({',
         '  subjects: { q: prod },',
         '  init: [{ box: {}, phase: 0 }],',
         '  actions: {',
@@ -630,7 +630,7 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
         'import * as prodMod from "./prod";',
         'const prod = uses(prodMod);',
         'type W = { readonly a?: number };',
-        'export default model<W>({',
+        'export default model<W>()({',
         '  subjects: { q: prod },',
         '  init: [{}],',
         '  actions: {',
@@ -659,7 +659,7 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
         'import * as prodMod from "./prod";',
         'const prod = uses(prodMod);',
         'type W = { readonly job: { readonly a: number; readonly b: number } };',
-        'export default model<W>({',
+        'export default model<W>()({',
         '  subjects: { q: prod },',
         '  init: [{ job: { a: 0, b: 1 } }],',
         '  actions: {',
@@ -687,7 +687,7 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
 test('replay() evaluates final-state transitions once when checking reachable and supports multiple goals on the same state', () => {
   const prod = uses(counterProd);
   const nextCallsByState = new Map<number, number>();
-  const m = model<{ readonly n: number }>({
+  const m = model<{ readonly n: number }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -719,7 +719,7 @@ test('replay() evaluates final-state transitions once when checking reachable an
   assert.equal(nextCallsByState.get(1), 1);
   assert.equal(nextCallsByState.get(2), 1);
 
-  const mUnreachable = model<{ readonly n: number }>({
+  const mUnreachable = model<{ readonly n: number }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -793,7 +793,7 @@ test('explore() deduplicates parallel inEdges during reverse-BFS for passing and
   const prod = uses(counterProd);
   const parallelParams = Array.from({ length: 16 }, (_v, i) => i);
 
-  const mPass = model<{ readonly n: number }>({
+  const mPass = model<{ readonly n: number }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -837,7 +837,7 @@ test('explore() deduplicates parallel inEdges during reverse-BFS for passing and
   assert.equal(faultReplay.status, 'violated');
   assert.ok(faultReplay.violated.includes('done'));
 
-  const mFail = model<{ readonly n: number; readonly dead: boolean }>({
+  const mFail = model<{ readonly n: number; readonly dead: boolean }>()({
     subjects: { counter: prod },
     init: [{ n: 0, dead: false }],
     actions: {

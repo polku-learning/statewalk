@@ -230,7 +230,7 @@ test('fault pass stops immediately on step invariant violation and swap-pop rema
   const initWide: Record<string, number> = {};
   for (let i = 0; i < 30; i += 1) initWide[`f${i}`] = 0;
 
-  const mWideStuck = model<Record<string, number>>({
+  const mWideStuck = model<Record<string, number>>()({
     subjects: { sub },
     init: [initWide],
     actions: {
