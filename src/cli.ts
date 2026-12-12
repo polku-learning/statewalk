@@ -207,9 +207,9 @@ function discoverFiles(dir: string, models: string[], locks: string[]): void {
   }
 }
 
-function sortedRecord(entries: readonly [string, string][]): Record<string, string> {
+function sortedRecord<V>(entries: readonly (readonly [string, V])[]): Record<string, V> {
   const sorted = [...entries].sort((a, b) => compareCodePoints(a[0], b[0]));
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, V>;
   for (const [k, v] of sorted) {
     out[k] = v;
   }
@@ -221,33 +221,35 @@ function buildLock(
   result: Extract<CheckResult<JsonValue>, { readonly verdict: 'verified' | 'verified_within_bound' }>,
 ): string {
   const spec = m.spec;
-  const subjects: Record<string, readonly string[]> = {};
-  for (const subjectName of Object.keys(result.subjects).sort()) {
-    subjects[subjectName] = [...(result.subjects[subjectName] ?? [])].sort();
-  }
+  const subjects = sortedRecord(
+    Object.keys(result.subjects).map(
+      (subjectName) => [subjectName, [...(result.subjects[subjectName] ?? [])].sort()] as const,
+    ),
+  );
   const actions = Object.keys(spec.actions).sort();
   const environment = spec.environment !== undefined ? Object.keys(spec.environment).sort() : [];
   const invariants = sortedRecord(
-    Object.keys(spec.invariants).map((k) => [k, spec.invariants[k]!.claim]),
+    Object.keys(spec.invariants).map((k) => [k, spec.invariants[k]!.claim] as const),
   );
   const steps = sortedRecord(
-    spec.steps !== undefined ? Object.keys(spec.steps).map((k) => [k, spec.steps![k]!.claim]) : [],
+    spec.steps !== undefined ? Object.keys(spec.steps).map((k) => [k, spec.steps![k]!.claim] as const) : [],
   );
   const reachable = sortedRecord(
-    spec.reachable !== undefined ? Object.keys(spec.reachable).map((k) => [k, spec.reachable![k]!.claim]) : [],
+    spec.reachable !== undefined ? Object.keys(spec.reachable).map((k) => [k, spec.reachable![k]!.claim] as const) : [],
   );
-  const faults: Record<string, Readonly<Record<string, number>>> = {};
-  for (const faultName of Object.keys(spec.faults).sort()) {
-    const report = result.faults[faultName];
-    const brokenSteps: Record<string, number> = {};
-    for (const prop of [...(report?.broken ?? [])].sort()) {
-      const violation = report?.violations[prop];
-      if (violation !== undefined) {
-        brokenSteps[prop] = violation.trace.steps.length;
+  const faults = sortedRecord(
+    Object.keys(spec.faults).map((faultName) => {
+      const report = result.faults[faultName];
+      const brokenEntries: Array<readonly [string, number]> = [];
+      for (const prop of report?.broken ?? []) {
+        const violation = report?.violations[prop];
+        if (violation !== undefined) {
+          brokenEntries.push([prop, violation.trace.steps.length]);
+        }
       }
-    }
-    faults[faultName] = brokenSteps;
-  }
+      return [faultName, sortedRecord(brokenEntries)] as const;
+    }),
+  );
   const summary: LockSummary = {
     verdict: result.verdict,
     subjects,
