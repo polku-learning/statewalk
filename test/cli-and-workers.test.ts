@@ -1105,33 +1105,45 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
     const packZeroMutRes = runCmd(execPath, ['--input-type=module', '-e', zeroMutationScript], consumerDir);
     assert.equal(packZeroMutRes.status, 0, packZeroMutRes.stderr);
 
-    const coarseClockModel = join(consumerDir, 'coarse-clock.model.ts');
-    writeFileSync(
-      coarseClockModel,
-      [
-        'import { model, uses } from "statewalk";',
-        'import * as prodMod from "./prod";',
-        'const prod = uses(prodMod);',
-        'export default model({',
-        '  subjects: { counter: prod },',
-        '  init: [{ n: 0 }],',
-        '  actions: {',
-        '    step: {',
-        '      when: (w) => w.n < 2,',
-        '      next: (w) => { void Math.floor(Date.now() / 60_000); return { n: prod.inc(w.n) }; },',
-        '    },',
-        '  },',
-        '  invariants: { bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
-        '  terminal: (w) => w.n === 2,',
-        '  faults: { jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] } },',
-        '});',
-        '',
-      ].join('\n'),
-      'utf8',
-    );
-    const packClockRes = runCmd(binPath, ['check', coarseClockModel], consumerDir);
-    assert.equal(packClockRes.status, 1, packClockRes.stdout);
-    assert.match(packClockRes.stderr, /\[determinism\]/);
+    const packBypassCases: readonly { readonly name: string; readonly stmt: string }[] = [
+      { name: 'coarse-clock', stmt: 'void Math.floor(Date.now() / 60_000);' },
+      { name: 'date-proto-ctor', stmt: 'void (Date.prototype.constructor as () => string)();' },
+      { name: 'perf-proto-now', stmt: 'void Object.getPrototypeOf(performance).now.call(performance);' },
+      { name: 'crypto-proto-uuid', stmt: 'void Object.getPrototypeOf(crypto).randomUUID.call(crypto);' },
+      { name: 'process-hrtime-bigint', stmt: 'void process.hrtime.bigint();' },
+      { name: 'process-uptime', stmt: 'void process.uptime();' },
+    ];
+    for (const bypass of packBypassCases) {
+      const bypassModel = join(consumerDir, `${bypass.name}.model.ts`);
+      const bypassLock = join(consumerDir, `${bypass.name}.model.lock.json`);
+      writeFileSync(
+        bypassModel,
+        [
+          'import { model, uses } from "statewalk";',
+          'import * as prodMod from "./prod";',
+          'const prod = uses(prodMod);',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          '      when: (w) => w.n < 2,',
+          `      next: (w) => { ${bypass.stmt} return { n: prod.inc(w.n) }; },`,
+          '    },',
+          '  },',
+          '  invariants: { bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: { jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] } },',
+          '});',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const packBypassRes = runCmd(binPath, ['check', '--write', bypassModel], consumerDir);
+      assert.equal(packBypassRes.status, 1, `${bypass.name}: ${packBypassRes.stdout}`);
+      assert.match(packBypassRes.stderr, /\[determinism\]/, `${bypass.name}: ${packBypassRes.stderr}`);
+      assert.equal(existsSync(bypassLock), false, `${bypass.name}: lockfile must not be written`);
+    }
   } finally {
     rmSync(rootTmp, { recursive: true, force: true });
   }
@@ -1234,6 +1246,84 @@ test('Locked globals: core library succeeds with zero mutation while CLI fails c
     const writeLockRes = runCli(['check', '--write'], dir);
     assert.equal(writeLockRes.status, 0, writeLockRes.stderr);
 
+    const descriptorGuardBody = [
+      'const __perfProto = Object.getPrototypeOf(globalThis.performance);',
+      'const __cryptoProto = Object.getPrototypeOf(globalThis.crypto);',
+      'const __origHrtime = process.hrtime;',
+      'const __targets = [',
+      '  [globalThis, "Date"],',
+      '  [Date, "now"],',
+      '  [Date.prototype, "constructor"],',
+      '  [Math, "random"],',
+      '  [globalThis.performance, "now"],',
+      '  [globalThis.performance, "mark"],',
+      '  [globalThis.performance, "measure"],',
+      '  [globalThis.performance, "timeOrigin"],',
+      '  [globalThis.performance, "eventLoopUtilization"],',
+      '  [globalThis.performance, "nodeTiming"],',
+      '  [__perfProto, "now"],',
+      '  [__perfProto, "mark"],',
+      '  [__perfProto, "measure"],',
+      '  [__perfProto, "timeOrigin"],',
+      '  [__perfProto, "eventLoopUtilization"],',
+      '  [__perfProto, "nodeTiming"],',
+      '  [globalThis.crypto, "randomUUID"],',
+      '  [globalThis.crypto, "getRandomValues"],',
+      '  [__cryptoProto, "randomUUID"],',
+      '  [__cryptoProto, "getRandomValues"],',
+      '  [process, "hrtime"],',
+      '  [__origHrtime, "bigint"],',
+      '  [process, "uptime"],',
+      '  [process, "cpuUsage"],',
+      '  [process, "resourceUsage"],',
+      '];',
+      'const __before = __targets.map(([obj, key]) => Object.getOwnPropertyDescriptor(obj, key));',
+      'const __sameDesc = (a, b) => {',
+      '  if (a === undefined || b === undefined) return a === b;',
+      '  return a.configurable === b.configurable && a.enumerable === b.enumerable && a.writable === b.writable && a.value === b.value && a.get === b.get && a.set === b.set;',
+      '};',
+      'process.on("exit", () => {',
+      '  for (let i = 0; i < __targets.length; i += 1) {',
+      '    const [obj, key] = __targets[i];',
+      '    const after = Object.getOwnPropertyDescriptor(obj, key);',
+      '    if (!__sameDesc(__before[i], after)) {',
+      '      process.stderr.write(`PARTIAL_PATCH_LEAK:${key}\\n`);',
+      '      process.exitCode = 99;',
+      '      return;',
+      '    }',
+      '  }',
+      '});',
+    ].join('\n');
+
+    const passRestoreUrl = `data:text/javascript,${encodeURIComponent(descriptorGuardBody)}`;
+    const passRestoreRes = runCmd(execPath, ['--import', passRestoreUrl, CLI_PATH, 'check', modelFile], dir);
+    assert.equal(passRestoreRes.status, 0, passRestoreRes.stderr);
+    assert.doesNotMatch(passRestoreRes.stderr, /PARTIAL_PATCH_LEAK/);
+
+    const failModelFile = join(dir, 'fail-restore.model.ts');
+    writeFileSync(
+      failModelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { when: (w) => w.n < 2, next: (w) => { void performance.timeOrigin; return { n: prod.inc(w.n) }; } } },',
+        '  invariants: { bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: { jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] } },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const failRestoreRes = runCmd(execPath, ['--import', passRestoreUrl, CLI_PATH, 'check', failModelFile], dir);
+    assert.equal(failRestoreRes.status, 1, failRestoreRes.stderr);
+    assert.match(failRestoreRes.stderr, /\[determinism\]/);
+    assert.doesNotMatch(failRestoreRes.stderr, /PARTIAL_PATCH_LEAK/);
+
     const lockSnippets: readonly { readonly name: string; readonly code: string }[] = [
       {
         name: 'locked crypto.randomUUID',
@@ -1246,6 +1336,26 @@ test('Locked globals: core library succeeds with zero mutation while CLI fails c
       {
         name: 'locked globalThis.Date',
         code: 'Object.defineProperty(globalThis, "Date", { value: globalThis.Date, writable: false, configurable: false });',
+      },
+      {
+        name: 'locked Date.prototype.constructor',
+        code: 'Object.defineProperty(Date.prototype, "constructor", { value: Date, writable: false, configurable: false });',
+      },
+      {
+        name: 'locked Performance.prototype.now',
+        code: 'const perfProto = Object.getPrototypeOf(globalThis.performance); Object.defineProperty(perfProto, "now", { value: perfProto.now, writable: false, configurable: false });',
+      },
+      {
+        name: 'locked Performance.prototype.timeOrigin',
+        code: 'const perfProto = Object.getPrototypeOf(globalThis.performance); const origDesc = Object.getOwnPropertyDescriptor(perfProto, "timeOrigin"); Object.defineProperty(perfProto, "timeOrigin", { get: origDesc.get, configurable: false });',
+      },
+      {
+        name: 'locked Crypto.prototype.randomUUID',
+        code: 'const cryptoProto = Object.getPrototypeOf(globalThis.crypto); Object.defineProperty(cryptoProto, "randomUUID", { value: cryptoProto.randomUUID, writable: false, configurable: false });',
+      },
+      {
+        name: 'locked process.hrtime',
+        code: 'Object.defineProperty(process, "hrtime", { value: process.hrtime, writable: false, configurable: false });',
       },
     ];
 
@@ -1273,21 +1383,7 @@ test('Locked globals: core library succeeds with zero mutation while CLI fails c
       const libRes = runCmd(execPath, ['--input-type=module', '-e', libScript], dir);
       assert.equal(libRes.status, 0, `${item.name} core library failed: ${libRes.stderr}`);
 
-      const rollbackGuard = [
-        item.code,
-        'const __origDate = globalThis.Date;',
-        'const __origDateNow = Date.now;',
-        'const __origMathRandom = Math.random;',
-        'const __origPerfNow = performance.now;',
-        'const __origRandomUUID = crypto.randomUUID;',
-        'const __origGetRandomValues = crypto.getRandomValues;',
-        'process.on("exit", () => {',
-        '  if (globalThis.Date !== __origDate || Date.now !== __origDateNow || Math.random !== __origMathRandom || performance.now !== __origPerfNow || crypto.randomUUID !== __origRandomUUID || crypto.getRandomValues !== __origGetRandomValues) {',
-        '    process.stderr.write("PARTIAL_PATCH_LEAK\\n");',
-        '    process.exitCode = 99;',
-        '  }',
-        '});',
-      ].join('\n');
+      const rollbackGuard = [item.code, descriptorGuardBody].join('\n');
       const preloadUrl = `data:text/javascript,${encodeURIComponent(rollbackGuard)}`;
       const cliRes = runCmd(execPath, ['--import', preloadUrl, CLI_PATH, 'check', modelFile], dir);
       assert.equal(cliRes.status, 1, `${item.name} CLI must fail closed with exit code 1, got ${cliRes.status}`);
@@ -1310,15 +1406,32 @@ test('CLI statewalk check rejects ambient clock and RNG calls including coarse c
       { name: 'new-date', stmt: 'void new Date().getTime();' },
       { name: 'date-call-number', stmt: 'void (Date as unknown as (v: number) => string)(0);' },
       { name: 'date-call-string', stmt: 'void (Date as unknown as (v: string) => string)("2025-01-01");' },
+      { name: 'date-proto-ctor', stmt: 'void (Date.prototype.constructor as () => string)();' },
+      { name: 'new-date-proto-ctor', stmt: 'void new (Date.prototype.constructor as DateConstructor)().getTime();' },
+      { name: 'new-date-instance-ctor', stmt: 'void new (new Date(0).constructor as DateConstructor)().getTime();' },
       { name: 'coarse-clock', stmt: 'void Math.floor(Date.now() / 60_000);' },
       { name: 'math-random', stmt: 'void Math.random();' },
       { name: 'crypto-uuid', stmt: 'void crypto.randomUUID();' },
       { name: 'crypto-random-values', stmt: 'void crypto.getRandomValues(new Uint8Array(4));' },
+      { name: 'crypto-proto-uuid', stmt: 'void Object.getPrototypeOf(crypto).randomUUID.call(crypto);' },
+      { name: 'crypto-proto-random-values', stmt: 'void Object.getPrototypeOf(crypto).getRandomValues.call(crypto, new Uint8Array(4));' },
       { name: 'perf-now', stmt: 'void performance.now();' },
+      { name: 'perf-proto-now', stmt: 'void Object.getPrototypeOf(performance).now.call(performance);' },
+      { name: 'perf-mark', stmt: 'void performance.mark("m");' },
+      { name: 'perf-measure', stmt: 'void performance.measure("m");' },
+      { name: 'perf-time-origin', stmt: 'void performance.timeOrigin;' },
+      { name: 'perf-elu', stmt: 'void (performance as unknown as { eventLoopUtilization: () => unknown }).eventLoopUtilization();' },
+      { name: 'perf-node-timing', stmt: 'void (performance as unknown as { nodeTiming: unknown }).nodeTiming;' },
+      { name: 'process-hrtime', stmt: 'void process.hrtime();' },
+      { name: 'process-hrtime-bigint', stmt: 'void process.hrtime.bigint();' },
+      { name: 'process-uptime', stmt: 'void process.uptime();' },
+      { name: 'process-cpu-usage', stmt: 'void process.cpuUsage();' },
+      { name: 'process-resource-usage', stmt: 'void process.resourceUsage();' },
     ];
 
     for (const c of cases) {
       const modelFile = join(dir, `${c.name}.model.ts`);
+      const lockFile = join(dir, `${c.name}.model.lock.json`);
       writeFileSync(
         modelFile,
         [
@@ -1342,9 +1455,10 @@ test('CLI statewalk check rejects ambient clock and RNG calls including coarse c
         ].join('\n'),
         'utf8',
       );
-      const res = runCli(['check', modelFile], dir);
+      const res = runCli(['check', '--write', modelFile], dir);
       assert.equal(res.status, 1, `${c.name}: expected exit 1, got ${res.status}`);
       assert.match(res.stderr, /\[determinism\]/, `${c.name}: expected [determinism] in stderr`);
+      assert.equal(existsSync(lockFile), false, `${c.name}: lockfile must not be written`);
     }
 
     const fixedDateModel = join(dir, 'fixed-date.model.ts');
@@ -1360,7 +1474,7 @@ test('CLI statewalk check rejects ambient clock and RNG calls including coarse c
         '  actions: {',
         '    step: {',
         '      when: (w) => w.n < 2,',
-        '      next: (w) => ({ n: prod.inc(w.n), iso: new Date(0).toISOString() }),',
+        '      next: (w) => ({ n: prod.inc(w.n), iso: new (new Date(0).constructor as DateConstructor)(0).toISOString() }),',
         '    },',
         '  },',
         '  invariants: { bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
