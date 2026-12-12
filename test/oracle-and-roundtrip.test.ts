@@ -697,4 +697,117 @@ test('Canonical key equivalence across -0, __proto__, empty objects, nested arra
   assert.equal(Object.prototype.hasOwnProperty.call(rep.finalState, '__proto__'), true);
 });
 
+test('check() invalid_model parity: replay() returns status "error" on invalid models rather than "ok" or "violated"', () => {
+  type InvalidCase = {
+    readonly name: string;
+    readonly build: () => Model<S>;
+    readonly traces: readonly Trace<S>[];
+  };
+
+  const invalidCases: readonly InvalidCase[] = [
+    {
+      name: 'terminal state with outgoing non-self-loop transition',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            step: {
+              when: (w) => w.s < 2,
+              next: (w) => ({ s: sub.inc(w.s) }),
+            },
+          },
+          invariants: { le2: { claim: 's <= 2', holds: (w) => w.s <= 2 } },
+          terminal: (w) => w.s === 1,
+          faults: {},
+        });
+      },
+      traces: [
+        { init: { s: 0 }, steps: [{ kind: 'action', action: 'step' }] },
+        {
+          init: { s: 0 },
+          steps: [
+            { kind: 'action', action: 'step' },
+            { kind: 'action', action: 'step' },
+          ],
+        },
+      ],
+    },
+    {
+      name: 'terminal state with outgoing transition discovered during reachable BFS',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            step: {
+              when: (w) => w.s < 3,
+              next: (w) => ({ s: sub.inc(w.s) }),
+            },
+          },
+          invariants: { le3: { claim: 's <= 3', holds: (w) => w.s <= 3 } },
+          reachable: { goal3: { claim: 'can reach 3', goal: (w) => w.s === 3 } },
+          terminal: (w) => w.s === 1,
+          faults: {},
+        });
+      },
+      traces: [{ init: { s: 0 }, steps: [] }],
+    },
+    {
+      name: 'post-step runtime throw after earlier invariant violation',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            step: {
+              when: (w) => w.s < 2,
+              next: (w) => {
+                if (w.s === 1) throw new Error('post-step throw');
+                return { s: sub.inc(w.s) };
+              },
+            },
+          },
+          invariants: { zeroOnly: { claim: 's === 0', holds: (w) => w.s === 0 } },
+          faults: {},
+        });
+      },
+      traces: [{ init: { s: 0 }, steps: [{ kind: 'action', action: 'step' }] }],
+    },
+    {
+      name: 'maxStates limit exceeded with satisfied reachable goal at final state',
+      build: () => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          maxStates: 1,
+          actions: {
+            step: {
+              when: (w) => w.s < 2,
+              next: (w) => ({ s: sub.inc(w.s) }),
+            },
+          },
+          invariants: { le2: { claim: 's <= 2', holds: (w) => w.s <= 2 } },
+          reachable: { atZero: { claim: 'can reach 0', goal: (w) => w.s === 0 } },
+          faults: {},
+        });
+      },
+      traces: [{ init: { s: 0 }, steps: [] }],
+    },
+  ];
+
+  for (const tc of invalidCases) {
+    const checkRes = check(tc.build());
+    assert.equal(checkRes.verdict, 'invalid_model', `${tc.name}: expected check() invalid_model, got ${checkRes.verdict}`);
+    for (const trace of tc.traces) {
+      const replayRes = replay(tc.build(), trace);
+      assert.equal(replayRes.status, 'error', `${tc.name}: expected replay() error, got ${JSON.stringify(replayRes)}`);
+    }
+  }
+});
+
 

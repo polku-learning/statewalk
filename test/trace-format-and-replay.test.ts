@@ -639,7 +639,6 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
         '  },',
         '  invariants: { ok: { claim: "ok", holds: () => true } },',
         '  steps: { noDrop: { claim: "dropA forbidden", holds: (_p, s) => s.action !== "dropA" } },',
-        '  terminal: (w) => w.a === 1,',
         '  faults: {},',
         '});',
         '',
@@ -955,4 +954,162 @@ test('CLI formatTrace skips reachability BFS while preserving post-step terminal
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('replay() rejects non-array trace.steps, enforces terminal soundness, preserves post-step errors after violations, and enforces maxStates even when reachable goal holds', () => {
+  const prod = uses(counterProd);
+  const baseModel = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: {},
+  });
+
+  for (const badSteps of [{}, 42, '']) {
+    const res = replay(baseModel, { init: { n: 0 }, steps: badSteps } as unknown as Parameters<typeof replay<{ readonly n: number }>>[1]);
+    assert.equal(res.status, 'error');
+    assert.deepEqual(res.states, []);
+    assert.deepEqual(res.violated, []);
+    assert.equal(res.error, 'trace.steps must be an array');
+    assert.equal(res.failedStep, undefined);
+  }
+
+  const badTerminalModel = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 1,
+    faults: {
+      extraStep: {
+        swap: { 'counter.inc': (n: number) => n + 1 },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const stopAtTerminal = replay(badTerminalModel, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(stopAtTerminal.status, 'error');
+  assert.equal(stopAtTerminal.failedStep, undefined);
+  assert.match(stopAtTerminal.error, /Terminal state has outgoing non-self-loop transitions/);
+
+  const stepOutOfTerminal = replay(badTerminalModel, {
+    init: { n: 0 },
+    steps: [
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+    ],
+  });
+  assert.equal(stepOutOfTerminal.status, 'error');
+  assert.equal(stepOutOfTerminal.failedStep, 1);
+  assert.match(stepOutOfTerminal.error, /Terminal state has outgoing non-self-loop transitions/);
+
+  const faultTerminalModel = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: {
+      overshoot: {
+        swap: { 'counter.inc': (n: number) => n + 2 },
+        breaks: ['bounded'],
+      },
+    },
+  });
+  const faultTerminalStepModel = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 3,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: {
+      keepGoing: {
+        swap: { 'counter.inc': (n: number) => n + 1 },
+        breaks: ['bounded'],
+      },
+    },
+  });
+  const faultRes = replay(faultTerminalStepModel, {
+    init: { n: 0 },
+    fault: 'keepGoing',
+    steps: [
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+    ],
+  });
+  assert.equal(faultRes.status, 'violated');
+  assert.ok(faultRes.violated.includes('bounded'));
+  assert.equal(replay(faultTerminalModel, { init: { n: 0 }, fault: 'overshoot', steps: [{ kind: 'action', action: 'step' }] }).status, 'ok');
+
+  const postStepCrashModel = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => {
+          if (w.n === 1) throw new Error('post-step crash at n=1');
+          return { n: prod.inc(w.n) };
+        },
+      },
+    },
+    invariants: { stayZero: { claim: 'n === 0', holds: (w) => w.n === 0 } },
+    faults: {},
+  });
+  const postCrashRes = replay(postStepCrashModel, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(postCrashRes.status, 'error');
+  assert.equal(postCrashRes.failedStep, undefined);
+  assert.match(postCrashRes.error, /post-step crash at n=1/);
+  assert.deepEqual(postCrashRes.violated, ['stayZero']);
+
+  const maxStatesGoalModel = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    maxStates: 1,
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    reachable: { atZero: { claim: 'can reach 0', goal: (w) => w.n === 0 } },
+    faults: {},
+  });
+  const maxStatesRes = replay(maxStatesGoalModel, {
+    init: { n: 0 },
+    steps: [],
+  });
+  assert.equal(maxStatesRes.status, 'error');
+  assert.equal(maxStatesRes.failedStep, undefined);
+  assert.match(maxStatesRes.error, /maxStates \(1\)/);
 });
