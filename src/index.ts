@@ -62,10 +62,16 @@ export type ActionSpec<W, P = unknown> = {
 
 type ResolveActionParam<P> = [unknown] extends [P] ? undefined : P;
 
+type ActionKeyShape<W> = {
+  readonly params?: (w: NoInfer<W>) => readonly unknown[];
+  readonly when?: (w: NoInfer<W>, p: never) => boolean;
+  readonly next: (w: NoInfer<W>, p: never) => NoInfer<W>;
+};
+
 type TypedActionSpec<W, P, IsWide extends boolean = false> = {
-  readonly params?: (w: W) => readonly P[];
-  readonly when?: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => boolean;
-  readonly next: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => W;
+  readonly params?: (w: NoInfer<W>) => readonly P[];
+  readonly when?: (w: NoInfer<W>, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => boolean;
+  readonly next: (w: NoInfer<W>, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => NoInfer<W>;
 };
 
 export type InvariantSpec<W> = {
@@ -115,27 +121,27 @@ type TypedModelSpec<
 > = {
   readonly subjects: S;
   readonly init: readonly W[];
-  readonly actions: Readonly<Record<ActionKey, { readonly next: (...args: readonly never[]) => W }>> & {
+  readonly actions: Readonly<Record<ActionKey, ActionKeyShape<W>>> & {
     readonly [K in keyof A]: TypedActionSpec<W, A[K], string extends keyof A ? true : false>;
   };
-  readonly environment?: Readonly<Record<EnvKey, { readonly next: (...args: readonly never[]) => W }>> & {
+  readonly environment?: Readonly<Record<EnvKey, ActionKeyShape<W>>> & {
     readonly [K in keyof E]: TypedActionSpec<W, E[K], string extends keyof E ? true : false>;
   };
-  readonly invariants: Readonly<Record<InvKey, InvariantSpec<W>>>;
+  readonly invariants: Readonly<Record<InvKey, InvariantSpec<NoInfer<W>>>>;
   readonly steps?: string extends NoInfer<ActionKey>
-    ? Readonly<Record<string, StepInvariantSpec<W>>>
-    : Readonly<Record<StepKey, StepInvariantSpec<W, NoInfer<ActionKey>, NoInfer<EnvKey>>>>;
+    ? Readonly<Record<string, StepInvariantSpec<NoInfer<W>>>>
+    : Readonly<Record<StepKey, StepInvariantSpec<NoInfer<W>, NoInfer<ActionKey>, NoInfer<EnvKey>>>>;
   readonly reachable?: string extends NoInfer<ActionKey>
-    ? Readonly<Record<string, ReachableSpec<W>>>
-    : Readonly<Record<ReachKey, ReachableSpec<W>>>;
+    ? Readonly<Record<string, ReachableSpec<NoInfer<W>>>>
+    : Readonly<Record<ReachKey, ReachableSpec<NoInfer<W>>>>;
   readonly faults: Readonly<
     Record<
       string,
       FaultSpec<SubjectSwaps<NoInfer<S>>, NoInfer<InvKey | StepKey | ReachKey> | 'deadlock'>
     >
   >;
-  readonly bound?: (w: W) => boolean;
-  readonly terminal?: (w: W) => boolean;
+  readonly bound?: (w: NoInfer<W>) => boolean;
+  readonly terminal?: (w: NoInfer<W>) => boolean;
   readonly maxStates?: number;
 };
 
