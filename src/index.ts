@@ -658,21 +658,42 @@ function resolveSubjects(subjects: Readonly<Record<string, Record<string, unknow
   return { map, errors };
 }
 
+type ResolvedSwapTarget = {
+  readonly swapKey: string;
+  readonly handle: UsesHandle;
+  readonly fnName: string;
+};
+
 function resolveSwapTarget(
   faultName: string,
   swapKey: string,
   subjectsMap: ReadonlyMap<string, UsesHandle>,
   baselineCalls?: ReadonlyMap<UsesHandle, ReadonlySet<string>>,
 ): { readonly handle: UsesHandle; readonly fnName: string } | { readonly error: string } {
-  const dotIdx = swapKey.indexOf('.');
+  let dotIdx = swapKey.lastIndexOf('.');
   if (dotIdx <= 0 || dotIdx === swapKey.length - 1) {
     return { error: `Fault "${faultName}" swap key "${swapKey}" must be qualified as "<subject>.<fn>"` };
   }
-  const subjectName = swapKey.slice(0, dotIdx);
-  const fnName = swapKey.slice(dotIdx + 1);
-  const handle = subjectsMap.get(subjectName);
-  if (handle === undefined) {
-    return { error: `Fault "${faultName}" references unknown subject "${subjectName}"` };
+  let subjectName: string | undefined = undefined;
+  let fnName: string | undefined = undefined;
+  let handle: UsesHandle | undefined = undefined;
+  let fallbackSubject = swapKey.slice(0, dotIdx);
+
+  while (dotIdx > 0) {
+    const candidateSubject = swapKey.slice(0, dotIdx);
+    fallbackSubject = candidateSubject;
+    const candidateHandle = subjectsMap.get(candidateSubject);
+    if (candidateHandle !== undefined) {
+      subjectName = candidateSubject;
+      fnName = swapKey.slice(dotIdx + 1);
+      handle = candidateHandle;
+      break;
+    }
+    dotIdx = swapKey.lastIndexOf('.', dotIdx - 1);
+  }
+
+  if (handle === undefined || subjectName === undefined || fnName === undefined) {
+    return { error: `Fault "${faultName}" references unknown subject "${fallbackSubject}"` };
   }
   if (baselineCalls !== undefined) {
     if (!baselineCalls.get(handle)?.has(fnName)) {
@@ -682,6 +703,45 @@ function resolveSwapTarget(
     return { error: `Fault "${faultName}" swap key "${swapKey}" is not a function on subject "${subjectName}"` };
   }
   return { handle, fnName };
+}
+
+function resolveFaultSwaps(
+  faultName: string,
+  swap: Readonly<Record<string, unknown>>,
+  subjectsMap: ReadonlyMap<string, UsesHandle>,
+  baselineCalls?: ReadonlyMap<UsesHandle, ReadonlySet<string>>,
+): {
+  readonly overridesByHandle: Map<UsesHandle, Map<string, SwapFn>>;
+  readonly targets: readonly ResolvedSwapTarget[];
+  readonly errors: readonly string[];
+} {
+  const overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
+  const targets: ResolvedSwapTarget[] = [];
+  const errors: string[] = [];
+  for (const swapKey of Object.keys(swap)) {
+    const resolved = resolveSwapTarget(faultName, swapKey, subjectsMap, baselineCalls);
+    if ('error' in resolved) {
+      errors.push(resolved.error);
+      continue;
+    }
+    const swapFn = swap[swapKey];
+    if (typeof swapFn !== 'function') {
+      errors.push(`Fault "${faultName}" swap key "${swapKey}" must be a function`);
+      continue;
+    }
+    let map = overridesByHandle.get(resolved.handle);
+    if (map === undefined) {
+      map = new Map<string, SwapFn>();
+      overridesByHandle.set(resolved.handle, map);
+    }
+    if (map.has(resolved.fnName)) {
+      errors.push(`Fault "${faultName}" has conflicting swap overrides for "${swapKey}"`);
+      continue;
+    }
+    map.set(resolved.fnName, swapFn as SwapFn);
+    targets.push({ swapKey, handle: resolved.handle, fnName: resolved.fnName });
+  }
+  return { overridesByHandle, targets, errors };
 }
 
 function withSubjectScopes<T>(scopes: ReadonlyMap<UsesHandle, HandleScope>, fn: () => T): T {
@@ -1382,45 +1442,49 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         continue;
       }
 
-      let swapValid = true;
-      const overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
-      for (const swapKey of swapKeys) {
-        const swapFn = faultSpec.swap[swapKey]!;
-        const resolved = resolveSwapTarget(faultName, swapKey, subjectsMap, baselineCalls);
-        if ('error' in resolved) {
-          swapValid = false;
-          failures.push({ kind: 'fault', message: resolved.error });
-        } else {
-          let map = overridesByHandle.get(resolved.handle);
-          if (map === undefined) {
-            map = new Map<string, SwapFn>();
-            overridesByHandle.set(resolved.handle, map);
-          }
-          map.set(resolved.fnName, swapFn as SwapFn);
+      const resolvedSwaps = resolveFaultSwaps(faultName, faultSpec.swap, subjectsMap, baselineCalls);
+      if (resolvedSwaps.errors.length > 0) {
+        for (const err of resolvedSwaps.errors) {
+          failures.push({ kind: 'fault', message: err });
         }
-      }
-
-      if (!swapValid) {
         faultReports[faultName] = { broken: [], violations: {} };
         continue;
       }
 
+      const faultCalls = new Map<UsesHandle, Set<string>>();
       const faultScopes = new Map<UsesHandle, HandleScope>();
       for (const handle of subjectsMap.values()) {
-        faultScopes.set(handle, { called: null, overrides: overridesByHandle.get(handle) ?? null });
+        if (!faultCalls.has(handle)) {
+          const called = new Set<string>();
+          faultCalls.set(handle, called);
+          faultScopes.set(handle, { called, overrides: resolvedSwaps.overridesByHandle.get(handle) ?? null });
+        }
       }
 
+      const uniqueBreaks = Array.from(new Set(faultSpec.breaks));
       const stopWhenBroken = new Set<string>();
-      for (const expectedProp of faultSpec.breaks) {
+      for (const expectedProp of uniqueBreaks) {
         if (declaredProps.has(expectedProp) || expectedProp === 'deadlock') {
           stopWhenBroken.add(expectedProp);
         }
       }
 
       const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken, false));
+      let faultHardFailed = false;
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
+          faultHardFailed = true;
           failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
+        }
+      }
+      if (!faultHardFailed) {
+        for (const target of resolvedSwaps.targets) {
+          if (!faultCalls.get(target.handle)?.has(target.fnName)) {
+            failures.push({
+              kind: 'fault',
+              message: `Fault "${faultName}" swap key "${target.swapKey}" was never invoked during fault exploration`,
+            });
+          }
         }
       }
       const broken: string[] = [];
@@ -1428,7 +1492,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       for (const [propName, viol] of faultOutcome.violations.entries()) faultViolations[propName] = viol;
       const actualBroken = Array.from(faultOutcome.violations.keys()).sort();
       const actualSummary = actualBroken.length > 0 ? actualBroken.join(', ') : 'none';
-      for (const expectedProp of faultSpec.breaks) {
+      for (const expectedProp of uniqueBreaks) {
         if (!declaredProps.has(expectedProp) && expectedProp !== 'deadlock') {
           failures.push({ kind: 'fault', message: `Fault "${faultName}" references unknown property "${expectedProp}" in breaks` });
         } else if (faultOutcome.violations.has(expectedProp)) {
@@ -1556,7 +1620,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
     return { status: 'error', finalState: trace.init, states: [], violated: [], error: subjectErrors[0]! };
   }
 
-  const overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
+  let overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
   if (trace.fault !== undefined) {
     const faultSpec =
       typeof trace.fault === 'string' && Object.hasOwn(spec.faults, trace.fault)
@@ -1565,19 +1629,11 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
     if (faultSpec === undefined) {
       return { status: 'error', finalState: trace.init, states: [], violated: [], error: `Unknown fault "${String(trace.fault)}"` };
     }
-    for (const swapKey of Object.keys(faultSpec.swap)) {
-      const swapFn = faultSpec.swap[swapKey]!;
-      const resolved = resolveSwapTarget(trace.fault, swapKey, subjectsMap);
-      if ('error' in resolved) {
-        return { status: 'error', finalState: trace.init, states: [], violated: [], error: resolved.error };
-      }
-      let map = overridesByHandle.get(resolved.handle);
-      if (map === undefined) {
-        map = new Map<string, SwapFn>();
-        overridesByHandle.set(resolved.handle, map);
-      }
-      map.set(resolved.fnName, swapFn as SwapFn);
+    const resolvedSwaps = resolveFaultSwaps(trace.fault, faultSpec.swap, subjectsMap);
+    if (resolvedSwaps.errors.length > 0) {
+      return { status: 'error', finalState: trace.init, states: [], violated: [], error: resolvedSwaps.errors[0]! };
     }
+    overridesByHandle = resolvedSwaps.overridesByHandle;
   }
 
   const replayScopes = new Map<UsesHandle, HandleScope>();

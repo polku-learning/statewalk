@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { check, model } from '../dist/index.js';
-import type { ActionSpec, JsonValue, ModelSpec } from '../dist/index.js';
+import { check, model, uses } from '../dist/index.js';
+import type { ActionSpec, FaultSpec, JsonValue, ModelSpec } from '../dist/index.js';
+import * as counterProd from './fixtures/counter-prod.ts';
 import {
   buildConfigSecretCacheSpec,
   buildCoverageGrantSpec,
@@ -353,6 +354,105 @@ const CORRUPTIONS: readonly Corruption[] = [
     },
     expectedVerdicts: ['invalid_model'],
   },
+  {
+    name: 'undefined fault swap',
+    apply: (t) => {
+      const base = t.buildClean();
+      const aux = uses(counterProd);
+      const firstFaultKey = Object.keys(base.faults)[0]!;
+      const firstFault = base.faults[firstFaultKey]!;
+      return {
+        ...base,
+        subjects: { ...base.subjects, aux },
+        init: base.init.map((w) => ({ ...w, auxPhase: 0 })),
+        actions: {
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, auxPhase: prev['auxPhase']! })),
+          auxStep: {
+            when: (w) => !(base.terminal?.(w) ?? false) && w['auxPhase'] === 0,
+            next: (w) => ({ ...w, auxPhase: aux.inc(0) }),
+          },
+        },
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, auxPhase: prev['auxPhase']! })) }
+          : {}),
+        faults: {
+          ...base.faults,
+          [firstFaultKey]: {
+            ...firstFault,
+            swap: {
+              ...firstFault.swap,
+              'aux.inc': undefined,
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'non-function fault swap',
+    apply: (t) => {
+      const base = t.buildClean();
+      const firstFaultKey = Object.keys(base.faults)[0]!;
+      const firstFault = base.faults[firstFaultKey]!;
+      const firstSwapKey = Object.keys(firstFault.swap)[0]!;
+      const badSwap = {
+        ...firstFault.swap,
+        [firstSwapKey]: 123,
+      } as unknown as FaultSpec['swap'];
+      return {
+        ...base,
+        faults: {
+          ...base.faults,
+          [firstFaultKey]: {
+            ...firstFault,
+            swap: badSwap,
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'uncalled fault swap',
+    apply: (t) => {
+      const base = t.buildClean();
+      const aux = uses(counterProd);
+      const firstFaultKey = Object.keys(base.faults)[0]!;
+      const firstFault = base.faults[firstFaultKey]!;
+      return {
+        ...base,
+        subjects: { ...base.subjects, aux },
+        init: base.init.map((w) => ({ ...w, auxPhase: 0 })),
+        actions: {
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, auxPhase: prev['auxPhase']! })),
+          auxStep1: {
+            when: (w) => !(base.terminal?.(w) ?? false) && w['auxPhase'] === 0,
+            next: (w) => ({ ...w, auxPhase: aux.inc(0) }),
+          },
+          auxStep2: {
+            when: (w) => !(base.terminal?.(w) ?? false) && w['auxPhase'] === 1,
+            next: (w) => ({ ...w, auxPhase: aux.add(1, 1) }),
+          },
+        },
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, auxPhase: prev['auxPhase']! })) }
+          : {}),
+        faults: {
+          ...base.faults,
+          [firstFaultKey]: {
+            ...firstFault,
+            swap: {
+              ...firstFault.swap,
+              'aux.inc': () => 0,
+              'aux.add': () => 99,
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
 ];
 
 test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 4 reference models', () => {
@@ -418,6 +518,26 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         assert.ok(
           mutated.failures.some((f) => f.kind === 'soundness'),
           `${target.name} + "${corruption.name}": must trigger soundness failure`,
+        );
+      }
+      if (
+        corruption.name === 'undefined fault swap' ||
+        corruption.name === 'non-function fault swap'
+      ) {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'fault' && f.message.includes('must be a function')),
+          `${target.name} + "${corruption.name}": must trigger fault failure for non-function swap`,
+        );
+        assert.equal(
+          mutated.failures.some((f) => f.kind === 'soundness'),
+          false,
+          `${target.name} + "${corruption.name}": must not crash with soundness failure`,
+        );
+      }
+      if (corruption.name === 'uncalled fault swap') {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'fault' && f.message.includes('never invoked during fault exploration')),
+          `${target.name} + "${corruption.name}": must trigger fault failure for uncalled swap`,
         );
       }
     }
