@@ -26,6 +26,11 @@ const TSC_PATH = resolve(REPO_ROOT, 'node_modules/typescript/bin/tsc');
 const DIST_INDEX_URL = new URL('../dist/index.js', import.meta.url).href;
 const SOURCE_EXTENSIONS = new Set(['.ts', '.js', '.mts', '.mjs', '.cts', '.cjs']);
 const SUPPRESSION_DIRECTIVE = /@ts-ignore|@ts-expect-error|eslint-disable|oxlint-disable/;
+const FORBIDDEN_POSITIONING_PATTERNS: readonly { readonly label: string; readonly pattern: RegExp }[] = [
+  { label: 'verified_within_bound', pattern: /\bverified_within_bound\b/gi },
+  { label: 'verified', pattern: /\bverified\b/gi },
+  { label: 'fault verification', pattern: /\bfault verification\b/gi },
+];
 const NODE_BUILTINS = new Set(builtinModules.map((mod) => (mod.startsWith('node:') ? mod.slice(5) : mod)));
 
 function collectSourceFiles(rootDir: string): string[] {
@@ -102,6 +107,21 @@ function findHygieneViolations(filePath: string, content: string): string[] {
   };
   visit(sourceFile);
 
+  return violations;
+}
+
+function findPositioningViolations(filePath: string, content: string): string[] {
+  const violations: string[] = [];
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineText = lines[i]!;
+    for (const { label, pattern } of FORBIDDEN_POSITIONING_PATTERNS) {
+      pattern.lastIndex = 0;
+      if (pattern.test(lineText)) {
+        violations.push(`${filePath}:${i + 1}: forbidden positioning string (${label})`);
+      }
+    }
+  }
   return violations;
 }
 
@@ -270,6 +290,18 @@ test('Static Workers-safety and AST hygiene checks on src/, test/, dist/index.js
 
   const srcCli = readFileSync(resolve(REPO_ROOT, 'src/cli.ts'), 'utf8');
   assert.equal(srcCli.includes('localeCompare'), false, 'src/cli.ts must not use localeCompare');
+
+  const positioningTargets = [
+    ...collectSourceFiles(resolve(REPO_ROOT, 'src')),
+    resolve(REPO_ROOT, 'dist/index.d.ts'),
+    resolve(REPO_ROOT, 'dist/index.js'),
+    resolve(REPO_ROOT, 'README.md'),
+  ];
+  const positioningViolations: string[] = [];
+  for (const filePath of positioningTargets) {
+    positioningViolations.push(...findPositioningViolations(filePath, readFileSync(filePath, 'utf8')));
+  }
+  assert.deepEqual(positioningViolations, []);
 });
 
 test('AST hygiene checker rejects comments, suppressions, and as any while allowing shebangs and string literals', () => {
@@ -635,7 +667,7 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
     assert.equal(initialLockText.endsWith('\n'), true);
     const lockObj = JSON.parse(initialLockText) as Record<string, unknown>;
     assert.deepEqual(Object.keys(lockObj), ['verdict', 'subjects', 'actions', 'environment', 'invariants', 'faults']);
-    assert.equal(lockObj['verdict'], 'verified');
+    assert.equal(lockObj['verdict'], 'holds');
     assert.deepEqual(lockObj['subjects'], { counter: ['inc'] });
     assert.deepEqual(lockObj['actions'], ['step']);
     assert.deepEqual(lockObj['environment'], []);
@@ -919,6 +951,14 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
     };
     assert.equal(installedPkg.repository?.url, 'git+https://github.com/polku-learning/statewalk.git');
 
+    const installedRoot = join(consumerDir, 'node_modules', 'statewalk');
+    const packedPositioningViolations: string[] = [];
+    for (const relPath of ['dist/index.d.ts', 'dist/index.js', 'dist/cli.js', 'README.md']) {
+      const fullPath = join(installedRoot, relPath);
+      packedPositioningViolations.push(...findPositioningViolations(relPath, readFileSync(fullPath, 'utf8')));
+    }
+    assert.deepEqual(packedPositioningViolations, []);
+
     const prodFile = join(consumerDir, 'prod.ts');
     writeFileSync(
       prodFile,
@@ -1097,7 +1137,7 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
       '  faults: { jump: { swap: { "counter.inc": (n) => n + 5 }, breaks: ["bounded"] } },',
       '});',
       'const res = check(m);',
-      'assert.equal(res.verdict, "verified");',
+      'assert.equal(res.verdict, "holds");',
       'const rep = replay(m, res.faults["jump"].violations["bounded"].trace);',
       'assert.equal(rep.status, "violated");',
       'assert.ok(observed > 0);',
@@ -1193,7 +1233,7 @@ test('Core library check() and replay() leave all six globalThis descriptors unt
       '  faults: { jump: { swap: { "counter.inc": (n) => n + 5 }, breaks: ["bounded"] } },',
       '});',
       'const res = check(m);',
-      'assert.equal(res.verdict, "verified");',
+      'assert.equal(res.verdict, "holds");',
       'assertSame();',
       'const rep = replay(m, res.faults["jump"].violations["bounded"].trace);',
       'assert.equal(rep.status, "violated");',
@@ -1266,7 +1306,7 @@ test('Locked globals: core library succeeds with zero mutation while CLI fails c
         '  faults: { jump: { swap: { "counter.inc": (n) => n + 5 }, breaks: ["bounded"] } },',
         '});',
         'const res = check(m);',
-        'assert.equal(res.verdict, "verified");',
+        'assert.equal(res.verdict, "holds");',
         'const rep = replay(m, res.faults["jump"].violations["bounded"].trace);',
         'assert.equal(rep.status, "violated");',
       ].join('\n');
@@ -1378,7 +1418,7 @@ test('CLI statewalk check rejects ambient clock and RNG calls including coarse c
   }
 });
 
-test('CLI lockfile detects verified to verified_within_bound degradation and sorts mixed-case keys identically across locales', () => {
+test('CLI lockfile detects holds to holds_within_bound degradation and sorts mixed-case keys identically across locales', () => {
   const dir = mkdtempSync(join(tmpdir(), 'statewalk-verdict-locale-'));
   try {
     const prodFile = join(dir, 'prod.ts');
@@ -1432,12 +1472,12 @@ test('CLI lockfile detects verified to verified_within_bound degradation and sor
     const lockC = readFileSync(lockFile, 'utf8');
 
     assert.equal(lockEn, lockC);
-    const parsedVerified = JSON.parse(lockEn) as {
+    const parsedHolds = JSON.parse(lockEn) as {
       readonly verdict?: unknown;
       readonly invariants: Record<string, string>;
     };
-    assert.equal(parsedVerified.verdict, 'verified');
-    assert.deepEqual(Object.keys(parsedVerified.invariants), ['B_inv', 'a_inv']);
+    assert.equal(parsedHolds.verdict, 'holds');
+    assert.deepEqual(Object.keys(parsedHolds.invariants), ['B_inv', 'a_inv']);
 
     writeFileSync(modelFile, modelSource(2), 'utf8');
     const degradedCheck = runCli(['check'], dir);
@@ -1448,7 +1488,7 @@ test('CLI lockfile detects verified to verified_within_bound degradation and sor
     const parsedBounded = JSON.parse(readFileSync(lockFile, 'utf8')) as {
       readonly verdict?: unknown;
     };
-    assert.equal(parsedBounded.verdict, 'verified_within_bound');
+    assert.equal(parsedBounded.verdict, 'holds_within_bound');
     assert.equal(runCli(['check'], dir).status, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1517,7 +1557,7 @@ test('CLI lockfile always emits environment and records deterministic shortest c
       readonly environment: readonly string[];
       readonly faults: Record<string, Record<string, number>>;
     };
-    assert.equal(twoStepLock.verdict, 'verified');
+    assert.equal(twoStepLock.verdict, 'holds');
     assert.deepEqual(twoStepLock.environment, []);
     assert.deepEqual(twoStepLock.faults, { overshoot: { safe: 2 } });
 

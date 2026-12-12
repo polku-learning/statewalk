@@ -364,7 +364,7 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
   const origGetRandomValues = crypto.getRandomValues;
   for (const target of REFERENCE_TARGETS) {
     const clean = check(model(target.buildClean()));
-    assert.equal(clean.verdict, 'verified', `${target.name} clean baseline must verify`);
+    assert.equal(clean.verdict, 'holds', `${target.name} clean baseline must hold`);
     assert.equal(globalThis.Date, origDate);
     assert.equal(Date.now, origDateNow);
     assert.equal(Math.random, origMathRandom);

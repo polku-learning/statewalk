@@ -204,7 +204,7 @@ test('Fenced TypeScript and lockfile examples in packed README.md typecheck, exe
         readonly verdict?: unknown;
         readonly replay?: unknown;
       };
-      assert.equal(parsed.verdict, 'verified');
+      assert.equal(parsed.verdict, 'holds');
       assert.equal(parsed.replay, 'ok');
     }
 

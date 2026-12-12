@@ -79,7 +79,7 @@ test('fault pass stops evaluating transitions immediately when stopWhenBroken is
   });
 
   const res = check(m);
-  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.verdict, 'holds', JSON.stringify(res.failures, null, 2));
   assert.equal(faultNextCalls, 2, `expected 2 next() calls in fault run, got ${faultNextCalls}`);
 });
 
@@ -176,7 +176,7 @@ test('uses() caches wrapper identity, refreshes on live ES module binding change
   });
 
   const res = check(m);
-  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.verdict, 'holds', JSON.stringify(res.failures, null, 2));
   assert.equal(subA.compute(5), 6);
   assert.equal(subB.compute(5), 6);
 });
@@ -224,7 +224,7 @@ test('fault pass stops immediately on step invariant violation and swap-pop rema
   });
 
   const resStep = check(mStepFault);
-  assert.equal(resStep.verdict, 'verified', JSON.stringify(resStep.failures, null, 2));
+  assert.equal(resStep.verdict, 'holds', JSON.stringify(resStep.failures, null, 2));
   assert.equal(faultNextCalls, 2);
 
   const initWide: Record<string, number> = {};

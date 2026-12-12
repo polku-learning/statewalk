@@ -7,7 +7,7 @@ import * as oracleSub from './fixtures/oracle-subjects.ts';
 
 type OracleViolation = { readonly property: string; readonly kind: 'invariant' | 'step' | 'reachable' | 'deadlock'; readonly minLen: number };
 type OracleResult = {
-  readonly verdict: 'verified' | 'verified_within_bound' | 'counterexample';
+  readonly verdict: 'holds' | 'holds_within_bound' | 'counterexample';
   readonly states: number;
   readonly violations: ReadonlyMap<string, OracleViolation>;
 };
@@ -88,7 +88,7 @@ function naiveOracle<W>(spec: ModelSpec<W>): OracleResult {
     const badIdx = nodes.findIndex((_, idx) => !good.has(idx));
     if (badIdx !== -1) record({ property: rName, kind: 'reachable', minLen: nodes[badIdx]!.depth });
   }
-  const verdict = violations.size > 0 ? 'counterexample' : truncated > 0 ? 'verified_within_bound' : 'verified';
+  const verdict = violations.size > 0 ? 'counterexample' : truncated > 0 ? 'holds_within_bound' : 'holds';
   return { verdict, states: nodes.length, violations };
 }
 
@@ -221,7 +221,7 @@ function makeOracleSuite(): readonly OracleCase[] {
       },
     },
     {
-      name: 'clean bound truncation yields verified_within_bound',
+      name: 'clean bound truncation yields holds_within_bound',
       build: () => {
         const sub = uses(oracleSub);
         return {
@@ -490,7 +490,7 @@ test('Unbounded fault terminates early once expected properties break and round-
   };
 
   const res = check(makeUnboundedFaultModel(20, ['inRange']));
-  assert.equal(res.verdict, 'verified', `expected verified, got ${res.verdict}: ${JSON.stringify(res.failures)}`);
+  assert.equal(res.verdict, 'holds', `expected holds, got ${res.verdict}: ${JSON.stringify(res.failures)}`);
   assert.equal(res.states, 4);
   const report = res.faults['unbounded'];
   assert.ok(report !== undefined);
@@ -502,7 +502,7 @@ test('Unbounded fault terminates early once expected properties break and round-
   assert.equal(assertAllCounterexamplesRoundTrip('unbounded-fault', () => makeUnboundedFaultModel(20, ['inRange'])), 1);
 
   const exactLimitRes = check(makeUnboundedFaultModel(5, ['inRange', 'inRange']));
-  assert.equal(exactLimitRes.verdict, 'verified', `expected verified at exact maxStates=5, got ${exactLimitRes.verdict}: ${JSON.stringify(exactLimitRes.failures)}`);
+  assert.equal(exactLimitRes.verdict, 'holds', `expected holds at exact maxStates=5, got ${exactLimitRes.verdict}: ${JSON.stringify(exactLimitRes.failures)}`);
   assert.equal(exactLimitRes.faults['unbounded']?.violations['inRange']?.trace.steps.length, 4);
 
   const makeReachableLimitFaultModel = (): Model<S> => {
@@ -663,7 +663,7 @@ test('Canonical key equivalence across -0, __proto__, empty objects, nested arra
   };
 
   const res = check(makeComplexModel());
-  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.verdict, 'holds', JSON.stringify(res.failures, null, 2));
   assert.equal(res.states, 3);
 
   const subOracle = uses(oracleSub);

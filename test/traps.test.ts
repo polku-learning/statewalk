@@ -220,7 +220,7 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
   });
 
   const rNegZero = check(mNegZero);
-  assert.equal(rNegZero.verdict, 'verified', JSON.stringify(rNegZero.failures, null, 2));
+  assert.equal(rNegZero.verdict, 'holds', JSON.stringify(rNegZero.failures, null, 2));
   const negZeroFaultTrace = rNegZero.faults['overflow']!.violations['noNegZero']!.trace;
   assert.equal(Object.is(negZeroFaultTrace.init.n, 0), true);
   assert.equal(Object.is(negZeroFaultTrace.init.arr[0], 0), true);
@@ -320,7 +320,7 @@ test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ saf
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
   const rProto = check(mProto);
-  assert.equal(rProto.verdict, 'verified', JSON.stringify(rProto.failures, null, 2));
+  assert.equal(rProto.verdict, 'holds', JSON.stringify(rProto.failures, null, 2));
   assert.equal(Object.prototype.hasOwnProperty.call(rProto.faults['overflow']!.violations['bounded']!.trace.init, '__proto__'), true);
 
   const duckFake = { spec: { subjects: {}, init: [], actions: {}, invariants: {}, faults: {} } };
@@ -483,7 +483,7 @@ test('Single-pass descriptor freeze rejects getter smuggling in next(), accessor
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
   const rDag = check(mDag);
-  assert.equal(rDag.verdict, 'verified', JSON.stringify(rDag.failures, null, 2));
+  assert.equal(rDag.verdict, 'holds', JSON.stringify(rDag.failures, null, 2));
 });
 
 
@@ -728,7 +728,7 @@ test('uses() Proxy forwards ownKeys and getOwnPropertyDescriptor while preservin
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
   const rSpread = check(mSpread);
-  assert.equal(rSpread.verdict, 'verified', JSON.stringify(rSpread.failures, null, 2));
+  assert.equal(rSpread.verdict, 'holds', JSON.stringify(rSpread.failures, null, 2));
 
   const mAssigned = model({
     subjects: { counter: prod },
@@ -744,7 +744,7 @@ test('uses() Proxy forwards ownKeys and getOwnPropertyDescriptor while preservin
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
   const rAssigned = check(mAssigned);
-  assert.equal(rAssigned.verdict, 'verified', JSON.stringify(rAssigned.failures, null, 2));
+  assert.equal(rAssigned.verdict, 'holds', JSON.stringify(rAssigned.failures, null, 2));
 
   const descInc = descriptors.inc.value as (n: number) => number;
   const mDesc = model({
@@ -761,7 +761,7 @@ test('uses() Proxy forwards ownKeys and getOwnPropertyDescriptor while preservin
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
   const rDesc = check(mDesc);
-  assert.equal(rDesc.verdict, 'verified', JSON.stringify(rDesc.failures, null, 2));
+  assert.equal(rDesc.verdict, 'holds', JSON.stringify(rDesc.failures, null, 2));
 
   const mixedUrl = 'data:text/javascript,export const STEP = 2; export function bump(n) { return n + STEP; }';
   const mixedMod = (await import(mixedUrl)) as { readonly STEP: number; readonly bump: (n: number) => number };
@@ -790,7 +790,7 @@ test('Multi-init transition into already-visited init state satisfies vacuity ga
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
   const res = check(m);
-  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.verdict, 'holds', JSON.stringify(res.failures, null, 2));
   assert.equal(res.states, 2);
   assert.equal(res.edges, 1);
 });
@@ -852,7 +852,7 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
     Object.keys = origKeys;
   }
 
-  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.verdict, 'holds', JSON.stringify(res.failures, null, 2));
   assert.equal(res.states, 3);
   assert.equal(nextCalls % 2, 0);
   assert.equal(paramsCalls % 2, 0);

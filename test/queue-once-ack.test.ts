@@ -5,7 +5,7 @@ import { buildQueueOnceAck } from './fixtures/reference-models.ts';
 
 test('QueueOnceAck passes clean, ackBeforeSend yields exact 4-step shortest counterexample, replay reproduces it', () => {
   const result = check(buildQueueOnceAck());
-  assert.equal(result.verdict, 'verified', JSON.stringify(result.failures, null, 2));
+  assert.equal(result.verdict, 'holds', JSON.stringify(result.failures, null, 2));
   assert.ok(result.states > 0);
   assert.ok(result.edges > 0);
 

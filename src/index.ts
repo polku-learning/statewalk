@@ -182,13 +182,13 @@ type CheckResultBase<W> = {
 
 export type CheckResult<W = JsonValue> =
   | (CheckResultBase<W> & {
-      readonly verdict: 'verified';
+      readonly verdict: 'holds';
       readonly truncatedByBound: 0;
       readonly violations: readonly [];
       readonly failures: readonly [];
     })
   | (CheckResultBase<W> & {
-      readonly verdict: 'verified_within_bound';
+      readonly verdict: 'holds_within_bound';
       readonly truncatedByBound: number;
       readonly violations: readonly [];
       readonly failures: readonly [];
@@ -1456,7 +1456,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   if (failures.length === 0) {
     if (base.truncatedByBound > 0) {
       return {
-        verdict: 'verified_within_bound',
+        verdict: 'holds_within_bound',
         states: base.states,
         edges: base.edges,
         truncatedByBound: base.truncatedByBound,
@@ -1467,7 +1467,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       };
     }
     return {
-      verdict: 'verified',
+      verdict: 'holds',
       states: base.states,
       edges: base.edges,
       truncatedByBound: 0,

@@ -120,7 +120,7 @@ function measureLiveHeap(config: {
 test('Live heap per state stays bounded and flat under 24 duplicate multi-edges per pair', () => {
   const N = 6_000;
   const noReach = measureLiveHeap({ states: N, withReachable: false, withParams: false, dupEdges: 0, payloadSize: 384 });
-  assert.equal(noReach.verdict, 'verified');
+  assert.equal(noReach.verdict, 'holds');
   assert.equal(noReach.states, N);
   assert.ok(
     noReach.liveBytesPerState < 900,
@@ -129,8 +129,8 @@ test('Live heap per state stays bounded and flat under 24 duplicate multi-edges 
 
   const reachFanout2 = measureLiveHeap({ states: N, withReachable: true, withParams: true, dupEdges: 0, payloadSize: 16 });
   const reachFanout26 = measureLiveHeap({ states: N, withReachable: true, withParams: true, dupEdges: 24, payloadSize: 16 });
-  assert.equal(reachFanout2.verdict, 'verified');
-  assert.equal(reachFanout26.verdict, 'verified');
+  assert.equal(reachFanout2.verdict, 'holds');
+  assert.equal(reachFanout26.verdict, 'holds');
   assert.equal(reachFanout2.states, N);
   assert.equal(reachFanout26.states, N);
   assert.ok(
@@ -328,7 +328,7 @@ test('stopWhenBroken guards reachable goal() during early-stopping faults while 
   });
 
   const earlyRes = check(mEarlyStop);
-  assert.equal(earlyRes.verdict, 'verified', JSON.stringify(earlyRes.failures, null, 2));
+  assert.equal(earlyRes.verdict, 'holds', JSON.stringify(earlyRes.failures, null, 2));
   assert.equal(goalCallsDuringFault, 0);
 
   const subFallback = uses(oracleSub);
