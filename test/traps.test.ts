@@ -63,7 +63,7 @@ test('Pre-exploration invalidity returns invalid_model immediately with 0 explor
   assert.ok(rBare.failures.some((f) => f.kind === 'fault'));
 });
 
-test('replay() rejects unexpected params, rejects non-boolean predicates, and preserves violated when later when() throws', () => {
+test('replay() rejects unexpected params, rejects non-boolean predicates, and surfaces error while preserving violated when later when() throws', () => {
   const prod = uses(counterProd);
 
   const mBase = model({
@@ -150,7 +150,9 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     init: { n: 0 },
     steps: [{ kind: 'action', action: 'breakIt' }],
   });
-  assert.equal(rPreserved.status, 'violated');
+  assert.equal(rPreserved.status, 'error');
+  assert.equal(rPreserved.failedStep, undefined);
+  assert.match(rPreserved.error, /corrupted state/);
   assert.ok(rPreserved.violated.includes('bounded'));
 
   const mWithEnv = model({
