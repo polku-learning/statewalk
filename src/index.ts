@@ -309,6 +309,54 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function forEachPlainArrayElement(
+  value: readonly unknown[],
+  path: PathSegment[],
+  label: string,
+  visit: (element: unknown, index: number) => void,
+): void {
+  if (Object.getPrototypeOf(value) !== Array.prototype) {
+    throw new Error(`Array subclass not allowed at ${formatErrorPath(label, path)}`);
+  }
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
+  }
+  const len = value.length;
+  for (let i = 0; i < len; i += 1) {
+    const desc = Object.getOwnPropertyDescriptor(value, i);
+    if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
+    if (desc.get !== undefined || desc.set !== undefined) {
+      throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
+    }
+    if (!desc.enumerable) {
+      throw new Error(`Non-enumerable property not allowed at ${formatErrorPath(label, path)}[${i}]`);
+    }
+    path.push(i);
+    visit(desc.value, i);
+    path.pop();
+  }
+  if (Object.getOwnPropertyNames(value).length !== len + 1) {
+    throw new Error(`Extra array property not allowed at ${formatErrorPath(label, path)}`);
+  }
+}
+
+function readOwnEnumerableDataValue(
+  value: Record<string, unknown>,
+  key: string,
+  path: readonly PathSegment[],
+  label: string,
+): unknown {
+  const desc = Object.getOwnPropertyDescriptor(value, key);
+  if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${key}`);
+  if (desc.get !== undefined || desc.set !== undefined) {
+    throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${key}`);
+  }
+  if (!desc.enumerable) {
+    throw new Error(`Non-enumerable property not allowed at ${formatErrorPath(label, path)}.${key}`);
+  }
+  return desc.value;
+}
+
 function formatErrorPath(label: string, path: readonly PathSegment[]): string {
   let out = label;
   for (let i = 0; i < path.length; i += 1) {
@@ -335,22 +383,14 @@ function freezeAndKeyValue(
   if (Array.isArray(value)) {
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     seen.add(value);
-    const len = value.length;
-    const out: unknown[] = new Array(len);
+    const out: unknown[] = new Array(value.length);
     let key = '[';
-    for (let i = 0; i < len; i += 1) {
-      const desc = Object.getOwnPropertyDescriptor(value, i);
-      if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
-      if (desc.get !== undefined || desc.set !== undefined) {
-        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
-      }
-      path.push(i);
-      const child = freezeAndKeyValue(desc.value, path, label, seen);
-      path.pop();
+    forEachPlainArrayElement(value, path, label, (element, i) => {
+      const child = freezeAndKeyValue(element, path, label, seen);
       out[i] = child.value;
       if (i > 0) key += ',';
       key += child.key;
-    }
+    });
     seen.delete(value);
     return { value: Object.freeze(out), key: `${key}]` };
   }
@@ -358,7 +398,7 @@ function freezeAndKeyValue(
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
     seen.add(value);
-    const keys = Object.keys(value);
+    const keys = Object.getOwnPropertyNames(value);
     const len = keys.length;
     const dst: Record<string, unknown> = {};
     if (len === 0) {
@@ -370,13 +410,9 @@ function freezeAndKeyValue(
     for (let i = 0; i < len; i += 1) {
       const k = keys[i]!;
       if (i > 0 && keys[i - 1]! > k) isSorted = false;
-      const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
-      if (desc.get !== undefined || desc.set !== undefined) {
-        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${k}`);
-      }
+      const propValue = readOwnEnumerableDataValue(value, k, path, label);
       path.push(k);
-      const child = freezeAndKeyValue(desc.value, path, label, seen);
+      const child = freezeAndKeyValue(propValue, path, label, seen);
       path.pop();
       if (k === '__proto__') {
         Object.defineProperty(dst, k, {
@@ -428,20 +464,12 @@ function validateAndKeyValue(value: unknown, path: PathSegment[], label: string,
   if (Array.isArray(value)) {
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     seen.add(value);
-    const len = value.length;
     let key = '[';
-    for (let i = 0; i < len; i += 1) {
-      const desc = Object.getOwnPropertyDescriptor(value, i);
-      if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
-      if (desc.get !== undefined || desc.set !== undefined) {
-        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
-      }
-      path.push(i);
-      const childKey = validateAndKeyValue(desc.value, path, label, seen);
-      path.pop();
+    forEachPlainArrayElement(value, path, label, (element, i) => {
+      const childKey = validateAndKeyValue(element, path, label, seen);
       if (i > 0) key += ',';
       key += childKey;
-    }
+    });
     seen.delete(value);
     return `${key}]`;
   }
@@ -449,18 +477,14 @@ function validateAndKeyValue(value: unknown, path: PathSegment[], label: string,
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
     seen.add(value);
-    const keys = Object.keys(value);
+    const keys = Object.getOwnPropertyNames(value);
     if (keys.length > 1) keys.sort();
     let key = '{';
     for (let i = 0; i < keys.length; i += 1) {
       const k = keys[i]!;
-      const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
-      if (desc.get !== undefined || desc.set !== undefined) {
-        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${k}`);
-      }
+      const propValue = readOwnEnumerableDataValue(value, k, path, label);
       path.push(k);
-      const childKey = validateAndKeyValue(desc.value, path, label, seen);
+      const childKey = validateAndKeyValue(propValue, path, label, seen);
       path.pop();
       if (i > 0) key += ',';
       key += `${JSON.stringify(k)}:${childKey}`;
@@ -483,24 +507,16 @@ function freezeAndDeduplicateParams(
   const path: PathSegment[] = [];
   const unique: unknown[] = [];
   const itemKeys = new Set<string>();
-  const len = rawParams.length;
   let fullKey = '[';
-  for (let i = 0; i < len; i += 1) {
-    const desc = Object.getOwnPropertyDescriptor(rawParams, i);
-    if (desc === undefined) throw new Error(`Sparse array hole at ${label}[${i}]`);
-    if (desc.get !== undefined || desc.set !== undefined) {
-      throw new Error(`Accessor property not allowed at ${label}[${i}]`);
-    }
-    path.push(i);
-    const child = freezeAndKeyValue(desc.value, path, label, seen);
-    path.pop();
+  forEachPlainArrayElement(rawParams, path, label, (element, i) => {
+    const child = freezeAndKeyValue(element, path, label, seen);
     if (i > 0) fullKey += ',';
     fullKey += child.key;
     if (!itemKeys.has(child.key)) {
       itemKeys.add(child.key);
       unique.push(child.value);
     }
-  }
+  });
   seen.delete(rawParams);
   return { params: unique, key: `${fullKey}]`, itemKeys };
 }
