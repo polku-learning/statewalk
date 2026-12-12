@@ -925,6 +925,7 @@ function explore<W>(
   };
 
   const frozenInits: Array<{ readonly value: W; readonly key: string }> = [];
+  let states = 0;
 
   try {
     if (spec.init.length === 0) fail('soundness', 'Model init must contain at least one state');
@@ -1143,10 +1144,17 @@ function explore<W>(
     } else {
       throw err;
     }
+  } finally {
+    states = nodes.length;
+    nodes.length = 0;
+    if (inEdges !== undefined) inEdges.length = 0;
+    reachGoals.length = 0;
+    if (!retainKeys && keyToId !== undefined) keyToId.clear();
+    if (extraKeyToId !== undefined) extraKeyToId.clear();
   }
 
   return {
-    states: nodes.length,
+    states,
     edges: totalEdges,
     truncatedByBound: truncatedCount,
     keyToId: retainKeys ? keyToId : undefined,
