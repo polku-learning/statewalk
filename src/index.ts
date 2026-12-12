@@ -1,6 +1,7 @@
 import { brandModel } from './brand.js';
 
 declare const usesBrand: unique symbol;
+declare const modelBrand: unique symbol;
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
@@ -66,7 +67,11 @@ type TypedActionSpec<W, P, IsWide extends boolean = false> = {
   readonly params?: (w: W) => readonly P[];
   readonly when?: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => boolean;
   readonly next: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => W;
-};
+} & ([unknown] extends [NoInfer<P>]
+  ? unknown
+  : NoInfer<P> extends JsonCompatible<NoInfer<P>>
+    ? unknown
+    : { readonly params?: (w: W) => readonly JsonCompatible<NoInfer<P>>[] });
 
 export type InvariantSpec<W> = {
   readonly claim: string;
@@ -139,7 +144,10 @@ type TypedModelSpec<
   readonly maxStates?: number;
 };
 
-export type Model<W = JsonValue> = { readonly spec: ModelSpec<W> };
+export type Model<W = JsonValue> = {
+  readonly spec: ModelSpec<W>;
+  readonly [modelBrand]: true;
+};
 export type Trace<W = JsonValue> = {
   readonly init: W;
   readonly steps: readonly TraceStep[];
@@ -1241,8 +1249,7 @@ export function model<
     (NoInfer<W> extends JsonCompatible<NoInfer<W>> ? unknown : { readonly init: readonly JsonCompatible<NoInfer<W>>[] }),
 ): Model<W> {
   const m = Object.freeze({ spec: spec as unknown as ModelSpec<W> });
-  brandModel(m);
-  return m;
+  return brandModel(m);
 }
 
 export function check<W>(m: Model<W>): CheckResult<W> {

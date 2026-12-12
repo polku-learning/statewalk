@@ -1542,7 +1542,7 @@ test('CLI lockfile always emits environment and records deterministic shortest c
   }
 });
 
-test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model contract probes', () => {
+test('Packed dist/index.d.ts enforces all strict tsc --noEmit generic model contract probes', () => {
   const packDir = mkdtempSync(join(tmpdir(), 'statewalk-types-pack-'));
   const consumerDir = mkdtempSync(join(tmpdir(), 'statewalk-types-consumer-'));
   try {
@@ -1872,6 +1872,192 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '',
       ].join('\n'),
       true,
+    );
+
+    const nonJsonParamCases = [
+      ['date', '[new Date(0), new Date(1)]'],
+      ['map', '[new Map<string, number>([["a", 1]]), new Map<string, number>([["b", 2]])]'],
+      ['set', '[new Set<number>([1]), new Set<number>([2])]'],
+      ['fn', '[() => 1, () => 2]'],
+      ['symbol', '[Symbol("a"), Symbol("b")]'],
+      ['bigint', '[1n, 2n]'],
+      ['undefined', '[undefined, undefined]'],
+      ['nested-object', '[{ at: new Date(0) }, { at: new Date(1) }]'],
+      ['mixed-union', '[1, new Date(0)]'],
+    ] as const;
+
+    for (const [label, paramsExpr] of nonJsonParamCases) {
+      runTscProbe(
+        `probe-10a-action-non-json-params-${label}`,
+        [
+          'import { model, uses } from "statewalk";',
+          'import * as prodMod from "./prod.js";',
+          'const prod = uses(prodMod);',
+          'export const m = model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          `      params: () => ${paramsExpr},`,
+          '      next: (w) => ({ n: prod.add(w.n, 1) }),',
+          '    },',
+          '  },',
+          '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+          '  faults: {},',
+          '});',
+          '',
+        ].join('\n'),
+        false,
+      );
+
+      runTscProbe(
+        `probe-10b-env-non-json-params-${label}`,
+        [
+          'import { model, uses } from "statewalk";',
+          'import * as prodMod from "./prod.js";',
+          'const prod = uses(prodMod);',
+          'export const m = model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+          '  environment: {',
+          '    tick: {',
+          `      params: () => ${paramsExpr},`,
+          '      next: (w) => w,',
+          '    },',
+          '  },',
+          '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+          '  faults: {},',
+          '});',
+          '',
+        ].join('\n'),
+        false,
+      );
+    }
+
+    runTscProbe(
+      'probe-10c-valid-json-params-literals-interfaces-omitted',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'interface DeltaParam {',
+        '  readonly delta: number;',
+        '  readonly label: string;',
+        '}',
+        'const prod = uses(prodMod);',
+        'const actionParams: readonly DeltaParam[] = [',
+        '  { delta: 1, label: "one" },',
+        '  { delta: 2, label: "two" },',
+        '];',
+        'const envParams: readonly DeltaParam[] = [',
+        '  { delta: 0, label: "noop" },',
+        '  { delta: 1, label: "bump" },',
+        '];',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    literalStep: {',
+        '      params: () => [1, 2] as const,',
+        '      when: (w, p) => {',
+        '        const d: 1 | 2 = p;',
+        '        return w.n + d <= 4;',
+        '      },',
+        '      next: (w, p) => ({ n: prod.add(w.n, p) }),',
+        '    },',
+        '    interfaceStep: {',
+        '      params: () => actionParams,',
+        '      when: (w, p) => {',
+        '        const item: DeltaParam = p;',
+        '        return w.n + item.delta <= 4;',
+        '      },',
+        '      next: (w, p) => ({ n: prod.add(w.n, p.delta) }),',
+        '    },',
+        '    omittedStep: {',
+        '      next: (w) => ({ n: prod.add(w.n, 1) }),',
+        '    },',
+        '  },',
+        '  environment: {',
+        '    literalTick: {',
+        '      params: () => ["a", "b"] as const,',
+        '      when: (_w, p) => {',
+        '        const tag: "a" | "b" = p;',
+        '        return tag.length > 0;',
+        '      },',
+        '      next: (w) => w,',
+        '    },',
+        '    interfaceTick: {',
+        '      params: () => envParams,',
+        '      next: (w, p) => ({ n: prod.add(w.n, p.delta) }),',
+        '    },',
+        '    omittedTick: {',
+        '      next: (w) => w,',
+        '    },',
+        '  },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      true,
+    );
+
+    runTscProbe(
+      'probe-11a-unbranded-model-type',
+      [
+        'import { model, uses } from "statewalk";',
+        'import type { Model } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'const valid = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        'export const fake: Model<{ readonly n: number }> = { spec: valid.spec };',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-11b-unbranded-model-check',
+      [
+        'import { check, model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'const valid = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        'export const res = check({ spec: valid.spec });',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-11c-unbranded-model-replay',
+      [
+        'import { model, replay, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'const valid = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        'export const res = replay({ spec: valid.spec }, { init: { n: 0 }, steps: [] });',
+        '',
+      ].join('\n'),
+      false,
     );
   } finally {
     rmSync(packDir, { recursive: true, force: true });
