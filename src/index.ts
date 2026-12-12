@@ -228,13 +228,13 @@ type UsesHandle = {
   readonly pushScope: (scope: HandleScope) => void;
   readonly popScope: () => void;
 };
-type ActionEntry<W> = { readonly name: string; readonly kind: 'action' | 'environment'; readonly key: string; readonly spec: ActionSpec<W> };
-type GraphNode<W> = {
-  readonly id: number;
-  state: W | undefined;
-  key: string | undefined;
-  readonly parentId: number | null;
-  readonly viaStep: TraceStep | null;
+type ActionEntry<W> = {
+  readonly index: number;
+  readonly name: string;
+  readonly kind: 'action' | 'environment';
+  readonly key: string;
+  readonly spec: ActionSpec<W>;
+  readonly staticStep: TraceStep | undefined;
 };
 type ActionStats = {
   fired: boolean;
@@ -590,24 +590,36 @@ function makeStep(kind: 'action' | 'environment', action: string, hasParam: bool
   return Object.freeze(hasParam ? { action, kind, param: param as JsonValue } : { action, kind });
 }
 
-function buildTrace<W>(nodes: readonly GraphNode<W>[], targetId: number, extraStep?: TraceStep, faultName?: string): Trace<W> {
+function buildTrace<W>(
+  parentIds: Int32Array,
+  viaActionIdx: Int32Array,
+  viaParams: ReadonlyMap<number, JsonValue>,
+  rootStates: ReadonlyMap<number, W>,
+  actions: readonly ActionEntry<W>[],
+  targetId: number,
+  extraStep?: TraceStep,
+  faultName?: string,
+): Trace<W> {
   const revSteps: TraceStep[] = [];
-  let cursor: number | null = targetId;
-  let rootNode = nodes[targetId]!;
-  while (cursor !== null) {
-    const node: GraphNode<W> = nodes[cursor]!;
-    rootNode = node;
-    if (node.viaStep !== null) revSteps.push(node.viaStep);
-    cursor = node.parentId;
+  let cursor = targetId;
+  let rootId = targetId;
+  while (cursor !== -1) {
+    rootId = cursor;
+    const actionIdx = viaActionIdx[cursor]!;
+    if (actionIdx !== -1) {
+      const entry = actions[actionIdx]!;
+      revSteps.push(entry.staticStep ?? makeStep(entry.kind, entry.name, true, viaParams.get(cursor)));
+    }
+    cursor = parentIds[cursor]!;
   }
   revSteps.reverse();
   if (extraStep !== undefined) revSteps.push(extraStep);
-  const init = rootNode.state as W;
+  const init = rootStates.get(rootId)!;
   return faultName !== undefined ? { init, steps: revSteps, fault: faultName } : { init, steps: revSteps };
 }
 
 function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
-  const entries: ActionEntry<W>[] = Object.keys(spec.actions).map((name) => ({
+  const raw: Array<{ readonly name: string; readonly kind: 'action' | 'environment'; readonly key: string; readonly spec: ActionSpec<W> }> = Object.keys(spec.actions).map((name) => ({
     name,
     kind: 'action',
     key: `action:${name}`,
@@ -615,11 +627,15 @@ function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
   }));
   if (spec.environment !== undefined) {
     for (const name of Object.keys(spec.environment)) {
-      entries.push({ name, kind: 'environment', key: `environment:${name}`, spec: spec.environment[name]! });
+      raw.push({ name, kind: 'environment', key: `environment:${name}`, spec: spec.environment[name]! });
     }
   }
-  if (reverse) entries.reverse();
-  return entries;
+  if (reverse) raw.reverse();
+  return raw.map((item, index) => ({
+    ...item,
+    index,
+    staticStep: item.spec.params === undefined ? makeStep(item.kind, item.name, false, undefined) : undefined,
+  }));
 }
 
 function recordViolation<W>(
@@ -743,7 +759,7 @@ function evaluateStateTransitions<W>(
         }
       }
 
-      const stepInfo = makeStep(entry.kind, entry.name, hasParams, param);
+      const stepInfo = entry.staticStep ?? makeStep(entry.kind, entry.name, true, param);
       const nextLabel = `Action "${entry.name}" next()`;
       const n1 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
       const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`), nextLabel, stepInfo);
@@ -809,7 +825,14 @@ function explore<W>(
   const terminalStats: TerminalStats | undefined = collectVacuity ? { sawTrue: false, sawFalse: false } : undefined;
   const initPaths = collectVacuity ? new Map<string, readonly PathSegment[]>() : undefined;
   const changedFields = collectVacuity ? new Set<string>() : undefined;
-  const nodes: GraphNode<W>[] = [];
+  let nodeCount = 0;
+  let nodeCapacity = Math.min(maxStates, 64);
+  let parentIds = new Int32Array(nodeCapacity);
+  let viaActionIdx = new Int32Array(nodeCapacity);
+  const viaParams = new Map<number, JsonValue>();
+  const rootStates = new Map<number, W>();
+  const frontierStates: (W | undefined)[] = [];
+  const frontierKeys: (string | undefined)[] = [];
   const keyToId = referenceKeys === undefined ? new Map<string, number>() : undefined;
   const refToRevId = referenceKeys !== undefined ? new Int32Array(referenceKeys.size).fill(-1) : undefined;
   let extraKeyToId: Map<string, number> | undefined = undefined;
@@ -821,9 +844,12 @@ function explore<W>(
     (stopWhenBroken === undefined ||
       stopWhenBroken.size === 0 ||
       reachNames.some((name) => stopWhenBroken.has(name)));
-  const inEdges: (number[] | undefined)[] | undefined = needReachable ? [] : undefined;
-  let reachCapacity = needReachable ? Math.min(maxStates, 64) : 0;
-  const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
+  let inHead: Int32Array | undefined = needReachable ? new Int32Array(nodeCapacity).fill(-1) : undefined;
+  let edgeCapacity = needReachable ? 256 : 0;
+  let edgeFrom: Int32Array | undefined = needReachable ? new Int32Array(edgeCapacity) : undefined;
+  let edgeNext: Int32Array | undefined = needReachable ? new Int32Array(edgeCapacity) : undefined;
+  let inEdgeCount = 0;
+  const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(nodeCapacity)) : [];
   let totalEdges = 0;
   let truncatedCount = 0;
 
@@ -866,12 +892,15 @@ function explore<W>(
     keyToId!.set(key, id);
   };
 
+  const traceFor = (nodeId: number, extraStep?: TraceStep): Trace<W> =>
+    buildTrace(parentIds, viaActionIdx, viaParams, rootStates, actions, nodeId, extraStep, faultName);
+
   const fail: (kind: FailureKind, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
     throw new AbortExplore<W>({
       kind,
       message,
       ...(property !== undefined ? { property } : {}),
-      ...(nodeId !== undefined ? { trace: buildTrace(nodes, nodeId, extraStep, faultName) } : {}),
+      ...(nodeId !== undefined ? { trace: traceFor(nodeId, extraStep) } : {}),
     });
   };
   const runGuard = <T>(fn: () => T, label: string, nodeId?: number, extraStep?: TraceStep, property?: string): T => {
@@ -903,14 +932,44 @@ function explore<W>(
     for (const invName of invariantNames) {
       const inv = spec.invariants[invName]!;
       if (!runDetBool(() => inv.holds(state), `Invariant "${invName}"`, nodeId, undefined, invName)) {
-        recordViolation(violations, failures, invName, 'invariant', inv.claim, () => buildTrace(nodes, nodeId, undefined, faultName));
+        recordViolation(violations, failures, invName, 'invariant', inv.claim, () => traceFor(nodeId));
       }
     }
   };
-  const addNode = (state: W, key: string, parentId: number | null, viaStep: TraceStep | null): number => {
-    if (nodes.length >= maxStates) fail('limit', `State space exceeded maxStates (${maxStates})`);
-    const id = nodes.length;
-    nodes.push({ id, state, key, parentId, viaStep });
+  const addNode = (state: W, key: string, parentId: number, actionIdx: number, param: JsonValue | undefined): number => {
+    if (nodeCount >= maxStates) fail('limit', `State space exceeded maxStates (${maxStates})`);
+    if (nodeCount >= nodeCapacity) {
+      const nextCap = Math.min(maxStates, nodeCapacity * 2);
+      const nextParentIds = new Int32Array(nextCap);
+      nextParentIds.set(parentIds);
+      parentIds = nextParentIds;
+      const nextViaActionIdx = new Int32Array(nextCap);
+      nextViaActionIdx.set(viaActionIdx);
+      viaActionIdx = nextViaActionIdx;
+      if (inHead !== undefined) {
+        const nextInHead = new Int32Array(nextCap);
+        nextInHead.set(inHead);
+        nextInHead.fill(-1, nodeCapacity);
+        inHead = nextInHead;
+      }
+      for (let r = 0; r < reachGoals.length; r += 1) {
+        const nextBuf = new Uint8Array(nextCap);
+        nextBuf.set(reachGoals[r]!);
+        reachGoals[r] = nextBuf;
+      }
+      nodeCapacity = nextCap;
+    }
+    const id = nodeCount;
+    nodeCount += 1;
+    parentIds[id] = parentId;
+    viaActionIdx[id] = actionIdx;
+    if (parentId === -1) {
+      rootStates.set(id, state);
+    } else if (param !== undefined) {
+      viaParams.set(id, param);
+    }
+    frontierStates.push(state);
+    frontierKeys.push(key);
     recordNodeKey(key, id);
     checkInvariantsAt(id, state);
     return id;
@@ -943,7 +1002,7 @@ function explore<W>(
     let stoppedEarly = false;
     for (const frozenInit of frozenInits) {
       if (lookupNodeId(frozenInit.key) !== undefined) continue;
-      addNode(frozenInit.value, frozenInit.key, null, null);
+      addNode(frozenInit.value, frozenInit.key, -1, -1, undefined);
       if (allTargetsBroken()) {
         stoppedEarly = true;
         break;
@@ -962,20 +1021,22 @@ function explore<W>(
     };
 
     let head = 0;
-    while (!stoppedEarly && head < nodes.length) {
-      const u = nodes[head]!;
-      currentNodeId = u.id;
-      const uState = u.state!;
-      const currKey = u.key!;
-      u.key = undefined;
+    let frontierOffset = 0;
+    while (!stoppedEarly && head < frontierStates.length) {
+      const popIdx = head;
+      const uId = frontierOffset + popIdx;
+      currentNodeId = uId;
+      const uState = frontierStates[popIdx]!;
+      const currKey = frontierKeys[popIdx]!;
+      frontierKeys[popIdx] = undefined;
       head += 1;
 
       const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (t) => {
         if (spec.steps !== undefined) {
           for (const stepName of stepNames) {
             const stepInv = spec.steps[stepName]!;
-            if (!runDetBool(() => stepInv.holds(uState, t.stepInfo, t.nextState), `Step invariant "${stepName}"`, u.id, t.stepInfo, stepName)) {
-              recordViolation(violations, failures, stepName, 'step', stepInv.claim, () => buildTrace(nodes, u.id, t.stepInfo, faultName));
+            if (!runDetBool(() => stepInv.holds(uState, t.stepInfo, t.nextState), `Step invariant "${stepName}"`, uId, t.stepInfo, stepName)) {
+              recordViolation(violations, failures, stepName, 'step', stepInv.claim, () => traceFor(uId, t.stepInfo));
             }
           }
         }
@@ -986,7 +1047,7 @@ function explore<W>(
 
         let targetId = lookupNodeId(t.nextKey);
         if (targetId === undefined) {
-          targetId = addNode(t.nextState, t.nextKey, u.id, t.stepInfo);
+          targetId = addNode(t.nextState, t.nextKey, uId, t.entry.index, t.entry.spec.params !== undefined ? t.stepInfo.param : undefined);
         }
 
         if (!t.isSelfLoop) {
@@ -1003,13 +1064,22 @@ function explore<W>(
               }
             }
           }
-          if (inEdges !== undefined) {
-            let inList = inEdges[targetId];
-            if (inList === undefined) {
-              inList = [u.id];
-              inEdges[targetId] = inList;
-            } else if (inList[inList.length - 1] !== u.id) {
-              inList.push(u.id);
+          if (inHead !== undefined) {
+            const prevHead = inHead[targetId]!;
+            if (prevHead === -1 || edgeFrom![prevHead]! !== uId) {
+              if (inEdgeCount >= edgeCapacity) {
+                edgeCapacity *= 2;
+                const nextFrom = new Int32Array(edgeCapacity);
+                nextFrom.set(edgeFrom!);
+                edgeFrom = nextFrom;
+                const nextNext = new Int32Array(edgeCapacity);
+                nextNext.set(edgeNext!);
+                edgeNext = nextNext;
+              }
+              edgeFrom![inEdgeCount] = uId;
+              edgeNext![inEdgeCount] = prevHead;
+              inHead[targetId] = inEdgeCount;
+              inEdgeCount += 1;
             }
           }
         }
@@ -1027,11 +1097,11 @@ function explore<W>(
       if (stoppedEarly) break;
 
       if (spec.terminal !== undefined && evalRes.isTerminal && evalRes.hasNonSelfOut && faultName === undefined) {
-        fail('soundness', 'Terminal state has outgoing non-self-loop transitions', u.id);
+        fail('soundness', 'Terminal state has outgoing non-self-loop transitions', uId);
       }
 
       if (evalRes.isDeadlock) {
-        recordViolation(violations, failures, 'deadlock', 'deadlock', 'No non-terminal deadlock state', () => buildTrace(nodes, u.id, undefined, faultName));
+        recordViolation(violations, failures, 'deadlock', 'deadlock', 'No non-terminal deadlock state', () => traceFor(uId));
         if (allTargetsBroken()) {
           stoppedEarly = true;
           break;
@@ -1039,25 +1109,24 @@ function explore<W>(
       }
 
       if (needReachable) {
-        if (u.id >= reachCapacity) {
-          reachCapacity = Math.min(maxStates, reachCapacity * 2);
-          for (let r = 0; r < reachGoals.length; r += 1) {
-            const nextBuf = new Uint8Array(reachCapacity);
-            nextBuf.set(reachGoals[r]!);
-            reachGoals[r] = nextBuf;
-          }
-        }
         for (let r = 0; r < reachNames.length; r += 1) {
           const reachName = reachNames[r]!;
           const reachSpec = spec.reachable![reachName]!;
-          if (runDetBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName)) {
-            reachGoals[r]![u.id] = 1;
+          if (runDetBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, uId, undefined, reachName)) {
+            reachGoals[r]![uId] = 1;
           }
         }
       }
 
-      if (u.parentId !== null) {
-        u.state = undefined;
+      frontierStates[popIdx] = undefined;
+      if (head >= 4096 && head * 2 >= frontierStates.length) {
+        const remaining = frontierStates.length - head;
+        frontierStates.copyWithin(0, head);
+        frontierStates.length = remaining;
+        frontierKeys.copyWithin(0, head);
+        frontierKeys.length = remaining;
+        frontierOffset += head;
+        head = 0;
       }
     }
 
@@ -1066,46 +1135,47 @@ function explore<W>(
     }
 
     if (!stoppedEarly && needReachable) {
+      const revQueue = new Int32Array(nodeCount);
       for (let r = 0; r < reachNames.length; r += 1) {
         const reachName = reachNames[r]!;
         const reachSpec = spec.reachable![reachName]!;
         const canReach = reachGoals[r]!;
-        const revQueue: number[] = [];
+        let rTail = 0;
 
-        for (let i = 0; i < nodes.length; i += 1) {
+        for (let i = 0; i < nodeCount; i += 1) {
           if (canReach[i] === 1) {
-            revQueue.push(i);
+            revQueue[rTail] = i;
+            rTail += 1;
           }
         }
-        if (revQueue.length === 0) {
+        if (rTail === 0) {
           recordViolation(
             violations,
             failures,
             reachName,
             'reachable',
             reachSpec.claim,
-            () => buildTrace(nodes, 0, undefined, faultName),
+            () => traceFor(0),
             `"${reachName}" violated: ${reachSpec.claim} (no explored state satisfied goal())`,
           );
           continue;
         }
         let rHead = 0;
-        while (rHead < revQueue.length) {
+        while (rHead < rTail) {
           const curr = revQueue[rHead]!;
           rHead += 1;
-          const prevs = inEdges![curr];
-          if (prevs !== undefined) {
-            for (const prev of prevs) {
-              if (canReach[prev] === 0) {
-                canReach[prev] = 1;
-                revQueue.push(prev);
-              }
+          for (let e = inHead![curr]!; e !== -1; e = edgeNext![e]!) {
+            const prev = edgeFrom![e]!;
+            if (canReach[prev] === 0) {
+              canReach[prev] = 1;
+              revQueue[rTail] = prev;
+              rTail += 1;
             }
           }
         }
-        for (let i = 0; i < nodes.length; i += 1) {
+        for (let i = 0; i < nodeCount; i += 1) {
           if (canReach[i] === 0) {
-            recordViolation(violations, failures, reachName, 'reachable', reachSpec.claim, () => buildTrace(nodes, i, undefined, faultName));
+            recordViolation(violations, failures, reachName, 'reachable', reachSpec.claim, () => traceFor(i));
             break;
           }
         }
@@ -1120,7 +1190,7 @@ function explore<W>(
   }
 
   return {
-    states: nodes.length,
+    states: nodeCount,
     edges: totalEdges,
     truncatedByBound: truncatedCount,
     keyToId: retainKeys ? keyToId : undefined,
@@ -1509,16 +1579,28 @@ function checkReplayReachable<W>(
   actions: readonly ActionEntry<W>[],
   remaining: Set<string>,
   seen: Set<string>,
-  queue: Array<{ readonly state: W; readonly key: string }>,
+  queueStates: (W | undefined)[],
+  queueKeys: (string | undefined)[],
   hooks: EvalHooks,
   violated: Set<string>,
 ): void {
   if (spec.reachable === undefined || remaining.size === 0) return;
 
   let head = 0;
-  while (head < queue.length && remaining.size > 0) {
-    const { state: curr, key: currKey } = queue[head]!;
+  while (head < queueStates.length && remaining.size > 0) {
+    const curr = queueStates[head]!;
+    const currKey = queueKeys[head]!;
+    queueStates[head] = undefined;
+    queueKeys[head] = undefined;
     head += 1;
+    if (head >= 4096 && head * 2 >= queueStates.length) {
+      const rem = queueStates.length - head;
+      queueStates.copyWithin(0, head);
+      queueStates.length = rem;
+      queueKeys.copyWithin(0, head);
+      queueKeys.length = rem;
+      head = 0;
+    }
     for (const name of remaining) {
       const reachSpec = spec.reachable[name]!;
       if (expectBool(reachSpec.goal(curr), `Reachable "${name}" goal()`)) {
@@ -1533,7 +1615,8 @@ function checkReplayReachable<W>(
           throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
         }
         seen.add(t.nextKey);
-        queue.push({ state: t.nextState, key: t.nextKey });
+        queueStates.push(t.nextState);
+        queueKeys.push(t.nextKey);
       }
       return true;
     });
@@ -1694,7 +1777,8 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
         const hasReachable = reachNames.length > 0;
         const seen = hasReachable ? new Set<string>([currentKey]) : undefined;
-        const queue: Array<{ readonly state: W; readonly key: string }> = [];
+        const queueStates: (W | undefined)[] = [];
+        const queueKeys: (string | undefined)[] = [];
         let hitMaxStatesOnStart = false;
         const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (t) => {
           if (seen !== undefined && !seen.has(t.nextKey)) {
@@ -1703,7 +1787,8 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
               return false;
             }
             seen.add(t.nextKey);
-            queue.push({ state: t.nextState, key: t.nextKey });
+            queueStates.push(t.nextState);
+            queueKeys.push(t.nextKey);
           }
           return true;
         });
@@ -1720,7 +1805,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             if (hitMaxStatesOnStart) {
               throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
             }
-            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated);
+            checkReplayReachable(spec, maxStates, actions, remaining, seen, queueStates, queueKeys, replayHooks, violated);
           }
         }
       } catch (err) {
