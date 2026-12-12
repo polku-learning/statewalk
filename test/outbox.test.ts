@@ -228,12 +228,12 @@ test('check() distinguishes unfired action causes: self-loop, bound-pruned, both
         next: (w) => ({ n: w.n }),
       },
       prunedOnly: {
-        when: (w) => w.n === 2,
-        next: (w) => ({ n: prod.inc(w.n) }),
+        when: (w) => w.n === 1,
+        next: (w) => ({ n: prod.inc(w.n) + 1 }),
       },
       bothCauses: {
-        when: (w) => w.n === 0 || w.n === 2,
-        next: (w) => (w.n === 0 ? { n: 0 } : { n: prod.inc(w.n) }),
+        when: (w) => w.n === 0 || w.n === 1,
+        next: (w) => (w.n === 0 ? { n: 0 } : { n: prod.inc(w.n) + 1 }),
       },
       neverEnabled: {
         when: (w) => w.n === 99,

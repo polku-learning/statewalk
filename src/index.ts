@@ -753,13 +753,14 @@ function evaluateStateTransitions<W>(
         if (nextKey !== n2Key) hooks.failDeterminism(nextLabel, stepInfo);
       }
 
+      const isSelfLoop = nextKey === currKey;
       if (spec.bound !== undefined && !hooks.runBool(() => spec.bound!(fn1), 'bound()', stepInfo)) {
+        if (!isSelfLoop) hasNonSelfOut = true;
         truncatedByBound = true;
         if (stats !== undefined) stats.sawBoundPruned = true;
         continue;
       }
 
-      const isSelfLoop = nextKey === currKey;
       if (isSelfLoop) {
         if (stats !== undefined) stats.sawSelfLoop = true;
       } else {
