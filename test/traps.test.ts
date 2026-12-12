@@ -200,7 +200,7 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     actions: {
       step: {
         params: () => [-0, 1],
-        when: (w) => w.n < 1,
+        when: (w) => w.n < 2,
         next: (w, delta: number) =>
           Object.is(delta, -0)
             ? { n: 99, arr: [99], nested: { v: 99 } }
@@ -211,11 +211,11 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     },
     invariants: {
       noNegZero: {
-        claim: 'no -0 values and n <= 1',
-        holds: (w) => !Object.is(w.n, -0) && !Object.is(w.arr[0], -0) && !Object.is(w.nested.v, -0) && w.n <= 1,
+        claim: 'no -0 values and n <= 2',
+        holds: (w) => !Object.is(w.n, -0) && !Object.is(w.arr[0], -0) && !Object.is(w.nested.v, -0) && w.n <= 2,
       },
     },
-    terminal: (w) => w.n === 1,
+    terminal: (w) => w.n === 2,
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['noNegZero'] } },
   });
 

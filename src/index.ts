@@ -240,7 +240,10 @@ type ActionStats = {
   fired: boolean;
   sawTrue: boolean;
   sawFalse: boolean;
-  sawMultiParams: boolean;
+  sawMultiFiredParams: boolean;
+  sawFalseOnFiredParam: boolean;
+  firedParamKeys: Set<string>;
+  sawFalseParamKeys: Set<string>;
   sawSelfLoop: boolean;
   sawBoundPruned: boolean;
 };
@@ -478,10 +481,11 @@ function validateAndKey(value: unknown, label: string): string {
 function freezeAndDeduplicateParams(
   rawParams: readonly unknown[],
   label: string,
-): { readonly params: readonly unknown[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
+): { readonly params: readonly unknown[]; readonly paramKeys: readonly string[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
   const seen = new Set<object>([rawParams]);
   const path: PathSegment[] = [];
   const unique: unknown[] = [];
+  const paramKeys: string[] = [];
   const itemKeys = new Set<string>();
   const len = rawParams.length;
   let fullKey = '[';
@@ -499,10 +503,11 @@ function freezeAndDeduplicateParams(
     if (!itemKeys.has(child.key)) {
       itemKeys.add(child.key);
       unique.push(child.value);
+      paramKeys.push(child.key);
     }
   }
   seen.delete(rawParams);
-  return { params: unique, key: `${fullKey}]`, itemKeys };
+  return { params: unique, paramKeys, key: `${fullKey}]`, itemKeys };
 }
 
 function canonicalKey(value: unknown): string {
@@ -715,6 +720,7 @@ function evaluateStateTransitions<W>(
     const stats = hooks.actionStats?.get(entry.key);
     const hasParams = entry.spec.params !== undefined;
     let paramList: readonly unknown[] = [undefined];
+    let paramKeys: readonly string[] | undefined = undefined;
 
     if (hasParams) {
       const label = `Action "${entry.name}" params()`;
@@ -727,18 +733,31 @@ function evaluateStateTransitions<W>(
         const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`), label);
         if (deduped.key !== p2Key) hooks.failDeterminism(label);
       }
-      if (stats !== undefined && deduped.params.length >= 2) stats.sawMultiParams = true;
       paramList = deduped.params;
+      paramKeys = deduped.paramKeys;
     }
 
-    for (const param of paramList) {
+    for (let pi = 0; pi < paramList.length; pi += 1) {
+      const param = paramList[pi];
+      const paramKey = paramKeys !== undefined ? paramKeys[pi]! : undefined;
       if (entry.spec.when !== undefined) {
         const label = `Action "${entry.name}" when()`;
         const enabled = hooks.runBool(() => entry.spec.when!(state, param), label);
         if (enabled) {
           if (stats !== undefined) stats.sawTrue = true;
         } else {
-          if (stats !== undefined) stats.sawFalse = true;
+          if (stats !== undefined) {
+            stats.sawFalse = true;
+            if (paramKey !== undefined && !stats.sawFalseOnFiredParam) {
+              if (stats.firedParamKeys.has(paramKey)) {
+                stats.sawFalseOnFiredParam = true;
+                stats.sawFalseParamKeys.clear();
+                if (stats.sawMultiFiredParams) stats.firedParamKeys.clear();
+              } else {
+                stats.sawFalseParamKeys.add(paramKey);
+              }
+            }
+          }
           continue;
         }
       }
@@ -764,7 +783,26 @@ function evaluateStateTransitions<W>(
         if (stats !== undefined) stats.sawSelfLoop = true;
       } else {
         hasNonSelfOut = true;
-        if (stats !== undefined) stats.fired = true;
+        if (stats !== undefined) {
+          stats.fired = true;
+          if (paramKey !== undefined) {
+            const needFalseCheck = entry.spec.when !== undefined && !stats.sawFalseOnFiredParam;
+            if (!stats.sawMultiFiredParams || needFalseCheck) {
+              stats.firedParamKeys.add(paramKey);
+              if (!stats.sawMultiFiredParams && stats.firedParamKeys.size >= 2) {
+                stats.sawMultiFiredParams = true;
+              }
+              if (needFalseCheck && stats.sawFalseParamKeys.has(paramKey)) {
+                stats.sawFalseOnFiredParam = true;
+                stats.sawFalseParamKeys.clear();
+              }
+              if (stats.sawMultiFiredParams && (entry.spec.when === undefined || stats.sawFalseOnFiredParam)) {
+                stats.firedParamKeys.clear();
+                stats.sawFalseParamKeys.clear();
+              }
+            }
+          }
+        }
       }
       if (!onTransition({ entry, stepInfo, nextState: fn1, nextKey, isSelfLoop })) {
         stoppedEarly = true;
@@ -833,7 +871,10 @@ function explore<W>(
         fired: false,
         sawTrue: false,
         sawFalse: false,
-        sawMultiParams: false,
+        sawMultiFiredParams: false,
+        sawFalseOnFiredParam: false,
+        firedParamKeys: new Set<string>(),
+        sawFalseParamKeys: new Set<string>(),
         sawSelfLoop: false,
         sawBoundPruned: false,
       });
@@ -1348,10 +1389,20 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       }
       if (entry.spec.when !== undefined) {
         if (!stats.sawTrue) failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" when() was never true` });
-        if (!stats.sawFalse) failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" when() was never false` });
+        if (!stats.sawFalse) {
+          failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" when() was never false` });
+        } else if (entry.spec.params !== undefined && !stats.sawFalseOnFiredParam) {
+          failures.push({
+            kind: 'vacuity',
+            message: `${entry.kind} "${entry.name}" when() was never false for any firing parameter`,
+          });
+        }
       }
-      if (entry.spec.params !== undefined && !stats.sawMultiParams) {
-        failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" params() never returned >= 2 distinct values` });
+      if (entry.spec.params !== undefined && !stats.sawMultiFiredParams) {
+        failures.push({
+          kind: 'vacuity',
+          message: `${entry.kind} "${entry.name}" params() fired fewer than 2 distinct parameter values on non-self-loop in-bound transitions`,
+        });
       }
     }
     if (spec.terminal !== undefined) {
