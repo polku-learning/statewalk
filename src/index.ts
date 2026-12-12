@@ -269,6 +269,10 @@ type EvalHooks = {
   readonly actionStats?: ReadonlyMap<string, ActionStats>;
   readonly terminalStats?: TerminalStats;
 };
+type ExploreMode =
+  | { readonly kind: 'base' }
+  | { readonly kind: 'reversed'; readonly referenceKeys: ReadonlyMap<string, number> }
+  | { readonly kind: 'fault'; readonly faultName: string; readonly stopWhenBroken: ReadonlySet<string> };
 type ExploreOutcome<W> = {
   readonly states: number;
   readonly edges: number;
@@ -793,13 +797,15 @@ function evaluateStateTransitions<W>(
 function explore<W>(
   spec: ModelSpec<W>,
   maxStates: number,
-  faultName?: string,
-  reverseActions = false,
-  stopWhenBroken?: ReadonlySet<string>,
-  collectVacuity = true,
-  referenceKeys?: ReadonlyMap<string, number>,
-  retainKeys = false,
+  mode: ExploreMode,
 ): ExploreOutcome<W> {
+  const faultName = mode.kind === 'fault' ? mode.faultName : undefined;
+  const reverseActions = mode.kind === 'reversed';
+  const stopWhenBroken = mode.kind === 'fault' ? mode.stopWhenBroken : undefined;
+  const collectVacuity = mode.kind === 'base';
+  const referenceKeys = mode.kind === 'reversed' ? mode.referenceKeys : undefined;
+  const retainKeys = mode.kind === 'base';
+  const doubleCheck = mode.kind !== 'reversed';
   const actions = listActions(spec, reverseActions);
   const invariantNames = Object.keys(spec.invariants);
   const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
@@ -821,7 +827,8 @@ function explore<W>(
     (stopWhenBroken === undefined ||
       stopWhenBroken.size === 0 ||
       reachNames.some((name) => stopWhenBroken.has(name)));
-  const inEdges: (number[] | undefined)[] | undefined = needReachable ? [] : undefined;
+  const deferReachable = hasReachable && !needReachable;
+  const inEdges: (number[] | undefined)[] | undefined = hasReachable ? [] : undefined;
   let reachCapacity = needReachable ? Math.min(maxStates, 64) : 0;
   const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
   let totalEdges = 0;
@@ -892,6 +899,7 @@ function explore<W>(
     if (b1 !== b2) return fail('determinism', `${label} is non-deterministic`, nodeId, extraStep, property);
     return b1;
   };
+  const checkBool = doubleCheck ? runDetBool : runBool;
   const allTargetsBroken = (): boolean => {
     if (stopWhenBroken === undefined || stopWhenBroken.size === 0) return false;
     for (const prop of stopWhenBroken) {
@@ -902,7 +910,7 @@ function explore<W>(
   const checkInvariantsAt = (nodeId: number, state: W): void => {
     for (const invName of invariantNames) {
       const inv = spec.invariants[invName]!;
-      if (!runDetBool(() => inv.holds(state), `Invariant "${invName}"`, nodeId, undefined, invName)) {
+      if (!checkBool(() => inv.holds(state), `Invariant "${invName}"`, nodeId, undefined, invName)) {
         recordViolation(violations, failures, invName, 'invariant', inv.claim, () => buildTrace(nodes, nodeId, undefined, faultName));
       }
     }
@@ -926,7 +934,7 @@ function explore<W>(
         try { return freezeAndKey(spec.init[i]!, `init[${i}]`); }
         catch (err) { return fail('soundness', `Invalid init state: ${errorMessage(err)}`); }
       })();
-      if (spec.bound !== undefined && !runDetBool(() => spec.bound!(frozenInit.value), 'bound()')) {
+      if (spec.bound !== undefined && !checkBool(() => spec.bound!(frozenInit.value), 'bound()')) {
         fail('soundness', `init[${i}] violates bound()`);
       }
       if (initPaths !== undefined) {
@@ -952,9 +960,9 @@ function explore<W>(
 
     let currentNodeId = 0;
     const evalHooks: EvalHooks = {
-      doubleCheck: true,
+      doubleCheck,
       runGuard: (fn, label, extraStep) => runGuard(fn, label, currentNodeId, extraStep),
-      runBool: (fn, label, extraStep) => runDetBool(fn, label, currentNodeId, extraStep),
+      runBool: (fn, label, extraStep) => checkBool(fn, label, currentNodeId, extraStep),
       failDeterminism: (label, extraStep) => fail('determinism', `${label} is non-deterministic`, currentNodeId, extraStep),
       failSoundness: (message) => fail('soundness', message, currentNodeId),
       ...(actionStats !== undefined ? { actionStats } : {}),
@@ -974,7 +982,7 @@ function explore<W>(
         if (spec.steps !== undefined) {
           for (const stepName of stepNames) {
             const stepInv = spec.steps[stepName]!;
-            if (!runDetBool(() => stepInv.holds(uState, t.stepInfo, t.nextState), `Step invariant "${stepName}"`, u.id, t.stepInfo, stepName)) {
+            if (!checkBool(() => stepInv.holds(uState, t.stepInfo, t.nextState), `Step invariant "${stepName}"`, u.id, t.stepInfo, stepName)) {
               recordViolation(violations, failures, stepName, 'step', stepInv.claim, () => buildTrace(nodes, u.id, t.stepInfo, faultName));
             }
           }
@@ -1050,22 +1058,40 @@ function explore<W>(
         for (let r = 0; r < reachNames.length; r += 1) {
           const reachName = reachNames[r]!;
           const reachSpec = spec.reachable![reachName]!;
-          if (runDetBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName)) {
+          if (checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName)) {
             reachGoals[r]![u.id] = 1;
           }
         }
       }
 
-      if (u.parentId !== null) {
+      if (u.parentId !== null && !deferReachable) {
         u.state = undefined;
       }
     }
 
-    if (!stoppedEarly && hasReachable && !needReachable && !failures.some(isHardFailure)) {
-      return explore(spec, maxStates, faultName, reverseActions, undefined, collectVacuity, referenceKeys, retainKeys);
+    let runReachableBfs = !stoppedEarly && needReachable;
+    if (!stoppedEarly && deferReachable && !failures.some(isHardFailure)) {
+      for (let r = 0; r < reachNames.length; r += 1) {
+        reachGoals.push(new Uint8Array(nodes.length));
+      }
+      for (let i = 0; i < nodes.length; i += 1) {
+        const node = nodes[i]!;
+        const nodeState = node.state!;
+        for (let r = 0; r < reachNames.length; r += 1) {
+          const reachName = reachNames[r]!;
+          const reachSpec = spec.reachable![reachName]!;
+          if (checkBool(() => reachSpec.goal(nodeState), `Reachable "${reachName}" goal()`, node.id, undefined, reachName)) {
+            reachGoals[r]![node.id] = 1;
+          }
+        }
+        if (node.parentId !== null) {
+          node.state = undefined;
+        }
+      }
+      runReachableBfs = true;
     }
 
-    if (!stoppedEarly && needReachable) {
+    if (runReachableBfs) {
       for (let r = 0; r < reachNames.length; r += 1) {
         const reachName = reachNames[r]!;
         const reachSpec = spec.reachable![reachName]!;
@@ -1305,7 +1331,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false, undefined, true, undefined, true));
+  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, { kind: 'base' }));
   failures.push(...base.failures);
 
   const subjectCallsSummary: Record<string, readonly string[]> = {};
@@ -1318,7 +1344,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   }
 
   if (!base.failures.some(isHardFailure)) {
-    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, undefined, true, undefined, false, base.keyToId, false));
+    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, { kind: 'reversed', referenceKeys: base.keyToId! }));
     base.keyToId = undefined;
     const revHardFailures = rev.failures.filter(isHardFailure);
     if (revHardFailures.length > 0) {
@@ -1417,7 +1443,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
 
-      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken, false));
+      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, { kind: 'fault', faultName, stopWhenBroken }));
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
           failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
