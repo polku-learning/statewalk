@@ -117,20 +117,24 @@ function resolveLocalModule(fromFile: string, specifier: string): string | undef
   const basePath = resolve(dirname(fromFile), specifier);
   const candidates: string[] = [basePath];
   if (basePath.endsWith('.js')) {
-    candidates.push(`${basePath.slice(0, -3)}.ts`);
+    candidates.push(`${basePath.slice(0, -3)}.ts`, `${basePath.slice(0, -3)}.d.ts`);
   } else if (basePath.endsWith('.mjs')) {
-    candidates.push(`${basePath.slice(0, -4)}.mts`);
+    candidates.push(`${basePath.slice(0, -4)}.mts`, `${basePath.slice(0, -4)}.d.mts`);
   } else if (basePath.endsWith('.cjs')) {
-    candidates.push(`${basePath.slice(0, -4)}.cts`);
+    candidates.push(`${basePath.slice(0, -4)}.cts`, `${basePath.slice(0, -4)}.d.cts`);
   } else {
     candidates.push(
       `${basePath}.ts`,
+      `${basePath}.d.ts`,
       `${basePath}.js`,
       `${basePath}.mts`,
+      `${basePath}.d.mts`,
       `${basePath}.mjs`,
       `${basePath}.cts`,
+      `${basePath}.d.cts`,
       `${basePath}.cjs`,
       join(basePath, 'index.ts'),
+      join(basePath, 'index.d.ts'),
       join(basePath, 'index.js'),
     );
   }
@@ -189,6 +193,13 @@ function findWorkersImportViolations(entryFile: string): string[] {
           const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
           violations.push(`${resolvedFile}:${line}: non-literal import=require specifier`);
         }
+      } else if (ts.isImportTypeNode(node)) {
+        if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+          inspectSpecifier(node.argument.literal.text, node);
+        } else {
+          const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+          violations.push(`${resolvedFile}:${line}: non-literal import() type specifier`);
+        }
       } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         const firstArg = node.arguments[0];
         if (node.arguments.length === 1 && firstArg !== undefined && ts.isStringLiteralLike(firstArg)) {
@@ -196,6 +207,14 @@ function findWorkersImportViolations(entryFile: string): string[] {
         } else {
           const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
           violations.push(`${resolvedFile}:${line}: non-literal dynamic import()`);
+        }
+      } else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'require') {
+        const firstArg = node.arguments[0];
+        if (node.arguments.length === 1 && firstArg !== undefined && ts.isStringLiteralLike(firstArg)) {
+          inspectSpecifier(firstArg.text, node);
+        } else {
+          const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+          violations.push(`${resolvedFile}:${line}: non-literal require()`);
         }
       }
       ts.forEachChild(node, visit);
@@ -240,7 +259,7 @@ function runCli(
   return runCmd(execPath, [CLI_PATH, ...args], cwd, extraEnv);
 }
 
-test('Static Workers-safety and AST hygiene checks on src/, test/, dist/index.js, and package.json', () => {
+test('Static Workers-safety and AST hygiene checks on src/, test/, dist/index.js, dist/index.d.ts, and package.json', () => {
   assert.deepEqual(Object.keys(statewalk).sort(), ['check', 'model', 'replay', 'uses']);
 
   const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as {
@@ -267,6 +286,7 @@ test('Static Workers-safety and AST hygiene checks on src/, test/, dist/index.js
 
   assert.deepEqual(findWorkersImportViolations(resolve(REPO_ROOT, 'src/index.ts')), []);
   assert.deepEqual(findWorkersImportViolations(resolve(REPO_ROOT, 'dist/index.js')), []);
+  assert.deepEqual(findWorkersImportViolations(resolve(REPO_ROOT, 'dist/index.d.ts')), []);
 
   const srcCli = readFileSync(resolve(REPO_ROOT, 'src/cli.ts'), 'utf8');
   assert.equal(srcCli.includes('localeCompare'), false, 'src/cli.ts must not use localeCompare');
@@ -368,8 +388,120 @@ test('Workers import-graph checker rejects node:, bare built-ins, side-effects, 
     );
     assert.equal(transitive.length, 1);
     assert.match(transitive[0] ?? '', /forbidden Node built-in import "crypto"/);
+
+    const importTypeNodeBuiltin = checkFixture(
+      { 'index.ts': 'export type Stats = import("node:fs").Stats;\n' },
+      'index.ts',
+    );
+    assert.equal(importTypeNodeBuiltin.length, 1);
+    assert.match(importTypeNodeBuiltin[0] ?? '', /forbidden Node built-in import "node:fs"/);
+
+    const importTypeBareBuiltin = checkFixture(
+      { 'index.d.ts': 'export type Stats = import("fs").Stats;\n' },
+      'index.d.ts',
+    );
+    assert.equal(importTypeBareBuiltin.length, 1);
+    assert.match(importTypeBareBuiltin[0] ?? '', /forbidden Node built-in import "fs"/);
+
+    const importTypeNonLiteral = checkFixture(
+      { 'index.ts': 'export type Bad = import(number).Foo;\n' },
+      'index.ts',
+    );
+    assert.equal(importTypeNonLiteral.length, 1);
+    assert.match(importTypeNonLiteral[0] ?? '', /non-literal import\(\) type specifier/);
+
+    const importTypeTransitive = checkFixture(
+      {
+        'index.d.ts': 'export type Leaf = import("./leaf.js").Leaf;\n',
+        'leaf.d.ts': 'export type Leaf = import("node:path").ParsedPath;\n',
+      },
+      'index.d.ts',
+    );
+    assert.equal(importTypeTransitive.length, 1);
+    assert.match(importTypeTransitive[0] ?? '', /forbidden Node built-in import "node:path"/);
+
+    const requireNodeBuiltin = checkFixture(
+      { 'index.ts': 'export const fsMod = require("node:fs");\n' },
+      'index.ts',
+    );
+    assert.equal(requireNodeBuiltin.length, 1);
+    assert.match(requireNodeBuiltin[0] ?? '', /forbidden Node built-in import "node:fs"/);
+
+    const requireBareBuiltin = checkFixture(
+      { 'index.ts': 'export const fsMod = require("fs");\n' },
+      'index.ts',
+    );
+    assert.equal(requireBareBuiltin.length, 1);
+    assert.match(requireBareBuiltin[0] ?? '', /forbidden Node built-in import "fs"/);
+
+    const requireNonLiteral = checkFixture(
+      { 'index.ts': 'export const load = (x: string) => require(x);\n' },
+      'index.ts',
+    );
+    assert.equal(requireNonLiteral.length, 1);
+    assert.match(requireNonLiteral[0] ?? '', /non-literal require/);
+
+    const requireTemplate = checkFixture(
+      { 'index.ts': 'export const load = (x: string) => require(`node:${x}`);\n' },
+      'index.ts',
+    );
+    assert.equal(requireTemplate.length, 1);
+    assert.match(requireTemplate[0] ?? '', /non-literal require/);
+
+    const requireTransitive = checkFixture(
+      {
+        'index.js': 'export const leaf = require("./leaf.js");\n',
+        'leaf.js': 'export const fsMod = require("node:fs");\n',
+      },
+      'index.js',
+    );
+    assert.equal(requireTransitive.length, 1);
+    assert.match(requireTransitive[0] ?? '', /forbidden Node built-in import "node:fs"/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Workers-isolated tsconfig.lib.json build rejects Node globals, require, and inline node:* type imports', () => {
+  const probes: readonly { readonly name: string; readonly target: 'src/index.ts' | 'src/brand.ts'; readonly snippet: string }[] = [
+    { name: 'process.env', target: 'src/index.ts', snippet: '\nexport const probeProcessEnv = process.env;\n' },
+    { name: 'Buffer.from', target: 'src/index.ts', snippet: '\nexport const probeBufferFrom = Buffer.from("statewalk");\n' },
+    {
+      name: 'process.getBuiltinModule',
+      target: 'src/brand.ts',
+      snippet: '\nexport const probeGetBuiltin = process.getBuiltinModule("node:fs");\n',
+    },
+    { name: 'require("node:fs")', target: 'src/index.ts', snippet: '\nexport const probeRequire = require("node:fs");\n' },
+    { name: 'import("node:fs").Stats', target: 'src/index.ts', snippet: '\nexport type ProbeNodeStats = import("node:fs").Stats;\n' },
+  ];
+
+  const rootTmp = mkdtempSync(join(tmpdir(), 'statewalk-workers-tsconfig-'));
+  try {
+    const buildDir = join(rootTmp, 'probe-build');
+    mkdirSync(buildDir, { recursive: true });
+    cpSync(resolve(REPO_ROOT, 'package.json'), join(buildDir, 'package.json'));
+    cpSync(resolve(REPO_ROOT, 'tsconfig.json'), join(buildDir, 'tsconfig.json'));
+    cpSync(resolve(REPO_ROOT, 'tsconfig.lib.json'), join(buildDir, 'tsconfig.lib.json'));
+    cpSync(resolve(REPO_ROOT, 'src'), join(buildDir, 'src'), { recursive: true });
+    symlinkSync(resolve(REPO_ROOT, 'node_modules'), join(buildDir, 'node_modules'), 'dir');
+
+    const originals: Readonly<Record<'src/index.ts' | 'src/brand.ts', string>> = {
+      'src/index.ts': readFileSync(join(buildDir, 'src/index.ts'), 'utf8'),
+      'src/brand.ts': readFileSync(join(buildDir, 'src/brand.ts'), 'utf8'),
+    };
+
+    for (const probe of probes) {
+      const targetPath = join(buildDir, probe.target);
+      writeFileSync(targetPath, originals[probe.target] + probe.snippet, 'utf8');
+      try {
+        const res = runCmd('npm', ['run', 'build'], buildDir);
+        assert.notEqual(res.status, 0, `expected npm run build to reject ${probe.name}`);
+      } finally {
+        writeFileSync(targetPath, originals[probe.target], 'utf8');
+      }
+    }
+  } finally {
+    rmSync(rootTmp, { recursive: true, force: true });
   }
 });
 
@@ -880,6 +1012,7 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
 
     cpSync(resolve(REPO_ROOT, 'package.json'), join(buildDir, 'package.json'));
     cpSync(resolve(REPO_ROOT, 'tsconfig.json'), join(buildDir, 'tsconfig.json'));
+    cpSync(resolve(REPO_ROOT, 'tsconfig.lib.json'), join(buildDir, 'tsconfig.lib.json'));
     cpSync(resolve(REPO_ROOT, 'src'), join(buildDir, 'src'), { recursive: true });
     symlinkSync(resolve(REPO_ROOT, 'node_modules'), join(buildDir, 'node_modules'), 'dir');
     const staleFile = join(buildDir, 'dist', 'stale-artifact.js');
