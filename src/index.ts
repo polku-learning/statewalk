@@ -1310,11 +1310,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
 
   const subjectCallsSummary: Record<string, readonly string[]> = {};
   for (const [subjectName, handle] of subjectsMap.entries()) {
-    const called = Array.from(baselineCalls.get(handle) ?? []).sort();
-    subjectCallsSummary[subjectName] = called;
-    if (called.length === 0) {
-      failures.push({ kind: 'vacuity', message: `Subject "${subjectName}" (uses() module) had 0 invoked functions during exploration` });
-    }
+    subjectCallsSummary[subjectName] = Array.from(baselineCalls.get(handle) ?? []).sort();
   }
 
   if (!base.failures.some(isHardFailure)) {
@@ -1338,6 +1334,11 @@ export function check<W>(m: Model<W>): CheckResult<W> {
 
   const hardFail = failures.some(isHardFailure);
   if (!hardFail) {
+    for (const [subjectName, handle] of subjectsMap.entries()) {
+      if ((baselineCalls.get(handle)?.size ?? 0) === 0) {
+        failures.push({ kind: 'vacuity', message: `Subject "${subjectName}" (uses() module) had 0 invoked functions during exploration` });
+      }
+    }
     for (const entry of listActions(spec)) {
       const stats = base.actionStats!.get(entry.key)!;
       if (!stats.fired) {
