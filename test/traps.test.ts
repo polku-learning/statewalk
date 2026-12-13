@@ -905,3 +905,104 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   assert.equal(replayStateKeyScans, 2 + replayNextCalls);
 });
 
+test('check() and replay() reject undefined, non-function, and non-plain-object fault swaps before executing transitions', () => {
+  const prod = uses(counterProd);
+
+  const invalidCases: readonly { readonly label: string; readonly swap: unknown; readonly expectedType: string }[] = [
+    { label: 'undefined', swap: { 'counter.inc': undefined }, expectedType: 'undefined' },
+    { label: 'null', swap: { 'counter.inc': null }, expectedType: 'null' },
+    { label: 'number', swap: { 'counter.inc': 42 }, expectedType: 'number' },
+    { label: 'object', swap: { 'counter.inc': {} }, expectedType: 'object' },
+  ];
+
+  for (const { label, swap, expectedType } of invalidCases) {
+    let replayNextCalls = 0;
+    const m = model<{ readonly n: number }>({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          when: (w) => w.n < 2,
+          next: (w) => {
+            replayNextCalls += 1;
+            return { n: prod.inc(w.n) };
+          },
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+      terminal: (w) => w.n === 2,
+      faults: {
+        badSwap: {
+          swap: swap as unknown as Readonly<Record<string, (...args: never[]) => unknown>>,
+          breaks: ['bounded'],
+        },
+      },
+    });
+
+    const checkRes = check(m);
+    assert.equal(checkRes.verdict, 'invalid_model', `check() should reject ${label} swap`);
+    assert.equal(
+      checkRes.failures.some((f) => f.kind === 'soundness'),
+      false,
+      `check() must not crash with soundness failure for ${label} swap: ${JSON.stringify(checkRes.failures)}`,
+    );
+    const faultFailure = checkRes.failures.find((f) => f.kind === 'fault' && f.message.includes('badSwap'));
+    assert.ok(faultFailure !== undefined, `check() must report fault failure for ${label} swap`);
+    assert.match(faultFailure.message, /counter\.inc/);
+    assert.ok(
+      faultFailure.message.includes(expectedType),
+      `expected failure message "${faultFailure.message}" to mention "${expectedType}"`,
+    );
+
+    replayNextCalls = 0;
+    const replayRes = replay(m, {
+      init: { n: 0 },
+      steps: [{ kind: 'action', action: 'step' }],
+      fault: 'badSwap',
+    });
+    assert.equal(replayRes.status, 'error', `replay() should error for ${label} swap`);
+    assert.deepEqual(replayRes.states, []);
+    assert.equal(replayRes.failedStep, undefined);
+    assert.equal(replayNextCalls, 0);
+    assert.equal(replayRes.error, faultFailure.message);
+  }
+
+  for (const badSwapContainer of [null, 42, [() => 1]] as const) {
+    const mBadContainer = model<{ readonly n: number }>({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          when: (w) => w.n < 2,
+          next: (w) => ({ n: prod.inc(w.n) }),
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+      terminal: (w) => w.n === 2,
+      faults: {
+        badContainer: {
+          swap: badSwapContainer as unknown as Readonly<Record<string, (...args: never[]) => unknown>>,
+          breaks: ['bounded'],
+        },
+      },
+    });
+
+    const checkRes = check(mBadContainer);
+    assert.equal(checkRes.verdict, 'invalid_model');
+    assert.equal(
+      checkRes.failures.some((f) => f.kind === 'fault' && f.message.includes('badContainer')),
+      true,
+    );
+
+    const replayRes = replay(mBadContainer, {
+      init: { n: 0 },
+      steps: [{ kind: 'action', action: 'step' }],
+      fault: 'badContainer',
+    });
+    assert.equal(replayRes.status, 'error');
+    assert.deepEqual(replayRes.states, []);
+    assert.equal(replayRes.failedStep, undefined);
+  }
+});
+
+
