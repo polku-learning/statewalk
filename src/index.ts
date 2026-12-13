@@ -49,9 +49,28 @@ export type SubjectSwaps<S extends Readonly<Record<string, Record<string, unknow
         readonly [E in SubjectSwapEntries<S> as E['key']]: E['fn'];
       };
 
-export type StepInfo<ActionName extends string = string, EnvName extends string = string> =
-  | { readonly kind: 'action'; readonly action: ActionName; readonly param?: JsonValue }
-  | { readonly kind: 'environment'; readonly action: EnvName; readonly param?: JsonValue };
+type StepBranch<
+  Kind extends 'action' | 'environment',
+  Name extends string,
+  Params extends Readonly<Record<string, unknown>>,
+> = [Name] extends [never]
+  ? never
+  : string extends Name
+    ? { readonly kind: Kind; readonly action: string; readonly param?: JsonValue }
+    : {
+        [K in Name]: K extends keyof Params
+          ? [unknown] extends [Params[K]]
+            ? { readonly kind: Kind; readonly action: K; readonly param?: never }
+            : { readonly kind: Kind; readonly action: K; readonly param: Params[K] }
+          : { readonly kind: Kind; readonly action: K; readonly param?: JsonValue };
+      }[Name];
+
+export type StepInfo<
+  ActionName extends string = string,
+  EnvName extends string = string,
+  ActionParams extends Readonly<Record<string, unknown>> = Record<never, never>,
+  EnvParams extends Readonly<Record<string, unknown>> = Record<never, never>,
+> = StepBranch<'action', ActionName, ActionParams> | StepBranch<'environment', EnvName, EnvParams>;
 export type TraceStep = StepInfo;
 
 export type ActionSpec<W, P = unknown> = {
@@ -72,9 +91,15 @@ export type InvariantSpec<W> = {
   readonly claim: string;
   readonly holds: (w: W) => boolean;
 };
-export type StepInvariantSpec<W, ActionName extends string = string, EnvName extends string = string> = {
+export type StepInvariantSpec<
+  W,
+  ActionName extends string = string,
+  EnvName extends string = string,
+  ActionParams extends Readonly<Record<string, unknown>> = Record<never, never>,
+  EnvParams extends Readonly<Record<string, unknown>> = Record<never, never>,
+> = {
   readonly claim: string;
-  readonly holds: (prev: W, step: StepInfo<ActionName, EnvName>, next: W) => boolean;
+  readonly holds: (prev: W, step: NoInfer<StepInfo<ActionName, EnvName, ActionParams, EnvParams>>, next: W) => boolean;
 };
 export type ReachableSpec<W> = {
   readonly claim: string;
@@ -123,8 +148,8 @@ type TypedModelSpec<
   };
   readonly invariants: Readonly<Record<InvKey, InvariantSpec<W>>>;
   readonly steps?: string extends NoInfer<ActionKey>
-    ? Readonly<Record<string, StepInvariantSpec<W>>>
-    : Readonly<Record<StepKey, StepInvariantSpec<W, NoInfer<ActionKey>, NoInfer<EnvKey>>>>;
+    ? Readonly<Record<string, Readonly<StepInvariantSpec<W, NoInfer<ActionKey>, NoInfer<EnvKey>, NoInfer<A>, NoInfer<E>>>>>
+    : Readonly<Record<StepKey, Readonly<StepInvariantSpec<W, NoInfer<ActionKey>, NoInfer<EnvKey>, NoInfer<A>, NoInfer<E>>>>>;
   readonly reachable?: string extends NoInfer<ActionKey>
     ? Readonly<Record<string, ReachableSpec<W>>>
     : Readonly<Record<ReachKey, ReachableSpec<W>>>;
