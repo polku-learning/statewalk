@@ -1235,9 +1235,8 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
   return proxy as unknown as UsesSubject<T>;
 }
 
-export function model<
-  W,
-  S extends SubjectMap = SubjectMap,
+export function model<W>(): <
+  S extends SubjectMap,
   ActionKey extends string = string,
   A extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
   EnvKey extends string = never,
@@ -1248,10 +1247,28 @@ export function model<
 >(
   spec: TypedModelSpec<W, S, ActionKey, A, EnvKey, E, InvKey, StepKey, ReachKey> &
     (NoInfer<W> extends JsonCompatible<NoInfer<W>> ? unknown : { readonly init: readonly JsonCompatible<NoInfer<W>>[] }),
-): Model<W> {
-  const m = Object.freeze({ spec: spec as unknown as ModelSpec<W> });
-  brandModel(m);
-  return m;
+) => Model<W>;
+export function model<
+  W,
+  S extends SubjectMap,
+  ActionKey extends string = string,
+  A extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
+  EnvKey extends string = never,
+  E extends Readonly<Record<string, unknown>> = Record<never, never>,
+  InvKey extends string = string,
+  StepKey extends string = never,
+  ReachKey extends string = never,
+>(
+  spec: TypedModelSpec<W, S, ActionKey, A, EnvKey, E, InvKey, StepKey, ReachKey> &
+    (NoInfer<W> extends JsonCompatible<NoInfer<W>> ? unknown : { readonly init: readonly JsonCompatible<NoInfer<W>>[] }),
+): Model<W>;
+export function model<W>(spec?: unknown): Model<W> | ((curriedSpec: never) => Model<W>) {
+  const build = (raw: unknown): Model<W> => {
+    const m = Object.freeze({ spec: raw as ModelSpec<W> });
+    brandModel(m);
+    return m;
+  };
+  return spec === undefined ? build : build(spec);
 }
 
 export function check<W>(m: Model<W>): CheckResult<W> {

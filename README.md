@@ -116,7 +116,78 @@ npx statewalk check counter.model.ts
 `statewalk` exports 4 functions from its entrypoint (`statewalk`), with zero runtime dependencies, zero global mutable state, zero `globalThis` patching, and zero `node:*` imports so it can be imported directly in Cloudflare Workers and Node 22.18+:
 
 - `uses(prodModule)` — wraps a module object (`import * as prod from ...`) in a `Proxy` that tracks invoked functions and applies exploration-scoped function substitutions during fault verification (handling frozen module namespaces safely without Proxy invariant errors).
-- `model<W>(spec)` — defines a branded, bounded state machine with explicit `subjects` (bound `uses()` modules), `init`, `actions`, optional `environment`, `invariants`, optional 2-state `steps`, optional reverse-BFS `reachable`, `faults` (qualified `"subject.fn"` swap keys), optional `bound`, optional `terminal`, and optional `maxStates` (default `100_000`).
+- `model(spec)` / `model<W>()(spec)` — defines a branded, bounded state machine with explicit `subjects` (bound `uses()` modules), `init`, `actions`, optional `environment`, `invariants`, optional 2-state `steps`, optional reverse-BFS `reachable`, `faults` (qualified `"subject.fn"` swap keys), optional `bound`, optional `terminal`, and optional `maxStates` (default `100_000`). Use `model(spec)` when `init` describes the world shape, or curried `model<W>()(spec)` to fix an explicit world type `W` (for unions, optional fields, or empty arrays) while preserving full inference for `subjects`, `actions`, `environment`, `steps`, `reachable`, and `faults`:
+
+```ts explicit.model.ts
+import { model, uses } from 'statewalk';
+import * as counterMod from './counter.ts';
+
+type World = {
+  readonly count: number;
+  readonly status: 'open' | 'closed';
+  readonly note?: string;
+};
+
+const counter = uses(counterMod);
+
+export const explicitModel = model<World>()({
+  subjects: { counter },
+  init: [{ count: 0, status: 'open' }],
+  actions: {
+    step: {
+      when: (w) => w.status === 'open',
+      next: (w) => ({
+        count: counter.increment(w.count),
+        status: w.count + 1 === 2 ? 'closed' : 'open',
+        note: 'stepped',
+      }),
+    },
+  },
+  environment: {
+    reopen: {
+      when: (w) => w.status === 'closed',
+      next: () => ({ count: 0, status: 'open' }),
+    },
+  },
+  invariants: {
+    withinLimit: {
+      claim: 'count never exceeds 2',
+      holds: (w) => w.count <= 2,
+    },
+  },
+  faults: {
+    overshoot: {
+      swap: { 'counter.increment': (count: number) => count + 5 },
+      breaks: ['withinLimit'],
+    },
+  },
+});
+```
+
+```json explicit.model.lock.json
+{
+  "verdict": "verified",
+  "subjects": {
+    "counter": [
+      "increment"
+    ]
+  },
+  "actions": [
+    "step"
+  ],
+  "environment": [
+    "reopen"
+  ],
+  "invariants": {
+    "withinLimit": "count never exceeds 2"
+  },
+  "faults": {
+    "overshoot": {
+      "withinLimit": 1
+    }
+  }
+}
+```
 - `check(m)` — runs BFS exploration and returns a discriminated union `CheckResult<W>` with 4-valued `verdict`: `"verified" | "verified_within_bound" | "counterexample" | "invalid_model"`, enforcing mandatory, non-disableable gates:
   - **Correctness**: `invariants`, 2-state `steps`, non-terminal deadlock detection (excluding self-loops and `bound`-truncated frontier states), `bound` validation on `init` and transitions, and strict reverse-BFS `reachable` checks over explored transitions (distinguishing `"verified"` vs `"verified_within_bound"`).
   - **Soundness**: JSON-value-only states (preserving own `__proto__` safely), `deepFreeze` purity enforcement, pre-exploration model validation (>= 1 action, >= 1 property, >= 1 bound `uses()` subject, reserved `"deadlock"` property rejection), and pure determinism checks via double-execution AND reversed-action-order re-exploration (catching observable output drift and order-dependent shared mutable state with zero `globalThis` patching or global side effects; inject clocks through `uses()` for coarse-clock coverage outside the CLI).

@@ -50,8 +50,9 @@ test('Pre-exploration invalidity returns invalid_model immediately with 0 explor
     assert.ok(res.failures.some((f) => f.kind === 'soundness'));
   }
 
-  const mBareSwap = model<{ readonly n: number }>({
-    subjects: { counter: prod },
+  const wideSubjects: Readonly<Record<string, typeof prod>> = { counter: prod };
+  const mBareSwap = model<{ readonly n: number }>()({
+    subjects: wideSubjects,
     init: [{ n: 0 }],
     actions: { step: { when: (w) => w.n < 1, next: (w) => ({ n: prod.inc(w.n) }) } },
     invariants: { ok: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
@@ -194,7 +195,7 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     assert.match(rBadKind.error, /invalid step kind/);
   }
 
-  const mNegZero = model<{ readonly n: number; readonly arr: readonly number[]; readonly nested: { readonly v: number } }>({
+  const mNegZero = model<{ readonly n: number; readonly arr: readonly number[]; readonly nested: { readonly v: number } }>()({
     subjects: { counter: prod },
     init: [{ n: -0, arr: [-0], nested: { v: -0 } }],
     actions: {
@@ -242,7 +243,7 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
 test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ safety, and WeakSet isModel brand', () => {
   const prod = uses(counterProd);
 
-  const mMutate = model<{ readonly items: number[] }>({
+  const mMutate = model<{ readonly items: number[] }>()({
     subjects: { counter: prod },
     init: [{ items: [] }],
     actions: {
@@ -342,7 +343,7 @@ test('Single-pass descriptor freeze rejects getter smuggling in next(), accessor
     });
   };
 
-  const mNextGetter = model<{ readonly n: number; readonly extra?: Record<string, unknown> }>({
+  const mNextGetter = model<{ readonly n: number; readonly extra?: Record<string, unknown> }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -380,7 +381,7 @@ test('Single-pass descriptor freeze rejects getter smuggling in next(), accessor
   assert.equal(rInitGetter.verdict, 'invalid_model');
   assert.ok(rInitGetter.failures.some((f) => f.kind === 'soundness'));
 
-  const mParamsGetter = model<{ readonly n: number }>({
+  const mParamsGetter = model<{ readonly n: number }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -416,7 +417,7 @@ test('Single-pass descriptor freeze rejects getter smuggling in next(), accessor
     });
     return arr;
   };
-  const mArrayAccessor = model<{ readonly n: number; readonly items?: readonly number[] }>({
+  const mArrayAccessor = model<{ readonly n: number; readonly items?: readonly number[] }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -433,7 +434,7 @@ test('Single-pass descriptor freeze rejects getter smuggling in next(), accessor
   assert.equal(rArrayAccessor.verdict, 'invalid_model');
   assert.ok(rArrayAccessor.failures.some((f) => f.kind === 'soundness'));
 
-  const mReplayBase = model<{ readonly n: number }>({
+  const mReplayBase = model<{ readonly n: number }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -466,7 +467,7 @@ test('Single-pass descriptor freeze rejects getter smuggling in next(), accessor
   assert.equal(rReplayParam.status, 'error');
 
   const shared = { v: 0 };
-  const mDag = model<{ readonly a: { readonly v: number }; readonly b: { readonly v: number } }>({
+  const mDag = model<{ readonly a: { readonly v: number }; readonly b: { readonly v: number } }>()({
     subjects: { counter: prod },
     init: [{ a: shared, b: shared }],
     actions: {
@@ -799,7 +800,7 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   const prod = uses(counterProd);
   let nextCalls = 0;
   let paramsCalls = 0;
-  const m = model<{ readonly n: number }>({
+  const m = model<{ readonly n: number }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
@@ -865,7 +866,7 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   let replayNextCalls = 0;
   let replayStateFreezes = 0;
   let replayStateKeyScans = 0;
-  const mReplay = model<{ readonly n: number }>({
+  const mReplay = model<{ readonly n: number }>()({
     subjects: { counter: prod },
     init: [{ n: 0 }],
     actions: {
