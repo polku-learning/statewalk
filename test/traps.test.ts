@@ -324,8 +324,26 @@ test('Purity, non-JSON soundness, dot-in-key leaf path separation, __proto__ saf
   assert.equal(Object.prototype.hasOwnProperty.call(rProto.faults['overflow']!.violations['bounded']!.trace.init, '__proto__'), true);
 
   const duckFake = { spec: { subjects: {}, init: [], actions: {}, invariants: {}, faults: {} } };
+  const forgedValid = { spec: mProto.spec };
   assert.equal(isModel(mProto), true);
   assert.equal(isModel(duckFake), false);
+  assert.equal(isModel(forgedValid), false);
+
+  const trace = { init: protoInit, steps: [] };
+  const invalidCandidates: readonly unknown[] = [forgedValid, duckFake, null, undefined, 42, 'fake'];
+  for (const candidate of invalidCandidates) {
+    const checkRes = check(candidate as unknown as typeof mProto);
+    assert.equal(checkRes.verdict, 'invalid_model');
+    assert.equal(checkRes.states, 0);
+    assert.equal(checkRes.edges, 0);
+    assert.ok(checkRes.failures.some((f) => f.kind === 'soundness'));
+
+    const replayRes = replay(candidate as unknown as typeof mProto, trace);
+    assert.equal(replayRes.status, 'error');
+    assert.deepEqual(replayRes.finalState, trace.init);
+    assert.deepEqual(replayRes.states, []);
+    assert.deepEqual(replayRes.violated, []);
+  }
 });
 
 test('Single-pass descriptor freeze rejects getter smuggling in next(), accessors in init/params/arrays/replay, and preserves DAGs', () => {

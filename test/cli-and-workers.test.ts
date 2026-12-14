@@ -1566,7 +1566,7 @@ test('CLI lockfile always emits environment and records deterministic shortest c
   }
 });
 
-test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model contract probes', () => {
+test('Packed dist/index.d.ts enforces all 11 strict tsc --noEmit generic model contract probes', () => {
   const packDir = mkdtempSync(join(tmpdir(), 'statewalk-types-pack-'));
   const consumerDir = mkdtempSync(join(tmpdir(), 'statewalk-types-consumer-'));
   try {
@@ -1896,6 +1896,48 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '',
       ].join('\n'),
       true,
+    );
+
+    runTscProbe(
+      'probe-10-forged-model-check',
+      [
+        'import { check, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'const forged = {',
+        '  spec: {',
+        '    subjects: { counter: prod },',
+        '    init: [{ n: 0 }],',
+        '    actions: { step: { next: (w: { readonly n: number }) => ({ n: prod.add(w.n, 1) }) } },',
+        '    invariants: { ok: { claim: "n >= 0", holds: (w: { readonly n: number }) => w.n >= 0 } },',
+        '    faults: {},',
+        '  },',
+        '};',
+        'export const res = check(forged);',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-11-forged-model-replay',
+      [
+        'import { replay, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'const prod = uses(prodMod);',
+        'const forged = {',
+        '  spec: {',
+        '    subjects: { counter: prod },',
+        '    init: [{ n: 0 }],',
+        '    actions: { step: { next: (w: { readonly n: number }) => ({ n: prod.add(w.n, 1) }) } },',
+        '    invariants: { ok: { claim: "n >= 0", holds: (w: { readonly n: number }) => w.n >= 0 } },',
+        '    faults: {},',
+        '  },',
+        '};',
+        'export const res = replay(forged, { init: { n: 0 }, steps: [] });',
+        '',
+      ].join('\n'),
+      false,
     );
   } finally {
     rmSync(packDir, { recursive: true, force: true });
