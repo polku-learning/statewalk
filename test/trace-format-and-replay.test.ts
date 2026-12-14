@@ -405,7 +405,7 @@ test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object st
     const linearRes = runCli(['check', linearModel], dir);
     assert.equal(linearRes.status, 1);
     const totalCalls = Number(readFileSync(countFile, 'utf8'));
-    assert.equal(totalCalls, 30, `Expected 24 check calls + 6 single-pass replay calls = 30, got ${totalCalls}`);
+    assert.equal(totalCalls, 36, `Expected 24 check calls + 12 double-checked replay calls = 36, got ${totalCalls}`);
 
     const postErrorModel = join(dir, 'post-error.model.ts');
     writeFileSync(
@@ -715,9 +715,9 @@ test('replay() evaluates final-state transitions once when checking reachable an
     steps: [{ kind: 'action', action: 'step' }],
   });
   assert.equal(okRes.status, 'ok');
-  assert.equal(nextCallsByState.get(0), 1);
-  assert.equal(nextCallsByState.get(1), 1);
-  assert.equal(nextCallsByState.get(2), 1);
+  assert.equal(nextCallsByState.get(0), 2);
+  assert.equal(nextCallsByState.get(1), 2);
+  assert.equal(nextCallsByState.get(2), 2);
 
   const mUnreachable = model<{ readonly n: number }>({
     subjects: { counter: prod },
@@ -923,7 +923,7 @@ test('CLI formatTrace skips reachability BFS while preserving post-step terminal
     assert.ok(reachRes.stderr.includes('  1. [action] step -> n: 0 -> 1'), reachRes.stderr);
     assert.ok(reachRes.stderr.includes('  2. [action] step -> n: 1 -> 2'), reachRes.stderr);
     const totalCalls = Number(readFileSync(countFile, 'utf8'));
-    assert.equal(totalCalls, 35, `Expected 32 check calls + 2 step replay calls + 1 final-state eval = 35, got ${totalCalls}`);
+    assert.equal(totalCalls, 38, `Expected 32 check calls + 4 double-checked step replay calls + 2 double-checked final-state eval = 38, got ${totalCalls}`);
 
     const postErrReachModel = join(dir, 'post-err-reach.model.ts');
     writeFileSync(
@@ -955,4 +955,666 @@ test('CLI formatTrace skips reachability BFS while preserving post-step terminal
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('CLI check never prints fabricated state diffs on failing steps across all determinism failure modes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-cli-det-trace-'));
+  try {
+    writeFileSync(
+      join(dir, 'prod.ts'),
+      ['export function inc(n: number): number {', '  return n + 1;', '}', ''].join('\n'),
+      'utf8',
+    );
+
+    type DetCase = {
+      readonly name: string;
+      readonly body: string;
+      readonly mode: 'step-error' | 'post-error';
+      readonly expectedPattern: RegExp;
+    };
+
+    const cases: readonly DetCase[] = [
+      {
+        name: 'ambient-date-now-next',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*Date\.now\(\)/,
+        body: [
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) + (Date.now() % 1) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'ambient-math-random-next',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*Math\.random\(\)/,
+        body: [
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) + Math.floor(Math.random()) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'ambient-perf-now-next',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*performance\.now\(\)/,
+        body: [
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) + (performance.now() < 0 ? 1 : 0) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'ambient-crypto-uuid-next',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*crypto\.randomUUID\(\)/,
+        body: [
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0, id: "" }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n), id: crypto.randomUUID() }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'repeating-flip-next',
+        mode: 'step-error',
+        expectedPattern: /  2\. \[action\] step -> ERROR: .*non-deterministic/,
+        body: [
+          'let flip = false;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          '      when: (w) => w.n < 3,',
+          '      next: (w) => {',
+          '        if (w.n === 1) {',
+          '          flip = !flip;',
+          '          return { n: flip ? prod.inc(w.n) : prod.inc(w.n) + 1 };',
+          '        }',
+          '        return { n: prod.inc(w.n) };',
+          '      },',
+          '    },',
+          '  },',
+          '  invariants: { ok: { claim: "n <= 3", holds: (w) => w.n <= 3 } },',
+          '  terminal: (w) => w.n === 3,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'oneshot-lazy-next',
+        mode: 'step-error',
+        expectedPattern: /  2\. \[action\] step -> ERROR: .*non-deterministic/,
+        body: [
+          'let initialized = false;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          '      when: (w) => w.n < 3,',
+          '      next: (w) => {',
+          '        if (w.n === 1 && !initialized) {',
+          '          initialized = true;',
+          '          return { n: prod.inc(w.n) + 1 };',
+          '        }',
+          '        return { n: prod.inc(w.n) };',
+          '      },',
+          '    },',
+          '  },',
+          '  invariants: { ok: { claim: "n <= 3", holds: (w) => w.n <= 3 } },',
+          '  terminal: (w) => w.n === 3,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'repeating-when',
+        mode: 'post-error',
+        expectedPattern: /  error: .*when\(\) is non-deterministic/,
+        body: [
+          'let flip = false;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          '      when: (w) => {',
+          '        if (w.n === 1) {',
+          '          flip = !flip;',
+          '          return flip;',
+          '        }',
+          '        return w.n < 2;',
+          '      },',
+          '      next: (w) => ({ n: prod.inc(w.n) }),',
+          '    },',
+          '  },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'oneshot-when',
+        mode: 'post-error',
+        expectedPattern: /  error: .*when\(\) is non-deterministic/,
+        body: [
+          'let first = true;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          '      when: (w) => {',
+          '        if (w.n === 1 && first) {',
+          '          first = false;',
+          '          return false;',
+          '        }',
+          '        return w.n < 2;',
+          '      },',
+          '      next: (w) => ({ n: prod.inc(w.n) }),',
+          '    },',
+          '  },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'repeating-params',
+        mode: 'post-error',
+        expectedPattern: /  error: .*params\(\) is non-deterministic/,
+        body: [
+          'let flip = false;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          '      params: (w) => {',
+          '        if (w.n === 1) {',
+          '          flip = !flip;',
+          '          return flip ? [1, 2] : [2, 3];',
+          '        }',
+          '        return [1, 2];',
+          '      },',
+          '      when: (w) => w.n < 2,',
+          '      next: (w) => ({ n: prod.inc(w.n) }),',
+          '    },',
+          '  },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'oneshot-params',
+        mode: 'post-error',
+        expectedPattern: /  error: .*params\(\) is non-deterministic/,
+        body: [
+          'let first = true;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          '      params: (w) => {',
+          '        if (w.n === 1 && first) {',
+          '          first = false;',
+          '          return [1, 3];',
+          '        }',
+          '        return [1, 2];',
+          '      },',
+          '      when: (w) => w.n < 2,',
+          '      next: (w) => ({ n: prod.inc(w.n) }),',
+          '    },',
+          '  },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'repeating-bound',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*bound\(\) is non-deterministic/,
+        body: [
+          'let flip = false;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  bound: (w) => {',
+          '    if (w.n === 1) {',
+          '      flip = !flip;',
+          '      return flip;',
+          '    }',
+          '    return w.n <= 2;',
+          '  },',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'oneshot-bound',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*bound\(\) is non-deterministic/,
+        body: [
+          'let first = true;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  bound: (w) => {',
+          '    if (w.n === 1 && first) {',
+          '      first = false;',
+          '      return false;',
+          '    }',
+          '    return w.n <= 2;',
+          '  },',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'repeating-invariant',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*Invariant "ok" is non-deterministic/,
+        body: [
+          'let flip = false;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+          '  invariants: {',
+          '    ok: {',
+          '      claim: "n <= 2",',
+          '      holds: (w) => {',
+          '        if (w.n === 1) {',
+          '          flip = !flip;',
+          '          return flip;',
+          '        }',
+          '        return w.n <= 2;',
+          '      },',
+          '    },',
+          '  },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'oneshot-invariant',
+        mode: 'post-error',
+        expectedPattern: /  error: .*Invariant "ok" is non-deterministic/,
+        body: [
+          'let first = true;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+          '  invariants: {',
+          '    ok: {',
+          '      claim: "n <= 2",',
+          '      holds: (w) => {',
+          '        if (w.n === 1 && first) {',
+          '          first = false;',
+          '          return false;',
+          '        }',
+          '        return w.n <= 2;',
+          '      },',
+          '    },',
+          '  },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'repeating-step-inv',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*Step invariant "mono" is non-deterministic/,
+        body: [
+          'let flip = false;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  steps: {',
+          '    mono: {',
+          '      claim: "n increases",',
+          '      holds: () => {',
+          '        flip = !flip;',
+          '        return flip;',
+          '      },',
+          '    },',
+          '  },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'oneshot-step-inv',
+        mode: 'step-error',
+        expectedPattern: /  1\. \[action\] step -> ERROR: .*Step invariant "mono" is non-deterministic/,
+        body: [
+          'let first = true;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  steps: {',
+          '    mono: {',
+          '      claim: "n increases",',
+          '      holds: () => {',
+          '        if (first) {',
+          '          first = false;',
+          '          return false;',
+          '        }',
+          '        return true;',
+          '      },',
+          '    },',
+          '  },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'repeating-terminal',
+        mode: 'post-error',
+        expectedPattern: /  error: .*terminal\(\) is non-deterministic/,
+        body: [
+          'let flip = false;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => {',
+          '    if (w.n === 1) {',
+          '      flip = !flip;',
+          '      return flip;',
+          '    }',
+          '    return w.n === 2;',
+          '  },',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+      {
+        name: 'oneshot-terminal',
+        mode: 'post-error',
+        expectedPattern: /  error: .*terminal\(\) is non-deterministic/,
+        body: [
+          'let first = true;',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },',
+          '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+          '  terminal: (w) => {',
+          '    if (w.n === 1 && first) {',
+          '      first = false;',
+          '      return true;',
+          '    }',
+          '    return w.n === 2;',
+          '  },',
+          '  faults: {},',
+          '});',
+        ].join('\n'),
+      },
+    ];
+
+    for (const detCase of cases) {
+      const modelFile = join(dir, `${detCase.name}.model.ts`);
+      writeFileSync(
+        modelFile,
+        [
+          `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+          'import * as prodMod from "./prod";',
+          'const prod = uses(prodMod);',
+          detCase.body,
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const res = runCli(['check', modelFile], dir);
+      assert.equal(res.status, 1, `${detCase.name}: expected exit 1, got ${res.status}\n${res.stderr}`);
+      assert.ok(res.stderr.includes('(invalid_model)'), `${detCase.name}: expected invalid_model\n${res.stderr}`);
+      assert.ok(res.stderr.includes('- [determinism] '), `${detCase.name}: expected [determinism]\n${res.stderr}`);
+      assert.match(res.stderr, detCase.expectedPattern, `${detCase.name}: stderr mismatch\n${res.stderr}`);
+
+      const stepLines = res.stderr.split('\n').filter((line) => /^  \d+\. \[(?:action|environment)\] /.test(line));
+      if (detCase.mode === 'step-error') {
+        assert.ok(stepLines.length > 0, `${detCase.name}: expected step lines\n${res.stderr}`);
+        const lastStepLine = stepLines[stepLines.length - 1]!;
+        assert.ok(lastStepLine.includes(' -> ERROR: '), `${detCase.name}: last step must render ERROR\n${lastStepLine}`);
+        assert.equal(/ -> (?!ERROR: )/.test(lastStepLine), false, `${detCase.name}: failing step must not render state diff\n${lastStepLine}`);
+      } else {
+        assert.ok(res.stderr.includes('  error: '), `${detCase.name}: expected post-step error line\n${res.stderr}`);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('replay() enforces double-execution determinism checks and reports exact failedStep', () => {
+  const prod = uses(counterProd);
+
+  let flipNext = false;
+  const mNext = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 3,
+        next: (w) => {
+          if (w.n === 1) {
+            flipNext = !flipNext;
+            return { n: flipNext ? prod.inc(w.n) : prod.inc(w.n) + 1 };
+          }
+          return { n: prod.inc(w.n) };
+        },
+      },
+    },
+    invariants: { ok: { claim: 'n <= 3', holds: (w) => w.n <= 3 } },
+    terminal: (w) => w.n === 3,
+    faults: {},
+  });
+  const nextRes = replay(mNext, {
+    init: { n: 0 },
+    steps: [
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+    ],
+  });
+  assert.equal(nextRes.status, 'error');
+  assert.equal(nextRes.failedStep, 1);
+  assert.match(nextRes.error, /Action "step" next\(\) is non-deterministic/);
+  assert.deepEqual(nextRes.states, [{ n: 0 }, { n: 1 }]);
+
+  let flipParams = false;
+  const mParams = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        params: () => {
+          flipParams = !flipParams;
+          return flipParams ? [1, 2] : [2, 3];
+        },
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { ok: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: {},
+  });
+  const paramsRes = replay(mParams, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step', param: 1 }],
+  });
+  assert.equal(paramsRes.status, 'error');
+  assert.equal(paramsRes.failedStep, 0);
+  assert.match(paramsRes.error, /Action "step" params\(\) is non-deterministic/);
+
+  let flipWhen = false;
+  const mWhen = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: () => {
+          flipWhen = !flipWhen;
+          return flipWhen;
+        },
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { ok: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: {},
+  });
+  const whenRes = replay(mWhen, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(whenRes.status, 'error');
+  assert.equal(whenRes.failedStep, 0);
+  assert.match(whenRes.error, /Action "step" when\(\) is non-deterministic/);
+
+  let flipBound = false;
+  const mBound = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    bound: (w) => {
+      if (w.n === 1) {
+        flipBound = !flipBound;
+        return flipBound;
+      }
+      return true;
+    },
+    actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },
+    invariants: { ok: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: {},
+  });
+  const boundRes = replay(mBound, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(boundRes.status, 'error');
+  assert.equal(boundRes.failedStep, 0);
+  assert.match(boundRes.error, /bound\(\) is non-deterministic/);
+
+  let flipInv = false;
+  const mInv = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },
+    invariants: {
+      ok: {
+        claim: 'n <= 2',
+        holds: (w) => {
+          if (w.n === 1) {
+            flipInv = !flipInv;
+            return flipInv;
+          }
+          return true;
+        },
+      },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {},
+  });
+  const invRes = replay(mInv, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(invRes.status, 'error');
+  assert.equal(invRes.failedStep, 0);
+  assert.match(invRes.error, /Invariant "ok" is non-deterministic/);
+
+  let flipStepInv = false;
+  const mStepInv = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },
+    invariants: { ok: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    steps: {
+      mono: {
+        claim: 'monotonic',
+        holds: () => {
+          flipStepInv = !flipStepInv;
+          return flipStepInv;
+        },
+      },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {},
+  });
+  const stepInvRes = replay(mStepInv, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(stepInvRes.status, 'error');
+  assert.equal(stepInvRes.failedStep, 0);
+  assert.match(stepInvRes.error, /Step invariant "mono" is non-deterministic/);
+
+  let flipTerminal = false;
+  const mTerminal = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.inc(w.n) }) } },
+    invariants: { ok: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => {
+      if (w.n === 1) {
+        flipTerminal = !flipTerminal;
+        return flipTerminal;
+      }
+      return w.n === 2;
+    },
+    faults: {},
+  });
+  const termRes = replay(mTerminal, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(termRes.status, 'error');
+  assert.equal(termRes.failedStep, undefined);
+  assert.match(termRes.error, /terminal\(\) is non-deterministic/);
 });

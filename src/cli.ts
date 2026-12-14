@@ -6,7 +6,7 @@ import { argv, cwd, exit, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { isModel } from './brand.js';
 import { check, replay } from './index.js';
-import type { CheckResult, JsonValue, Model, Trace } from './index.js';
+import type { CheckFailure, CheckResult, JsonValue, Model, Trace } from './index.js';
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
 
@@ -419,8 +419,17 @@ function modelWithoutReachable(m: Model<JsonValue>): Model<JsonValue> {
   return { spec: specWithoutReachable };
 }
 
-function formatTrace(m: Model<JsonValue>, trace: Trace): string {
+function isExecutionErrorKind(kind: CheckFailure<JsonValue>['kind']): boolean {
+  return kind === 'determinism' || kind === 'purity' || kind === 'soundness';
+}
+
+function formatTrace(m: Model<JsonValue>, failure: CheckFailure<JsonValue> & { readonly trace: Trace<JsonValue> }): string {
+  const { trace } = failure;
   const replayed = replay(modelWithoutReachable(m), trace);
+  const hasReplayError = replayed.status === 'error';
+  const hasFallbackError = !hasReplayError && isExecutionErrorKind(failure.kind);
+  const errorText = hasReplayError ? replayed.error : hasFallbackError ? failure.message : undefined;
+  const errorStep = hasReplayError ? replayed.failedStep : hasFallbackError ? failure.failedStep : undefined;
   const lines: string[] = [];
   if (trace.fault !== undefined) {
     lines.push(`  fault: ${trace.fault}`);
@@ -430,15 +439,17 @@ function formatTrace(m: Model<JsonValue>, trace: Trace): string {
     const step = trace.steps[i]!;
     const paramText = step.param !== undefined ? `(${JSON.stringify(step.param)})` : '';
     let stateText = '';
-    if (replayed.status === 'error' && replayed.failedStep === i) {
-      stateText = ` -> ERROR: ${replayed.error}`;
-    } else if (i + 1 < replayed.states.length) {
-      stateText = ` -> ${formatStateDiff(replayed.states[i], replayed.states[i + 1])}`;
+    if (errorText !== undefined && errorStep === i) {
+      stateText = ` -> ERROR: ${errorText}`;
+    } else if (errorStep === undefined || i < errorStep) {
+      if (i + 1 < replayed.states.length) {
+        stateText = ` -> ${formatStateDiff(replayed.states[i], replayed.states[i + 1])}`;
+      }
     }
     lines.push(`  ${i + 1}. [${step.kind}] ${step.action}${paramText}${stateText}`);
   }
-  if (replayed.status === 'error' && (replayed.failedStep === undefined || replayed.failedStep >= trace.steps.length)) {
-    lines.push(`  error: ${replayed.error}`);
+  if (errorText !== undefined && (errorStep === undefined || errorStep >= trace.steps.length)) {
+    lines.push(`  error: ${errorText}`);
   }
   lines.push(`  trace JSON: ${JSON.stringify(trace)}`);
   return lines.join('\n');
@@ -543,9 +554,18 @@ async function main(): Promise<void> {
     }
 
     const foundModel = Array.from(foundModels)[0]!;
-    let result: CheckResult<JsonValue>;
+    let outcome: { readonly result: CheckResult<JsonValue>; readonly formattedTraces: readonly (string | undefined)[] };
     try {
-      result = withDeterministicClockAndRng(() => check(foundModel));
+      outcome = withDeterministicClockAndRng(() => {
+        const checkResult = check(foundModel);
+        const formattedTraces =
+          checkResult.verdict === 'counterexample' || checkResult.verdict === 'invalid_model'
+            ? checkResult.failures.map((failure) =>
+                failure.trace !== undefined ? formatTrace(foundModel, { ...failure, trace: failure.trace }) : undefined,
+              )
+            : [];
+        return { result: checkResult, formattedTraces };
+      });
     } catch (err) {
       if (err instanceof NonDeterministicError) {
         hasCheckFailure = true;
@@ -555,13 +575,16 @@ async function main(): Promise<void> {
       }
       throw err;
     }
+    const { result, formattedTraces } = outcome;
     if (result.verdict === 'counterexample' || result.verdict === 'invalid_model') {
       hasCheckFailure = true;
       stderr.write(`FAIL ${relPath} (${result.verdict})\n`);
-      for (const failure of result.failures) {
+      for (let i = 0; i < result.failures.length; i += 1) {
+        const failure = result.failures[i]!;
         stderr.write(`- [${failure.kind}] ${failure.message}\n`);
-        if (failure.trace !== undefined) {
-          stderr.write(`${formatTrace(foundModel, failure.trace)}\n`);
+        const traceText = formattedTraces[i];
+        if (traceText !== undefined) {
+          stderr.write(`${traceText}\n`);
         }
       }
       continue;
