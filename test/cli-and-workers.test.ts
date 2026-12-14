@@ -648,7 +648,31 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
     assert.equal('maxStates' in lockObj, false);
     assert.equal(initialLockText, JSON.stringify(lockObj, null, 2) + '\n');
 
-    assert.equal(runCli(['check'], dir).status, 0);
+    const checked = runCli(['check'], dir);
+    assert.equal(checked.status, 0, checked.stderr);
+    const coverage = (output: string): unknown => {
+      const line = output.split('\n').find((entry) => entry.startsWith('EXPLORATION '));
+      assert.ok(line, output);
+      return JSON.parse(line.slice('EXPLORATION '.length));
+    };
+    const full = {
+      file: 'counter.model.ts',
+      verdict: 'verified',
+      states: 3,
+      edges: 2,
+      truncatedByBound: 0,
+      maxShortestSteps: 2,
+      faults: { jump: { bounded: 1 } },
+    };
+    assert.deepEqual(coverage(written.stdout), full);
+    assert.deepEqual(coverage(checked.stdout), full);
+    const original = readFileSync(modelFile, 'utf8');
+    writeFileSync(modelFile, original.replace('w.n < 2', 'w.n < 1').replace('w.n === 2', 'w.n === 1'));
+    const shorter = runCli(['check'], dir);
+    assert.equal(shorter.status, 0, shorter.stderr);
+    assert.deepEqual(coverage(shorter.stdout), { ...full, states: 2, edges: 1, maxShortestSteps: 1 });
+    assert.equal(readFileSync(lockFile, 'utf8'), initialLockText);
+    writeFileSync(modelFile, original);
 
     writeFileSync(
       modelFile,
