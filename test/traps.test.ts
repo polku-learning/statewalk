@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isModel } from '../dist/brand.js';
 import { check, model, replay, uses } from '../dist/index.js';
-import type { JsonValue } from '../dist/index.js';
+import type { JsonValue, Model } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
 
 test('Pre-exploration invalidity returns invalid_model immediately with 0 explored states and no fake deadlock', () => {
@@ -80,7 +80,8 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
 
-  const unexpectedParam = replay(mBase, {
+  const wideBase: Model<{ readonly n: number }> = mBase;
+  const unexpectedParam = replay(wideBase, {
     init: { n: 0 },
     steps: [{ kind: 'action', action: 'step', param: 1 }],
   });
@@ -173,20 +174,21 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
   });
 
+  const wideWithEnv: Model<{ readonly n: number }> = mWithEnv;
   for (const protoKey of ['toString', 'constructor', 'valueOf', '__proto__']) {
-    const rFault = replay(mWithEnv, { init: { n: 0 }, steps: [], fault: protoKey });
+    const rFault = replay(wideWithEnv, { init: { n: 0 }, steps: [], fault: protoKey });
     assert.equal(rFault.status, 'error');
     assert.match(rFault.error, /Unknown fault/);
-    const rAction = replay(mWithEnv, { init: { n: 0 }, steps: [{ kind: 'action', action: protoKey }] });
+    const rAction = replay(wideWithEnv, { init: { n: 0 }, steps: [{ kind: 'action', action: protoKey }] });
     assert.equal(rAction.status, 'error');
     assert.match(rAction.error, /unknown action/);
-    const rEnv = replay(mWithEnv, { init: { n: 0 }, steps: [{ kind: 'environment', action: protoKey }] });
+    const rEnv = replay(wideWithEnv, { init: { n: 0 }, steps: [{ kind: 'environment', action: protoKey }] });
     assert.equal(rEnv.status, 'error');
     assert.match(rEnv.error, /unknown environment/);
   }
 
   for (const badKind of ['bogus', '', '__proto__']) {
-    const rBadKind = replay(mWithEnv, {
+    const rBadKind = replay(wideWithEnv, {
       init: { n: 0 },
       steps: [{ kind: badKind as unknown as 'action', action: 'tick' }],
     });
@@ -517,7 +519,7 @@ test('StepInfo and nested step.param are frozen in both check() and replay(), an
   assert.equal(checkMutateAction.verdict, 'invalid_model');
   assert.ok(checkMutateAction.failures.some((f) => f.kind === 'purity'));
 
-  const callerActionStep = { kind: 'action' as const, action: 'step' };
+  const callerActionStep = { kind: 'action' as const, action: 'step' as const };
   const replayMutateAction = replay(mMutateAction, {
     init: { n: 0 },
     steps: [callerActionStep],
@@ -557,7 +559,7 @@ test('StepInfo and nested step.param are frozen in both check() and replay(), an
   assert.ok(checkMutateParam.failures.some((f) => f.kind === 'purity'));
 
   const callerParam = { nested: { d: 1 } };
-  const callerParamStep = { kind: 'action' as const, action: 'add', param: callerParam };
+  const callerParamStep = { kind: 'action' as const, action: 'add' as const, param: callerParam };
   const replayMutateParam = replay(mMutateParam, {
     init: { n: 0 },
     steps: [callerParamStep],
@@ -594,7 +596,7 @@ test('StepInfo and nested step.param are frozen in both check() and replay(), an
 
   const replayClean = replay(mCleanStep, {
     init: { n: 0 },
-    steps: [{ kind: 'action', action: 'step', extra: 'shouldBeStripped' } as { kind: 'action'; action: string }],
+    steps: [{ kind: 'action', action: 'step', extra: 'shouldBeStripped' } as { kind: 'action'; action: 'step' }],
   });
   assert.equal(replayClean.status, 'ok');
 });
