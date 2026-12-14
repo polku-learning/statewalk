@@ -247,10 +247,17 @@ type ActionStats = {
 };
 type TerminalStats = { sawTrue: boolean; sawFalse: boolean };
 type PathSegment = string | number;
+type KeyContext = {
+  readonly seen: Set<object>;
+  readonly path: PathSegment[];
+  readonly quotedKeys: Map<string, string>;
+  readonly frozenKeys: WeakMap<object, string>;
+};
 type EvaluatedTransition<W> = {
   readonly entry: ActionEntry<W>;
   readonly stepInfo: TraceStep;
-  readonly nextState: W;
+  readonly freezeNext: () => W;
+  readonly readNextPathKey: (segments: readonly PathSegment[]) => string;
   readonly nextKey: string;
   readonly isSelfLoop: boolean;
 };
@@ -263,6 +270,7 @@ type StateEvaluation = {
 };
 type EvalHooks = {
   readonly doubleCheck: boolean;
+  readonly keyCtx: KeyContext;
   readonly runGuard: <T>(fn: () => T, label: string, extraStep?: TraceStep) => T;
   readonly runBool: (fn: () => unknown, label: string, extraStep?: TraceStep) => boolean;
   readonly failDeterminism: (label: string, extraStep?: TraceStep) => never;
@@ -295,7 +303,27 @@ class AbortExplore<W = JsonValue> extends Error {
 }
 
 const DEFAULT_MAX_STATES = 100_000;
+const MAX_QUOTED_KEYS = 4_096;
 const usesHandles = new WeakMap<object, UsesHandle>();
+
+function createKeyContext(): KeyContext {
+  return {
+    seen: new Set<object>(),
+    path: [],
+    quotedKeys: new Map<string, string>(),
+    frozenKeys: new WeakMap<object, string>(),
+  };
+}
+
+function quoteObjectKey(key: string, ctx: KeyContext): string {
+  const cached = ctx.quotedKeys.get(key);
+  if (cached !== undefined) return cached;
+  const quoted = JSON.stringify(key);
+  if (ctx.quotedKeys.size < MAX_QUOTED_KEYS) {
+    ctx.quotedKeys.set(key, quoted);
+  }
+  return quoted;
+}
 
 function resolveMaxStates(maxStates: number | undefined): { readonly value: number } | { readonly error: string } {
   if (maxStates === undefined) return { value: DEFAULT_MAX_STATES };
@@ -322,50 +350,59 @@ function formatErrorPath(label: string, path: readonly PathSegment[]): string {
 
 function freezeAndKeyValue(
   value: unknown,
-  path: PathSegment[],
   label: string,
-  seen: Set<object>,
+  ctx: KeyContext,
+  recordFrozen = true,
 ): { readonly value: unknown; readonly key: string } {
   if (value === null) return { value: null, key: 'null' };
   if (typeof value === 'boolean') return { value, key: value ? 'true' : 'false' };
   if (typeof value === 'string') return { value, key: JSON.stringify(value) };
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new Error(`Non-finite number at ${formatErrorPath(label, path)}: ${String(value)}`);
+    if (!Number.isFinite(value)) throw new Error(`Non-finite number at ${formatErrorPath(label, ctx.path)}: ${String(value)}`);
     const normalized = Object.is(value, -0) ? 0 : value;
     return { value: normalized, key: String(normalized) };
   }
   if (Array.isArray(value)) {
-    if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
-    seen.add(value);
+    const cachedKey = ctx.frozenKeys.get(value);
+    if (cachedKey !== undefined) return { value, key: cachedKey };
+    if (ctx.seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, ctx.path)}`);
+    ctx.seen.add(value);
     const len = value.length;
     const out: unknown[] = new Array(len);
     let key = '[';
     for (let i = 0; i < len; i += 1) {
       const desc = Object.getOwnPropertyDescriptor(value, i);
-      if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
+      if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, ctx.path)}[${i}]`);
       if (desc.get !== undefined || desc.set !== undefined) {
-        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
+        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, ctx.path)}[${i}]`);
       }
-      path.push(i);
-      const child = freezeAndKeyValue(desc.value, path, label, seen);
-      path.pop();
+      ctx.path.push(i);
+      const child = freezeAndKeyValue(desc.value, label, ctx, recordFrozen);
+      ctx.path.pop();
       out[i] = child.value;
       if (i > 0) key += ',';
       key += child.key;
     }
-    seen.delete(value);
-    return { value: Object.freeze(out), key: `${key}]` };
+    ctx.seen.delete(value);
+    const frozen = Object.freeze(out);
+    const arrKey = `${key}]`;
+    if (recordFrozen) ctx.frozenKeys.set(frozen, arrKey);
+    return { value: frozen, key: arrKey };
   }
   if (isPlainObject(value)) {
-    if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
-    if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
-    seen.add(value);
+    const cachedKey = ctx.frozenKeys.get(value);
+    if (cachedKey !== undefined) return { value, key: cachedKey };
+    if (ctx.seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, ctx.path)}`);
+    if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, ctx.path)}`);
+    ctx.seen.add(value);
     const keys = Object.keys(value);
     const len = keys.length;
     const dst: Record<string, unknown> = {};
     if (len === 0) {
-      seen.delete(value);
-      return { value: Object.freeze(dst), key: '{}' };
+      ctx.seen.delete(value);
+      const frozen = Object.freeze(dst);
+      if (recordFrozen) ctx.frozenKeys.set(frozen, '{}');
+      return { value: frozen, key: '{}' };
     }
     const childKeys: string[] = new Array(len);
     let isSorted = true;
@@ -373,13 +410,13 @@ function freezeAndKeyValue(
       const k = keys[i]!;
       if (i > 0 && keys[i - 1]! > k) isSorted = false;
       const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
+      if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, ctx.path)}.${k}`);
       if (desc.get !== undefined || desc.set !== undefined) {
-        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${k}`);
+        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, ctx.path)}.${k}`);
       }
-      path.push(k);
-      const child = freezeAndKeyValue(desc.value, path, label, seen);
-      path.pop();
+      ctx.path.push(k);
+      const child = freezeAndKeyValue(desc.value, label, ctx, recordFrozen);
+      ctx.path.pop();
       if (k === '__proto__') {
         Object.defineProperty(dst, k, {
           value: child.value,
@@ -392,12 +429,12 @@ function freezeAndKeyValue(
       }
       childKeys[i] = child.key;
     }
-    seen.delete(value);
+    ctx.seen.delete(value);
     let key = '{';
     if (isSorted) {
       for (let i = 0; i < len; i += 1) {
         if (i > 0) key += ',';
-        key += `${JSON.stringify(keys[i]!)}:${childKeys[i]!}`;
+        key += `${quoteObjectKey(keys[i]!, ctx)}:${childKeys[i]!}`;
       }
     } else {
       const order: number[] = new Array(len);
@@ -406,105 +443,140 @@ function freezeAndKeyValue(
       for (let i = 0; i < len; i += 1) {
         const idx = order[i]!;
         if (i > 0) key += ',';
-        key += `${JSON.stringify(keys[idx]!)}:${childKeys[idx]!}`;
+        key += `${quoteObjectKey(keys[idx]!, ctx)}:${childKeys[idx]!}`;
       }
     }
-    return { value: Object.freeze(dst), key: `${key}}` };
+    const frozen = Object.freeze(dst);
+    const objKey = `${key}}`;
+    if (recordFrozen) ctx.frozenKeys.set(frozen, objKey);
+    return { value: frozen, key: objKey };
   }
-  throw new Error(`Non-JSON value at ${formatErrorPath(label, path)}: ${Object.prototype.toString.call(value)}`);
+  throw new Error(`Non-JSON value at ${formatErrorPath(label, ctx.path)}: ${Object.prototype.toString.call(value)}`);
 }
 
-function freezeAndKey<T>(value: T, label: string): { readonly value: T; readonly key: string } {
-  const res = freezeAndKeyValue(value, [], label, new Set<object>());
-  return { value: res.value as T, key: res.key };
+function freezeAndKey<T>(value: T, label: string, ctx: KeyContext): { readonly value: T; readonly key: string } {
+  try {
+    const res = freezeAndKeyValue(value, label, ctx);
+    return { value: res.value as T, key: res.key };
+  } finally {
+    ctx.seen.clear();
+    ctx.path.length = 0;
+  }
 }
 
-function validateAndKeyValue(value: unknown, path: PathSegment[], label: string, seen: Set<object>): string {
+function validateAndKeyValue(value: unknown, label: string, ctx: KeyContext): string {
   if (value === null) return 'null';
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new Error(`Non-finite number at ${formatErrorPath(label, path)}: ${String(value)}`);
+    if (!Number.isFinite(value)) throw new Error(`Non-finite number at ${formatErrorPath(label, ctx.path)}: ${String(value)}`);
     return Object.is(value, -0) ? '0' : String(value);
   }
   if (Array.isArray(value)) {
-    if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
-    seen.add(value);
+    const cachedKey = ctx.frozenKeys.get(value);
+    if (cachedKey !== undefined) return cachedKey;
+    if (ctx.seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, ctx.path)}`);
+    ctx.seen.add(value);
     const len = value.length;
     let key = '[';
     for (let i = 0; i < len; i += 1) {
       const desc = Object.getOwnPropertyDescriptor(value, i);
-      if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
+      if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, ctx.path)}[${i}]`);
       if (desc.get !== undefined || desc.set !== undefined) {
-        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
+        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, ctx.path)}[${i}]`);
       }
-      path.push(i);
-      const childKey = validateAndKeyValue(desc.value, path, label, seen);
-      path.pop();
+      ctx.path.push(i);
+      const childKey = validateAndKeyValue(desc.value, label, ctx);
+      ctx.path.pop();
       if (i > 0) key += ',';
       key += childKey;
     }
-    seen.delete(value);
+    ctx.seen.delete(value);
     return `${key}]`;
   }
   if (isPlainObject(value)) {
-    if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
-    if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
-    seen.add(value);
+    const cachedKey = ctx.frozenKeys.get(value);
+    if (cachedKey !== undefined) return cachedKey;
+    if (ctx.seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, ctx.path)}`);
+    if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, ctx.path)}`);
+    ctx.seen.add(value);
     const keys = Object.keys(value);
-    if (keys.length > 1) keys.sort();
+    const len = keys.length;
+    if (len === 0) {
+      ctx.seen.delete(value);
+      return '{}';
+    }
+    if (len > 1) {
+      let isSorted = true;
+      for (let i = 1; i < len; i += 1) {
+        if (keys[i - 1]! > keys[i]!) {
+          isSorted = false;
+          break;
+        }
+      }
+      if (!isSorted) keys.sort();
+    }
     let key = '{';
-    for (let i = 0; i < keys.length; i += 1) {
+    for (let i = 0; i < len; i += 1) {
       const k = keys[i]!;
       const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
+      if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, ctx.path)}.${k}`);
       if (desc.get !== undefined || desc.set !== undefined) {
-        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${k}`);
+        throw new Error(`Accessor property not allowed at ${formatErrorPath(label, ctx.path)}.${k}`);
       }
-      path.push(k);
-      const childKey = validateAndKeyValue(desc.value, path, label, seen);
-      path.pop();
+      ctx.path.push(k);
+      const childKey = validateAndKeyValue(desc.value, label, ctx);
+      ctx.path.pop();
       if (i > 0) key += ',';
-      key += `${JSON.stringify(k)}:${childKey}`;
+      key += `${quoteObjectKey(k, ctx)}:${childKey}`;
     }
-    seen.delete(value);
+    ctx.seen.delete(value);
     return `${key}}`;
   }
-  throw new Error(`Non-JSON value at ${formatErrorPath(label, path)}: ${Object.prototype.toString.call(value)}`);
+  throw new Error(`Non-JSON value at ${formatErrorPath(label, ctx.path)}: ${Object.prototype.toString.call(value)}`);
 }
 
-function validateAndKey(value: unknown, label: string): string {
-  return validateAndKeyValue(value, [], label, new Set<object>());
+function validateAndKey(value: unknown, label: string, ctx: KeyContext): string {
+  try {
+    return validateAndKeyValue(value, label, ctx);
+  } finally {
+    ctx.seen.clear();
+    ctx.path.length = 0;
+  }
 }
 
 function freezeAndDeduplicateParams(
   rawParams: readonly unknown[],
   label: string,
+  ctx: KeyContext,
 ): { readonly params: readonly unknown[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
-  const seen = new Set<object>([rawParams]);
-  const path: PathSegment[] = [];
-  const unique: unknown[] = [];
-  const itemKeys = new Set<string>();
-  const len = rawParams.length;
-  let fullKey = '[';
-  for (let i = 0; i < len; i += 1) {
-    const desc = Object.getOwnPropertyDescriptor(rawParams, i);
-    if (desc === undefined) throw new Error(`Sparse array hole at ${label}[${i}]`);
-    if (desc.get !== undefined || desc.set !== undefined) {
-      throw new Error(`Accessor property not allowed at ${label}[${i}]`);
+  ctx.seen.add(rawParams);
+  try {
+    const unique: unknown[] = [];
+    const itemKeys = new Set<string>();
+    const len = rawParams.length;
+    let fullKey = '[';
+    for (let i = 0; i < len; i += 1) {
+      const desc = Object.getOwnPropertyDescriptor(rawParams, i);
+      if (desc === undefined) throw new Error(`Sparse array hole at ${label}[${i}]`);
+      if (desc.get !== undefined || desc.set !== undefined) {
+        throw new Error(`Accessor property not allowed at ${label}[${i}]`);
+      }
+      ctx.path.push(i);
+      const child = freezeAndKeyValue(desc.value, label, ctx, false);
+      ctx.path.pop();
+      if (i > 0) fullKey += ',';
+      fullKey += child.key;
+      if (!itemKeys.has(child.key)) {
+        itemKeys.add(child.key);
+        unique.push(child.value);
+      }
     }
-    path.push(i);
-    const child = freezeAndKeyValue(desc.value, path, label, seen);
-    path.pop();
-    if (i > 0) fullKey += ',';
-    fullKey += child.key;
-    if (!itemKeys.has(child.key)) {
-      itemKeys.add(child.key);
-      unique.push(child.value);
-    }
+    return { params: unique, key: `${fullKey}]`, itemKeys };
+  } finally {
+    ctx.seen.clear();
+    ctx.path.length = 0;
   }
-  seen.delete(rawParams);
-  return { params: unique, key: `${fullKey}]`, itemKeys };
 }
 
 function canonicalKey(value: unknown): string {
@@ -722,11 +794,11 @@ function evaluateStateTransitions<W>(
       const label = `Action "${entry.name}" params()`;
       const p1 = hooks.runGuard(() => entry.spec.params!(state), label);
       if (!Array.isArray(p1)) hooks.failSoundness(`${label} must return an array`);
-      const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`), label);
+      const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`, hooks.keyCtx), label);
       if (hooks.doubleCheck) {
         const p2 = hooks.runGuard(() => entry.spec.params!(state), label);
         if (!Array.isArray(p2)) hooks.failSoundness(`${label} must return an array`);
-        const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`), label);
+        const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`, hooks.keyCtx), label);
         if (deduped.key !== p2Key) hooks.failDeterminism(label);
       }
       if (stats !== undefined && deduped.params.length >= 2) stats.sawMultiParams = true;
@@ -748,17 +820,32 @@ function evaluateStateTransitions<W>(
       const stepInfo = makeStep(entry.kind, entry.name, hasParams, param);
       const nextLabel = `Action "${entry.name}" next()`;
       const n1 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
-      const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`), nextLabel, stepInfo);
+      const nextKey = hooks.runGuard(() => validateAndKey(n1, `${entry.name}.next`, hooks.keyCtx), nextLabel, stepInfo);
       if (hooks.doubleCheck) {
         const n2 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
-        const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`), nextLabel, stepInfo);
+        const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`, hooks.keyCtx), nextLabel, stepInfo);
         if (nextKey !== n2Key) hooks.failDeterminism(nextLabel, stepInfo);
       }
 
-      if (spec.bound !== undefined && !hooks.runBool(() => spec.bound!(fn1), 'bound()', stepInfo)) {
-        truncatedByBound = true;
-        if (stats !== undefined) stats.sawBoundPruned = true;
-        continue;
+      let hasFrozen = false;
+      let frozenNext: W | undefined = undefined;
+      const freezeNext = (): W => {
+        if (!hasFrozen) {
+          const frozen = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`, hooks.keyCtx), nextLabel, stepInfo);
+          if (frozen.key !== nextKey) hooks.failDeterminism(nextLabel, stepInfo);
+          frozenNext = frozen.value;
+          hasFrozen = true;
+        }
+        return frozenNext as W;
+      };
+
+      if (spec.bound !== undefined) {
+        const nextState = freezeNext();
+        if (!hooks.runBool(() => spec.bound!(nextState), 'bound()', stepInfo)) {
+          truncatedByBound = true;
+          if (stats !== undefined) stats.sawBoundPruned = true;
+          continue;
+        }
       }
 
       const isSelfLoop = nextKey === currKey;
@@ -768,7 +855,9 @@ function evaluateStateTransitions<W>(
         hasNonSelfOut = true;
         if (stats !== undefined) stats.fired = true;
       }
-      if (!onTransition({ entry, stepInfo, nextState: fn1, nextKey, isSelfLoop })) {
+      const readNextPathKey = (segments: readonly PathSegment[]): string =>
+        readPathKey(hasFrozen ? frozenNext : n1, segments);
+      if (!onTransition({ entry, stepInfo, freezeNext, readNextPathKey, nextKey, isSelfLoop })) {
         stoppedEarly = true;
         break outer;
       }
@@ -802,6 +891,7 @@ function explore<W>(
   referenceKeys?: ReadonlyMap<string, number>,
   retainKeys = false,
 ): ExploreOutcome<W> {
+  const keyCtx = createKeyContext();
   const actions = listActions(spec, reverseActions);
   const invariantNames = Object.keys(spec.invariants);
   const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
@@ -926,7 +1016,7 @@ function explore<W>(
 
     for (let i = 0; i < spec.init.length; i += 1) {
       const frozenInit = (() => {
-        try { return freezeAndKey(spec.init[i]!, `init[${i}]`); }
+        try { return freezeAndKey(spec.init[i]!, `init[${i}]`, keyCtx); }
         catch (err) { return fail('soundness', `Invalid init state: ${errorMessage(err)}`); }
       })();
       if (spec.bound !== undefined && !runDetBool(() => spec.bound!(frozenInit.value), 'bound()')) {
@@ -956,6 +1046,7 @@ function explore<W>(
     let currentNodeId = 0;
     const evalHooks: EvalHooks = {
       doubleCheck: true,
+      keyCtx,
       runGuard: (fn, label, extraStep) => runGuard(fn, label, currentNodeId, extraStep),
       runBool: (fn, label, extraStep) => runDetBool(fn, label, currentNodeId, extraStep),
       failDeterminism: (label, extraStep) => fail('determinism', `${label} is non-deterministic`, currentNodeId, extraStep),
@@ -979,10 +1070,11 @@ function explore<W>(
       head += 1;
 
       const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (t) => {
-        if (spec.steps !== undefined) {
+        if (spec.steps !== undefined && stepNames.length > 0) {
+          const nextState = t.freezeNext();
           for (const stepName of stepNames) {
             const stepInv = spec.steps[stepName]!;
-            if (!runDetBool(() => stepInv.holds(uState, t.stepInfo, t.nextState), `Step invariant "${stepName}"`, u.id, t.stepInfo, stepName)) {
+            if (!runDetBool(() => stepInv.holds(uState, t.stepInfo, nextState), `Step invariant "${stepName}"`, u.id, t.stepInfo, stepName)) {
               recordViolation(violations, failures, stepName, 'step', stepInv.claim, () => buildTrace(nodes, u.id, t.stepInfo, faultName));
             }
           }
@@ -994,14 +1086,14 @@ function explore<W>(
 
         let targetId = lookupNodeId(t.nextKey);
         if (targetId === undefined) {
-          targetId = addNode(t.nextState, t.nextKey, u.id, t.stepInfo);
+          targetId = addNode(t.freezeNext(), t.nextKey, u.id, t.stepInfo);
         }
 
         if (!t.isSelfLoop) {
           if (remainingPaths !== undefined && changedFields !== undefined && remainingPaths.length > 0) {
             for (let i = remainingPaths.length - 1; i >= 0; i -= 1) {
               const entry = remainingPaths[i]!;
-              if (readPathKey(uState, entry.segments) !== readPathKey(t.nextState, entry.segments)) {
+              if (readPathKey(uState, entry.segments) !== t.readNextPathKey(entry.segments)) {
                 changedFields.add(entry.pathKey);
                 const lastIdx = remainingPaths.length - 1;
                 if (i !== lastIdx) {
@@ -1516,7 +1608,7 @@ function checkReplayReachable<W>(
           throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
         }
         seen.add(t.nextKey);
-        queue.push({ state: t.nextState, key: t.nextKey });
+        queue.push({ state: t.freezeNext(), key: t.nextKey });
       }
       return true;
     });
@@ -1569,16 +1661,17 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
   }
 
   return withSubjectScopes(replayScopes, () => {
+    const keyCtx = createKeyContext();
     let current: W = trace.init;
     const states: W[] = [];
     const violated = new Set<string>();
     let currentStep: number | undefined = undefined;
 
     try {
-      const { value: initState, key: initKey } = freezeAndKey(trace.init, 'trace.init');
+      const { value: initState, key: initKey } = freezeAndKey(trace.init, 'trace.init', keyCtx);
       current = initState;
       let currentKey = initKey;
-      if (!spec.init.some((candidate) => validateAndKey(candidate, 'init') === initKey)) {
+      if (!spec.init.some((candidate) => validateAndKey(candidate, 'init', keyCtx) === initKey)) {
         return { status: 'error', finalState: current, states, violated: [], error: 'trace.init does not match any model init state' };
       }
       if (spec.bound !== undefined && !expectBool(spec.bound(initState), 'bound()')) {
@@ -1622,7 +1715,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         if (actionSpec.params === undefined && step.param !== undefined) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unexpected param for parameterless ${step.kind} "${step.action}"`, failedStep: i };
         }
-        const frozenParam = step.param !== undefined ? freezeAndKey(step.param, `trace.steps[${i}].param`) : undefined;
+        const frozenParam = step.param !== undefined ? freezeAndKey(step.param, `trace.steps[${i}].param`, keyCtx) : undefined;
         const param = frozenParam?.value;
         const paramKey = frozenParam?.key;
         if (actionSpec.params !== undefined) {
@@ -1633,7 +1726,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           if (!Array.isArray(rawParams)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: Action "${step.action}" params() must return an array`, failedStep: i };
           }
-          const validParams = freezeAndDeduplicateParams(rawParams, `trace.steps[${i}].params`);
+          const validParams = freezeAndDeduplicateParams(rawParams, `trace.steps[${i}].params`, keyCtx);
           if (!validParams.itemKeys.has(paramKey!)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i };
           }
@@ -1641,7 +1734,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         if (actionSpec.when !== undefined && !expectBool(actionSpec.when(current, param), `Action "${step.action}" when()`)) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i };
         }
-        const { value: next, key: nextKey } = freezeAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`);
+        const { value: next, key: nextKey } = freezeAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`, keyCtx);
         if (spec.bound !== undefined && !expectBool(spec.bound(next), 'bound()')) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i };
         }
@@ -1663,6 +1756,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       const actions = listActions(spec);
       const replayHooks: EvalHooks = {
         doubleCheck: false,
+        keyCtx,
         runGuard: (fn) => fn(),
         runBool: (fn, label) => expectBool(fn(), label),
         failDeterminism: (label) => {
@@ -1686,7 +1780,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
               return false;
             }
             seen.add(t.nextKey);
-            queue.push({ state: t.nextState, key: t.nextKey });
+            queue.push({ state: t.freezeNext(), key: t.nextKey });
           }
           return true;
         });

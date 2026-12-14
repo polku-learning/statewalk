@@ -697,4 +697,88 @@ test('Canonical key equivalence across -0, __proto__, empty objects, nested arra
   assert.equal(Object.prototype.hasOwnProperty.call(rep.finalState, '__proto__'), true);
 });
 
+test('Structurally shared nested states and unsorted object keys agree with naiveOracle and round-trip through fresh replay', () => {
+  type SharedNested = {
+    readonly count: number;
+    readonly shared: { readonly z: number; readonly a: readonly string[] };
+    readonly bag: { readonly c: number; readonly b: number; readonly a: number };
+  };
+
+  const makeSharedModel = (): Model<SharedNested> => {
+    const sub = uses(oracleSub);
+    const initStates: readonly SharedNested[] = [
+      { count: 0, shared: { z: 0, a: ['x', 'y'] }, bag: { c: 0, b: 0, a: 0 } },
+    ];
+    return model({
+      subjects: { sub },
+      init: initStates,
+      actions: {
+        bump: {
+          params: () => [1, 2],
+          when: (w, d) => w.count + d <= 4,
+          next: (w, d) => {
+            const nextCount = sub.inc(w.count, d);
+            const nextParity = nextCount % 2;
+            return nextCount % 2 === 0
+              ? {
+                  bag: { a: nextCount, b: nextParity, c: nextCount * 2 },
+                  shared: w.shared.z === nextParity ? w.shared : { z: nextParity, a: ['x', 'y'] },
+                  count: nextCount,
+                }
+              : {
+                  count: nextCount,
+                  shared: w.shared.z === nextParity ? w.shared : { a: ['y', 'x'], z: nextParity },
+                  bag: { c: nextCount * 2, b: nextParity, a: nextCount },
+                };
+          },
+        },
+      },
+      bound: (w) => w.count <= 10,
+      invariants: {
+        consistent: {
+          claim: 'count <= 4 and bag.a === count and shared.z === count % 2',
+          holds: (w) => w.count <= 4 && w.bag.a === w.count && w.shared.z === w.count % 2,
+        },
+      },
+      steps: {
+        monotone: {
+          claim: 'count strictly increases by 1 or 2',
+          holds: (prev, _step, next) => next.count > prev.count && next.count - prev.count <= 2,
+        },
+      },
+      reachable: {
+        reach4: { claim: 'can reach count === 4', goal: (w) => w.count === 4 },
+      },
+      terminal: (w) => w.count === 4,
+      faults: {
+        overshoot: { swap: { 'sub.inc': (n: number, d = 1) => n + d + 5 }, breaks: ['consistent', 'monotone', 'reach4'] },
+      },
+    });
+  };
+
+  const res = check(makeSharedModel());
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.states, 5);
+
+  const subOracle = uses(oracleSub);
+  const oracleRes = naiveOracle<S>({
+    subjects: { sub: subOracle },
+    init: [{ s: 0 }],
+    actions: {
+      bump: {
+        params: () => [1, 2],
+        when: (w, d) => w.s + (d as number) <= 4,
+        next: (w, d) => ({ s: subOracle.inc(w.s, d as number) }),
+      },
+    },
+    invariants: { consistent: { claim: 's <= 4', holds: (w) => w.s <= 4 } },
+    reachable: { reach4: { claim: 'can reach 4', goal: (w) => w.s === 4 } },
+    terminal: (w) => w.s === 4,
+    faults: {},
+  });
+  assert.equal(res.states, oracleRes.states);
+  assert.equal(res.verdict, oracleRes.verdict);
+  assert.equal(assertAllCounterexamplesRoundTrip('shared-nested-unsorted', makeSharedModel), 4);
+});
+
 

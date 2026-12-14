@@ -856,10 +856,10 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   assert.equal(res.states, 3);
   assert.equal(nextCalls % 2, 0);
   assert.equal(paramsCalls % 2, 0);
-  const expectedExploreCount = 3;
-  assert.equal(stateFreezes, expectedExploreCount + nextCalls / 2);
+  const expectedAdmittedFreezes = 9;
+  assert.equal(stateFreezes, expectedAdmittedFreezes);
   assert.equal(paramFreezes, (paramsCalls / 2) * 3);
-  assert.equal(stateKeyScans, expectedExploreCount + 1 + nextCalls);
+  assert.equal(stateKeyScans, expectedAdmittedFreezes + 1 + nextCalls);
   assert.equal(paramKeyScans, paramsCalls * 3);
 
   let replayNextCalls = 0;
@@ -902,6 +902,94 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
 
   assert.equal(rep.status, 'ok');
   assert.equal(replayStateFreezes, 1 + replayNextCalls);
-  assert.equal(replayStateKeyScans, 2 + replayNextCalls);
+  assert.equal(replayStateKeyScans, 2 + replayNextCalls * 2);
 });
+
+test('Lazy freezeNext skips freezing duplicate edges, reuses frozenKeys for structurally shared subtrees, and rejects adversarial mutation during doubleCheck', () => {
+  const prod = uses(counterProd);
+  const mHighFanout = model({
+    subjects: { counter: prod },
+    init: [{ n: 0, meta: { tag: 'even', depth: 0 } }],
+    actions: {
+      jump: {
+        params: () => [1, 2, 3, 4],
+        next: (w, d) => {
+          const nextN = prod.inc((w.n + d - 1) % 4) - 1;
+          const nextTag = nextN % 2 === 0 ? 'even' : 'odd';
+          return {
+            n: nextN,
+            meta: w.meta.tag === nextTag ? w.meta : { tag: nextTag, depth: nextN % 2 },
+          };
+        },
+      },
+    },
+    invariants: {
+      inRange: { claim: 'n in 0..3', holds: (w) => w.n >= 0 && w.n <= 3 },
+    },
+    faults: {
+      overflow: { swap: { 'counter.inc': (n: number) => n + 10 }, breaks: ['inRange'] },
+    },
+  });
+
+  const isStateObj = (v: unknown): boolean =>
+    typeof v === 'object' && v !== null && !Array.isArray(v) && Object.hasOwn(v, 'n') && Object.hasOwn(v, 'meta');
+  const isMetaObj = (v: unknown): boolean =>
+    typeof v === 'object' && v !== null && !Array.isArray(v) && Object.hasOwn(v, 'tag') && Object.hasOwn(v, 'depth');
+
+  const origFreeze = Object.freeze;
+  let stateFreezes = 0;
+  let metaFreezes = 0;
+
+  Object.freeze = (<T>(obj: T): T => {
+    if (isStateObj(obj)) stateFreezes += 1;
+    if (isMetaObj(obj)) metaFreezes += 1;
+    return origFreeze(obj);
+  }) as typeof Object.freeze;
+
+  let res: ReturnType<typeof check>;
+  try {
+    res = check(mHighFanout);
+  } finally {
+    Object.freeze = origFreeze;
+  }
+
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.states, 4);
+  assert.equal(res.edges, 16);
+  assert.ok(stateFreezes <= 10, `expected <= 10 state freezes across base+rev+fault (admitted states only), got ${stateFreezes}`);
+  assert.ok(metaFreezes <= 8, `expected <= 8 meta freezes with frozenKeys structural sharing, got ${metaFreezes}`);
+
+  let prevCandidate: { n: number } | undefined = undefined;
+  let callCount = 0;
+  const mAdversarialMutate = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => {
+          callCount += 1;
+          const nextN = prod.inc(w.n);
+          if (callCount % 2 === 1) {
+            const candidate = { n: nextN };
+            prevCandidate = candidate;
+            return candidate;
+          }
+          if (prevCandidate !== undefined) {
+            prevCandidate.n = 999;
+          }
+          return { n: nextN };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n === 2,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+
+  const advRes = check(mAdversarialMutate);
+  assert.equal(advRes.verdict, 'invalid_model');
+  assert.ok(advRes.failures.some((f) => f.kind === 'determinism'), `expected determinism failure, got ${JSON.stringify(advRes.failures)}`);
+});
+
 

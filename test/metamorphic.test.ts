@@ -353,6 +353,106 @@ const CORRUPTIONS: readonly Corruption[] = [
     },
     expectedVerdicts: ['invalid_model'],
   },
+  {
+    name: 'bound() mutation trap',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        bound: (w) => {
+          (w as Record<string, unknown>)['mutatedInBound'] = 1;
+          return base.bound !== undefined ? base.bound(w) : true;
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'steps mutation trap',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        steps: {
+          ...base.steps,
+          mutateNext: {
+            claim: 'steps cannot mutate next state',
+            holds: (_prev, _step, next) => {
+              (next as Record<string, unknown>)['mutatedInStep'] = 1;
+              return true;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'duplicate-edge accessor smuggling',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          dupAccessor: {
+            next: (w) => {
+              const out: Record<string, unknown> = { ...w };
+              const firstKey = Object.keys(out)[0]!;
+              const firstVal = out[firstKey];
+              Object.defineProperty(out, firstKey, {
+                enumerable: true,
+                get: () => firstVal,
+              });
+              return out as AnyWorld;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'duplicate-edge symbol smuggling',
+    apply: (t) => {
+      const base = t.buildClean();
+      const sym = Symbol('hidden');
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          dupSymbol: {
+            next: (w) => {
+              const out: Record<PropertyKey, unknown> = { ...w };
+              out[sym] = 1;
+              return out as AnyWorld;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'duplicate-edge sparse array hole',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          dupSparse: {
+            next: (w) => {
+              const sparse: unknown[] = [];
+              sparse.length = 1;
+              return { ...w, sparse: sparse as unknown as JsonValue };
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
 ];
 
 test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 4 reference models', () => {
@@ -389,6 +489,15 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         );
       }
       if (
+        corruption.name === 'bound() mutation trap' ||
+        corruption.name === 'steps mutation trap'
+      ) {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'purity'),
+          `${target.name} + "${corruption.name}": must trigger purity failure`,
+        );
+      }
+      if (
         corruption.name === 'array-nested constant ghost field' ||
         corruption.name === 'nested constant ghost field'
       ) {
@@ -413,7 +522,10 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
       }
       if (
         corruption.name === 'getter smuggling in next' ||
-        corruption.name === 'second-call getter smuggling in next'
+        corruption.name === 'second-call getter smuggling in next' ||
+        corruption.name === 'duplicate-edge accessor smuggling' ||
+        corruption.name === 'duplicate-edge symbol smuggling' ||
+        corruption.name === 'duplicate-edge sparse array hole'
       ) {
         assert.ok(
           mutated.failures.some((f) => f.kind === 'soundness'),
