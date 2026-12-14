@@ -183,13 +183,13 @@ type CheckResultBase<W> = {
 
 export type CheckResult<W = JsonValue> =
   | (CheckResultBase<W> & {
-      readonly verdict: 'verified';
+      readonly verdict: 'holds';
       readonly truncatedByBound: 0;
       readonly violations: readonly [];
       readonly failures: readonly [];
     })
   | (CheckResultBase<W> & {
-      readonly verdict: 'verified_within_bound';
+      readonly verdict: 'holds_within_bound';
       readonly truncatedByBound: number;
       readonly violations: readonly [];
       readonly failures: readonly [];
@@ -1472,8 +1472,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   };
   if (failures.length === 0) {
     return base.truncatedByBound > 0
-      ? { ...explored, verdict: 'verified_within_bound', truncatedByBound: base.truncatedByBound, violations: [], failures: [] }
-      : { ...explored, verdict: 'verified', truncatedByBound: 0, violations: [], failures: [] };
+      ? { ...explored, verdict: 'holds_within_bound', truncatedByBound: base.truncatedByBound, violations: [], failures: [] }
+      : { ...explored, verdict: 'holds', truncatedByBound: 0, violations: [], failures: [] };
   }
 
   const violations = Array.from(base.violations.values());

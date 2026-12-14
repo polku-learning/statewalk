@@ -140,7 +140,7 @@ test('replay() returns full state history on ok/violated traces and failedStep w
 
 test('recordViolation omits redundant leading kind prefix for invariants and deadlocks', () => {
   const queueRes = check(buildQueueOnceAck());
-  assert.equal(queueRes.verdict, 'verified');
+  assert.equal(queueRes.verdict, 'holds');
   const queueViol = queueRes.faults['ackBeforeSend']?.violations['noSilentJobLoss'];
   assert.ok(queueViol !== undefined);
   const queueReplay = replay(buildQueueOnceAck(), queueViol.trace);
@@ -148,7 +148,7 @@ test('recordViolation omits redundant leading kind prefix for invariants and dea
   assert.equal(queueReplay.states.length, queueViol.trace.steps.length + 1);
 
   const cacheRes = check(buildConfigSecretCache());
-  assert.equal(cacheRes.verdict, 'verified');
+  assert.equal(cacheRes.verdict, 'holds');
   const cacheViol = cacheRes.faults['LatchOnError']?.violations['noPermanentFailureLatch'];
   assert.ok(cacheViol !== undefined);
   const cacheReplay = replay(buildConfigSecretCache(), cacheViol.trace);
@@ -827,7 +827,7 @@ test('explore() deduplicates parallel inEdges during reverse-BFS for passing and
   });
 
   const passRes = check(mPass);
-  assert.equal(passRes.verdict, 'verified');
+  assert.equal(passRes.verdict, 'holds');
   assert.equal(passRes.states, 4);
   assert.equal(passRes.edges, 48);
   const faultViol = passRes.faults['stuckAtOne']?.violations['done'];

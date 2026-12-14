@@ -140,7 +140,7 @@ function withDeterministicClockAndRng<T>(fn: () => T): T {
 }
 
 type LockSummary = {
-  readonly verdict: 'verified' | 'verified_within_bound';
+  readonly verdict: 'holds' | 'holds_within_bound';
   readonly subjects: Readonly<Record<string, readonly string[]>>;
   readonly actions: readonly string[];
   readonly environment: readonly string[];
@@ -218,7 +218,7 @@ function sortedRecord(entries: readonly [string, string][]): Record<string, stri
 
 function buildLock(
   m: Model<JsonValue>,
-  result: Extract<CheckResult<JsonValue>, { readonly verdict: 'verified' | 'verified_within_bound' }>,
+  result: Extract<CheckResult<JsonValue>, { readonly verdict: 'holds' | 'holds_within_bound' }>,
 ): LockSummary {
   const spec = m.spec;
   const subjects: Record<string, readonly string[]> = {};

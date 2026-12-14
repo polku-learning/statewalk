@@ -33,7 +33,7 @@ function runCli(args: readonly string[], cwd: string): { readonly status: number
 
 test('Outbox passes clean and bounded checks, yields shortest counterexamples, and replays them', () => {
   const result = check(buildOutbox());
-  assert.equal(result.verdict, 'verified', JSON.stringify(result.failures, null, 2));
+  assert.equal(result.verdict, 'holds', JSON.stringify(result.failures, null, 2));
   assert.ok(result.states > 0);
   assert.ok(result.edges > 0);
 
@@ -98,7 +98,7 @@ test('Outbox passes clean and bounded checks, yields shortest counterexamples, a
     bound: (w) => w.attempts <= 2,
   });
   const boundedResult = check(boundedModel);
-  assert.equal(boundedResult.verdict, 'verified_within_bound', JSON.stringify(boundedResult.failures, null, 2));
+  assert.equal(boundedResult.verdict, 'holds_within_bound', JSON.stringify(boundedResult.failures, null, 2));
   assert.ok(boundedResult.truncatedByBound > 0);
 });
 

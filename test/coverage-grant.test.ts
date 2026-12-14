@@ -5,7 +5,7 @@ import { buildCoverageGrant } from './fixtures/reference-models.ts';
 
 test('CoverageGrant enforces 2-state steps.neverApplyWhileFrozen with zero ghost variables', () => {
   const result = check(buildCoverageGrant());
-  assert.equal(result.verdict, 'verified', JSON.stringify(result.failures, null, 2));
+  assert.equal(result.verdict, 'holds', JSON.stringify(result.failures, null, 2));
 
   const frozenViol = result.faults['skipFrozenCheck']?.violations['neverApplyWhileFrozen'];
   assert.ok(frozenViol !== undefined);

@@ -5,7 +5,7 @@ import { buildConfigSecretCache } from './fixtures/reference-models.ts';
 
 test('ConfigSecretCache models concurrent 2-request race with cacheGen + 1 and LatchOnError fault', () => {
   const result = check(buildConfigSecretCache());
-  assert.equal(result.verdict, 'verified', JSON.stringify(result.failures, null, 2));
+  assert.equal(result.verdict, 'holds', JSON.stringify(result.failures, null, 2));
 
   const latchViol = result.faults['LatchOnError']?.violations['noPermanentFailureLatch'];
   assert.ok(latchViol !== undefined);
