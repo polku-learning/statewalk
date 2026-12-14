@@ -219,7 +219,7 @@ function sortedRecord(entries: readonly [string, string][]): Record<string, stri
 function buildLock(
   m: Model<JsonValue>,
   result: Extract<CheckResult<JsonValue>, { readonly verdict: 'holds' | 'holds_within_bound' }>,
-): string {
+): LockSummary {
   const spec = m.spec;
   const subjects: Record<string, readonly string[]> = {};
   for (const subjectName of Object.keys(result.subjects).sort()) {
@@ -248,7 +248,7 @@ function buildLock(
     }
     faults[faultName] = brokenSteps;
   }
-  const summary: LockSummary = {
+  return {
     verdict: result.verdict,
     subjects,
     actions,
@@ -258,7 +258,6 @@ function buildLock(
     ...(Object.keys(reachable).length > 0 ? { reachable } : {}),
     faults,
   };
-  return JSON.stringify(summary, null, 2) + '\n';
 }
 
 function splitLines(text: string): readonly string[] {
@@ -568,7 +567,11 @@ async function main(): Promise<void> {
       continue;
     }
 
-    const expectedLock = buildLock(foundModel, result);
+    const summary = buildLock(foundModel, result);
+    const expectedLock = JSON.stringify(summary, null, 2) + '\n';
+    const { verdict, states, edges, truncatedByBound, maxShortestSteps } = result;
+    const exploration = { file: relPath, verdict, states, edges, truncatedByBound, maxShortestSteps, faults: summary.faults };
+    stdout.write(`EXPLORATION ${JSON.stringify(exploration)}\n`);
     const lockFile = lockPathFor(filePath);
     const relLock = relative(cwd(), lockFile) || lockFile;
 
