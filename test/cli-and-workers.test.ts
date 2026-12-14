@@ -584,6 +584,144 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
   assert.ok(missingPersistFalse.length > 0);
 });
 
+const CODEOWNER_TOKEN = /^@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9][A-Za-z0-9_-]*)?$/;
+
+function stripCodeownersComment(line: string): string {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      return line.slice(0, i).trim();
+    }
+  }
+  return line.trim();
+}
+
+function matchesCodeownersPattern(pattern: string, repoPath: string): boolean {
+  const normalizedPath = repoPath.replace(/^\/+/, '');
+  if (pattern === '*') {
+    return true;
+  }
+  const hasLeadingSlash = pattern.startsWith('/');
+  const withoutTrailingSlash = pattern.endsWith('/') ? pattern.slice(0, -1) : pattern;
+  const anchored = hasLeadingSlash || withoutTrailingSlash.includes('/');
+  const body = hasLeadingSlash ? pattern.slice(1) : pattern;
+  const escaped = body
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '.*')
+    .replace(/\*/g, '[^/]*');
+  const prefix = anchored ? '^' : '(?:^|/)';
+  const suffix = body.endsWith('/') ? '' : '$';
+  return new RegExp(`${prefix}${escaped}${suffix}`).test(normalizedPath);
+}
+
+function resolveCodeowners(content: string, repoPath: string): readonly string[] {
+  let matchedOwners: readonly string[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const clean = stripCodeownersComment(rawLine);
+    if (clean === '') continue;
+    const tokens = clean.split(/\s+/);
+    const pattern = tokens[0];
+    if (pattern === undefined) continue;
+    if (matchesCodeownersPattern(pattern, repoPath)) {
+      matchedOwners = tokens.slice(1);
+    }
+  }
+  return matchedOwners;
+}
+
+function findCodeownersPolicyViolations(content: string): readonly string[] {
+  const violations: string[] = [];
+  const rawLines = content.split(/\r?\n/);
+  let hasCatchAll = false;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
+    if (rawLine === undefined) continue;
+    const clean = stripCodeownersComment(rawLine);
+    if (clean === '') continue;
+
+    const tokens = clean.split(/\s+/);
+    const pattern = tokens[0];
+    if (pattern === undefined) continue;
+    const owners = tokens.slice(1);
+
+    if (owners.length === 0) {
+      violations.push(`line ${i + 1}: pattern "${pattern}" must specify at least one @owner`);
+      if (pattern === '*') {
+        hasCatchAll = false;
+      }
+      continue;
+    }
+
+    let allOwnersValid = true;
+    for (const owner of owners) {
+      if (!CODEOWNER_TOKEN.test(owner)) {
+        violations.push(`line ${i + 1}: invalid CODEOWNERS owner "${owner}" for pattern "${pattern}"`);
+        allOwnersValid = false;
+      }
+    }
+
+    if (pattern === '*') {
+      hasCatchAll = allOwnersValid;
+    }
+  }
+
+  if (!hasCatchAll) {
+    violations.push('missing catch-all "*" rule with at least one @owner');
+  }
+
+  return violations;
+}
+
+test('Static CODEOWNERS policy: catch-all default ownership with no unowned overrides', () => {
+  const codeownersPath = resolve(REPO_ROOT, '.github/CODEOWNERS');
+  assert.ok(isExistingFile(codeownersPath), 'expected .github/CODEOWNERS to exist');
+  const content = readFileSync(codeownersPath, 'utf8');
+  const violations = findCodeownersPolicyViolations(content);
+  assert.deepEqual(violations, [], `.github/CODEOWNERS violated policy:\n${violations.join('\n')}`);
+
+  const criticalPaths = [
+    'package.json',
+    'package-lock.json',
+    'tsconfig.json',
+    'tsconfig.test.json',
+    '.github/CODEOWNERS',
+    '.github/workflows/ci.yml',
+    'src/index.ts',
+    'test/cli-and-workers.test.ts',
+    'README.md',
+    'LICENSE',
+    '.gitignore',
+    'future-root-config.json',
+  ];
+  for (const criticalPath of criticalPaths) {
+    const owners = resolveCodeowners(content, criticalPath);
+    assert.ok(owners.length > 0, `expected ${criticalPath} to have at least one CODEOWNER`);
+  }
+
+  assert.ok(
+    findCodeownersPolicyViolations('/src/ @tontoko\n/test/ @tontoko\n/.github/ @tontoko\npackage.json @tontoko\n').length > 0,
+  );
+  assert.deepEqual(
+    resolveCodeowners('/src/ @tontoko\npackage.json @tontoko\n', 'package-lock.json'),
+    [],
+  );
+  assert.ok(findCodeownersPolicyViolations('# comment only\n\n   # another comment\n').length > 0);
+  assert.ok(findCodeownersPolicyViolations('package-lock.json\n').length > 0);
+  assert.ok(findCodeownersPolicyViolations('* @tontoko\npackage-lock.json\n').length > 0);
+  assert.deepEqual(resolveCodeowners('* @tontoko\npackage-lock.json\n', 'package-lock.json'), []);
+  assert.ok(findCodeownersPolicyViolations('* @tontoko\ntsconfig.json   # unowned override\n').length > 0);
+  assert.ok(findCodeownersPolicyViolations('* tontoko\n').length > 0);
+  assert.deepEqual(
+    findCodeownersPolicyViolations('# default owner\n\n* @tontoko   # catch-all  \n'),
+    [],
+  );
+});
+
 test('CLI statewalk check & --write end-to-end with extensionless TS imports, lock summary, orphan lockfiles, multi-model rejection, and exit codes', () => {
   const dir = mkdtempSync(join(tmpdir(), 'statewalk-cli-'));
   try {
