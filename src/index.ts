@@ -263,6 +263,7 @@ type StateEvaluation = {
 };
 type EvalHooks = {
   readonly doubleCheck: boolean;
+  readonly checkTerminalSoundness: boolean;
   readonly runGuard: <T>(fn: () => T, label: string, extraStep?: TraceStep) => T;
   readonly runBool: (fn: () => unknown, label: string, extraStep?: TraceStep) => boolean;
   readonly failDeterminism: (label: string, extraStep?: TraceStep) => never;
@@ -701,6 +702,20 @@ function withSubjectScopes<T>(scopes: ReadonlyMap<UsesHandle, HandleScope>, fn: 
   }
 }
 
+function assertTerminalSoundness<W>(
+  spec: ModelSpec<W>,
+  state: W,
+  hasNonSelfOut: boolean,
+  hooks: Pick<EvalHooks, 'checkTerminalSoundness' | 'runBool' | 'failSoundness'>,
+  precomputedTerminal?: boolean,
+): void {
+  if (!hooks.checkTerminalSoundness || spec.terminal === undefined || !hasNonSelfOut) return;
+  const isTerminal = precomputedTerminal ?? hooks.runBool(() => spec.terminal!(state), 'terminal()');
+  if (isTerminal) {
+    hooks.failSoundness('Terminal state has outgoing non-self-loop transitions');
+  }
+}
+
 function evaluateStateTransitions<W>(
   spec: ModelSpec<W>,
   actions: readonly ActionEntry<W>[],
@@ -787,6 +802,7 @@ function evaluateStateTransitions<W>(
       hooks.terminalStats.sawFalse = true;
     }
   }
+  assertTerminalSoundness(spec, state, hasNonSelfOut, hooks, isTerminal);
 
   const isDeadlock = !hasNonSelfOut && !truncatedByBound && !isTerminal;
   return { hasNonSelfOut, truncatedByBound, isTerminal, isDeadlock, stoppedEarly: false };
@@ -956,6 +972,7 @@ function explore<W>(
     let currentNodeId = 0;
     const evalHooks: EvalHooks = {
       doubleCheck: true,
+      checkTerminalSoundness: faultName === undefined,
       runGuard: (fn, label, extraStep) => runGuard(fn, label, currentNodeId, extraStep),
       runBool: (fn, label, extraStep) => runDetBool(fn, label, currentNodeId, extraStep),
       failDeterminism: (label, extraStep) => fail('determinism', `${label} is non-deterministic`, currentNodeId, extraStep),
@@ -1033,10 +1050,6 @@ function explore<W>(
       if (evalRes.truncatedByBound) truncatedCount += 1;
 
       if (stoppedEarly) break;
-
-      if (spec.terminal !== undefined && evalRes.isTerminal && evalRes.hasNonSelfOut && faultName === undefined) {
-        fail('soundness', 'Terminal state has outgoing non-self-loop transitions', u.id);
-      }
 
       if (evalRes.isDeadlock) {
         recordViolation(violations, failures, 'deadlock', 'deadlock', 'No non-terminal deadlock state', () => buildTrace(nodes, u.id, undefined, faultName));
@@ -1538,6 +1551,9 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
   if (subjectErrors.length > 0) {
     return { status: 'error', finalState: trace.init, states: [], violated: [], error: subjectErrors[0]! };
   }
+  if (!Array.isArray(trace.steps)) {
+    return { status: 'error', finalState: trace.init, states: [], violated: [], error: 'trace.steps must be an array' };
+  }
 
   const overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
   if (trace.fault !== undefined) {
@@ -1597,6 +1613,19 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       };
       checkInvs(current);
 
+      const replayHooks: EvalHooks = {
+        doubleCheck: false,
+        checkTerminalSoundness: trace.fault === undefined,
+        runGuard: (fn) => fn(),
+        runBool: (fn, label) => expectBool(fn(), label),
+        failDeterminism: (label) => {
+          throw new Error(`${label} is non-deterministic`);
+        },
+        failSoundness: (message) => {
+          throw new Error(message);
+        },
+      };
+
       for (let i = 0; i < trace.steps.length; i += 1) {
         currentStep = i;
         const step = trace.steps[i]!;
@@ -1645,6 +1674,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         if (spec.bound !== undefined && !expectBool(spec.bound(next), 'bound()')) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i };
         }
+        assertTerminalSoundness(spec, current, nextKey !== currentKey, replayHooks);
         if (spec.steps !== undefined) {
           const stepInfo = makeStep(step.kind, step.action, actionSpec.params !== undefined, param);
           for (const stepName of stepNames) {
@@ -1661,54 +1691,31 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       currentStep = undefined;
 
       const actions = listActions(spec);
-      const replayHooks: EvalHooks = {
-        doubleCheck: false,
-        runGuard: (fn) => fn(),
-        runBool: (fn, label) => expectBool(fn(), label),
-        failDeterminism: (label) => {
-          throw new Error(`${label} is non-deterministic`);
-        },
-        failSoundness: (message) => {
-          throw new Error(message);
-        },
-      };
-
-      try {
-        const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
-        const hasReachable = reachNames.length > 0;
-        const seen = hasReachable ? new Set<string>([currentKey]) : undefined;
-        const queue: Array<{ readonly state: W; readonly key: string }> = [];
-        let hitMaxStatesOnStart = false;
-        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (t) => {
-          if (seen !== undefined && !seen.has(t.nextKey)) {
-            if (seen.size >= maxStates) {
-              hitMaxStatesOnStart = true;
-              return false;
-            }
-            seen.add(t.nextKey);
-            queue.push({ state: t.nextState, key: t.nextKey });
+      const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
+      const hasReachable = reachNames.length > 0;
+      const seen = hasReachable ? new Set<string>([currentKey]) : undefined;
+      const queue: Array<{ readonly state: W; readonly key: string }> = [];
+      const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (t) => {
+        if (seen !== undefined && !seen.has(t.nextKey)) {
+          if (seen.size >= maxStates) {
+            throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
           }
-          return true;
-        });
-        if (evalRes.isDeadlock) violated.add('deadlock');
-        if (hasReachable && seen !== undefined) {
-          const remaining = new Set<string>(reachNames);
-          for (const name of remaining) {
-            const reachSpec = spec.reachable![name]!;
-            if (expectBool(reachSpec.goal(current), `Reachable "${name}" goal()`)) {
-              remaining.delete(name);
-            }
-          }
-          if (remaining.size > 0) {
-            if (hitMaxStatesOnStart) {
-              throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
-            }
-            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated);
+          seen.add(t.nextKey);
+          queue.push({ state: t.nextState, key: t.nextKey });
+        }
+        return true;
+      });
+      if (evalRes.isDeadlock) violated.add('deadlock');
+      if (hasReachable && seen !== undefined) {
+        const remaining = new Set<string>(reachNames);
+        for (const name of remaining) {
+          const reachSpec = spec.reachable![name]!;
+          if (expectBool(reachSpec.goal(current), `Reachable "${name}" goal()`)) {
+            remaining.delete(name);
           }
         }
-      } catch (err) {
-        if (violated.size === 0) {
-          return { status: 'error', finalState: current, states, violated: [], error: errorMessage(err) };
+        if (remaining.size > 0) {
+          checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated);
         }
       }
 
