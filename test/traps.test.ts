@@ -4,6 +4,7 @@ import { isModel } from '../dist/brand.js';
 import { check, model, replay, uses } from '../dist/index.js';
 import type { JsonValue } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
+import * as orderSwapProd from './fixtures/order-swap-prod.ts';
 
 test('Pre-exploration invalidity returns invalid_model immediately with 0 explored states and no fake deadlock', () => {
   const prod = uses(counterProd);
@@ -903,5 +904,146 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   assert.equal(rep.status, 'ok');
   assert.equal(replayStateFreezes, 1 + replayNextCalls);
   assert.equal(replayStateKeyScans, 2 + replayNextCalls);
+});
+
+test('Reversed-action pass detects order-dependent transition permutations, param permutations, and per-state bound/terminal flips', () => {
+  orderSwapProd.resetOrderSwap();
+  const swapSub = uses(orderSwapProd);
+  const swapModel = model({
+    subjects: { router: swapSub },
+    init: [{ stage: 0 }],
+    actions: {
+      routeLeft: {
+        when: (w) => w.stage === 0,
+        next: (w) => ({ stage: swapSub.routeA(w) }),
+      },
+      routeRight: {
+        when: (w) => w.stage === 0,
+        next: (w) => ({ stage: swapSub.routeB(w) }),
+      },
+      finish: {
+        when: (w) => w.stage === 1 || w.stage === 2,
+        next: () => ({ stage: 3 }),
+      },
+    },
+    invariants: {
+      inBounds: { claim: 'stage stays within 0..3', holds: (w) => w.stage >= 0 && w.stage <= 3 },
+    },
+    terminal: (w) => w.stage === 3,
+    faults: {
+      overflow: {
+        swap: { 'router.routeA': () => 9 },
+        breaks: ['inBounds'],
+      },
+    },
+  });
+  const swapRes = check(swapModel);
+  assert.equal(swapRes.verdict, 'invalid_model');
+  assert.ok(
+    swapRes.failures.some(
+      (f) => f.kind === 'determinism' && f.message === 'Model exploration depends on action evaluation order',
+    ),
+    JSON.stringify(swapRes.failures, null, 2),
+  );
+
+  const prod = uses(counterProd);
+  let paramPassCursor: unknown = null;
+  let paramFirstAction: 'a' | 'b' | null = null;
+  const paramPermModel = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      stepA: {
+        params: () => [1, 2] as const,
+        when: (w) => w.n === 0,
+        next: (w, p) => {
+          if (w !== paramPassCursor) {
+            paramPassCursor = w;
+            paramFirstAction = 'a';
+          }
+          const delta = paramFirstAction === 'a' ? p : 3 - p;
+          return { n: prod.inc(w.n) + delta - 1 };
+        },
+      },
+      stepB: {
+        when: (w) => w.n === 0,
+        next: (w) => {
+          if (w !== paramPassCursor) {
+            paramPassCursor = w;
+            paramFirstAction = 'b';
+          }
+          return { n: prod.inc(w.n) + 2 };
+        },
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 3', holds: (w) => w.n <= 3 },
+    },
+    terminal: (w) => w.n > 0,
+    faults: {
+      overflow: { swap: { 'counter.inc': (n: number) => n + 10 }, breaks: ['bounded'] },
+    },
+  });
+  const paramPermRes = check(paramPermModel);
+  assert.equal(paramPermRes.verdict, 'invalid_model');
+  assert.ok(
+    paramPermRes.failures.some(
+      (f) => f.kind === 'determinism' && f.message === 'Model exploration depends on action evaluation order',
+    ),
+    JSON.stringify(paramPermRes.failures, null, 2),
+  );
+
+  let boundFlipMode: 'a' | 'b' | null = null;
+  let boundRootRef: unknown = null;
+  const boundFlipModel = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      branchA: {
+        when: (w) => w.n === 0,
+        next: (w) => {
+          if (w !== boundRootRef) {
+            boundRootRef = w;
+            boundFlipMode = 'a';
+          }
+          return { n: prod.inc(w.n) };
+        },
+      },
+      branchB: {
+        when: (w) => w.n === 0,
+        next: (w) => {
+          if (w !== boundRootRef) {
+            boundRootRef = w;
+            boundFlipMode = 'b';
+          }
+          return { n: prod.inc(w.n) + 1 };
+        },
+      },
+      finish: {
+        when: (w) => w.n === 1 || w.n === 2,
+        next: () => ({ n: 3 }),
+      },
+      overflow: {
+        when: (w) => (boundFlipMode === 'a' ? w.n === 1 : w.n === 2),
+        next: () => ({ n: 10 }),
+      },
+    },
+    bound: (w) => w.n < 10,
+    invariants: {
+      bounded: { claim: 'n <= 3', holds: (w) => w.n <= 3 },
+    },
+    terminal: (w) => w.n === 3,
+    faults: {
+      overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] },
+    },
+  });
+  const boundFlipRes = check(boundFlipModel);
+  assert.equal(boundFlipRes.verdict, 'invalid_model');
+  assert.ok(
+    boundFlipRes.failures.some(
+      (f) => f.kind === 'determinism' && f.message === 'Model exploration depends on action evaluation order',
+    ),
+    JSON.stringify(boundFlipRes.failures, null, 2),
+  );
 });
 
