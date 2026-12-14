@@ -905,3 +905,41 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   assert.equal(replayStateKeyScans, 2 + replayNextCalls);
 });
 
+test('Terminal state with bound-pruned outgoing non-self-loop transition fails soundness with invalid_model', () => {
+  const prod = uses(counterProd);
+
+  const m = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      inc: {
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    bound: (w) => w.n <= 2,
+    terminal: (w) => w.n === 2,
+    invariants: {
+      nonNeg: {
+        claim: 'n >= 0',
+        holds: (w) => w.n >= 0,
+      },
+    },
+    faults: {
+      neg: {
+        swap: { 'counter.inc': () => -1 },
+        breaks: ['nonNeg'],
+      },
+    },
+  });
+
+  const res = check(m);
+  assert.equal(res.verdict, 'invalid_model');
+  assert.ok(
+    res.failures.some(
+      (f) => f.kind === 'soundness' && f.message === 'Terminal state has outgoing non-self-loop transitions',
+    ),
+    JSON.stringify(res.failures, null, 2),
+  );
+});
+
+
