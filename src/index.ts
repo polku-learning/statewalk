@@ -162,12 +162,26 @@ export type FailureKind =
   | 'vacuity'
   | 'fault'
   | 'limit';
-export type CheckFailure<W = JsonValue> = {
-  readonly kind: FailureKind;
+type HardFailureKind = 'soundness' | 'purity' | 'determinism' | 'limit';
+type HardFailure<W = JsonValue> = {
+  readonly kind: HardFailureKind;
   readonly message: string;
   readonly property?: string;
   readonly trace?: Trace<W>;
 };
+export type CheckFailure<W = JsonValue> =
+  | {
+      readonly kind: 'invariant' | 'step' | 'reachable' | 'deadlock';
+      readonly message: string;
+      readonly property: string;
+      readonly trace: Trace<W>;
+    }
+  | {
+      readonly kind: 'soundness' | 'purity' | 'determinism' | 'vacuity' | 'fault' | 'limit';
+      readonly message: string;
+      readonly property?: string;
+      readonly trace?: Trace<W>;
+    };
 export type FaultReport<W = JsonValue> = {
   readonly broken: readonly string[];
   readonly violations: Readonly<Record<string, PropertyViolation<W>>>;
@@ -197,19 +211,24 @@ export type CheckResult<W = JsonValue> =
   | (CheckResultBase<W> & {
       readonly verdict: 'counterexample';
       readonly truncatedByBound: number;
-      readonly violations: readonly PropertyViolation<W>[];
-      readonly failures: readonly CheckFailure<W>[];
+      readonly violations: readonly [PropertyViolation<W>, ...PropertyViolation<W>[]];
+      readonly failures: readonly [CheckFailure<W>, ...CheckFailure<W>[]];
     })
   | (CheckResultBase<W> & {
       readonly verdict: 'invalid_model';
       readonly truncatedByBound: number;
       readonly violations: readonly PropertyViolation<W>[];
-      readonly failures: readonly CheckFailure<W>[];
+      readonly failures: readonly [CheckFailure<W>, ...CheckFailure<W>[]];
     });
 
 export type ReplayResult<W = JsonValue> =
-  | { readonly status: 'ok'; readonly finalState: W; readonly states: readonly W[] }
-  | { readonly status: 'violated'; readonly finalState: W; readonly states: readonly W[]; readonly violated: readonly string[] }
+  | { readonly status: 'ok'; readonly finalState: W; readonly states: readonly [W, ...W[]] }
+  | {
+      readonly status: 'violated';
+      readonly finalState: W;
+      readonly states: readonly [W, ...W[]];
+      readonly violated: readonly [string, ...string[]];
+    }
   | {
       readonly status: 'error';
       readonly finalState: W;
@@ -640,7 +659,7 @@ function recordViolation<W>(
   failures.push({ kind, property, message, trace });
 }
 
-function isHardFailure<W>(f: CheckFailure<W>): boolean {
+function isHardFailure<W>(f: CheckFailure<W>): f is HardFailure<W> {
   return f.kind === 'soundness' || f.kind === 'purity' || f.kind === 'determinism' || f.kind === 'limit';
 }
 
@@ -869,7 +888,7 @@ function explore<W>(
     keyToId!.set(key, id);
   };
 
-  const fail: (kind: FailureKind, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
+  const fail: (kind: HardFailureKind, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
     throw new AbortExplore<W>({
       kind,
       message,
@@ -1287,7 +1306,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     failures.push({ kind: 'soundness', message: maxStatesRes.error });
   }
 
-  if (failures.length > 0) {
+  const [firstInitFailure, ...restInitFailures] = failures;
+  if (firstInitFailure !== undefined) {
     return {
       verdict: 'invalid_model',
       states: 0,
@@ -1296,7 +1316,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       truncatedByBound: 0,
       subjects: {},
       violations: [],
-      failures,
+      failures: [firstInitFailure, ...restInitFailures],
       faults: {},
     };
   }
@@ -1470,19 +1490,32 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     subjects: subjectCallsSummary,
     faults: faultReports,
   };
-  if (failures.length === 0) {
+  const [firstFailure, ...restFailures] = failures;
+  if (firstFailure === undefined) {
     return base.truncatedByBound > 0
       ? { ...explored, verdict: 'verified_within_bound', truncatedByBound: base.truncatedByBound, violations: [], failures: [] }
       : { ...explored, verdict: 'verified', truncatedByBound: 0, violations: [], failures: [] };
   }
 
+  const nonEmptyFailures: readonly [CheckFailure<W>, ...CheckFailure<W>[]] = [firstFailure, ...restFailures];
   const violations = Array.from(base.violations.values());
+  const [firstViolation, ...restViolations] = violations;
+  if (!failures.some(isHardFailure) && firstViolation !== undefined) {
+    return {
+      ...explored,
+      verdict: 'counterexample',
+      truncatedByBound: base.truncatedByBound,
+      violations: [firstViolation, ...restViolations],
+      failures: nonEmptyFailures,
+    };
+  }
+
   return {
     ...explored,
-    verdict: !failures.some(isHardFailure) && violations.length > 0 ? 'counterexample' : 'invalid_model',
+    verdict: 'invalid_model',
     truncatedByBound: base.truncatedByBound,
     violations,
-    failures,
+    failures: nonEmptyFailures,
   };
 }
 
@@ -1570,7 +1603,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
 
   return withSubjectScopes(replayScopes, () => {
     let current: W = trace.init;
-    const states: W[] = [];
+    let states: W[] = [];
     const violated = new Set<string>();
     let currentStep: number | undefined = undefined;
 
@@ -1584,7 +1617,8 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       if (spec.bound !== undefined && !expectBool(spec.bound(initState), 'bound()')) {
         return { status: 'error', finalState: current, states, violated: [], error: 'trace.init violates bound()' };
       }
-      states.push(current);
+      const replayStates: [W, ...W[]] = [current];
+      states = replayStates;
 
       const invariantNames = Object.keys(spec.invariants);
       const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
@@ -1655,7 +1689,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         }
         current = next;
         currentKey = nextKey;
-        states.push(current);
+        replayStates.push(current);
         checkInvs(current);
       }
       currentStep = undefined;
@@ -1712,10 +1746,11 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         }
       }
 
-      if (violated.size === 0) {
-        return { status: 'ok', finalState: current, states };
+      const [firstViolated, ...restViolated] = Array.from(violated);
+      if (firstViolated === undefined) {
+        return { status: 'ok', finalState: current, states: replayStates };
       }
-      return { status: 'violated', finalState: current, states, violated: Array.from(violated) };
+      return { status: 'violated', finalState: current, states: replayStates, violated: [firstViolated, ...restViolated] };
     } catch (err) {
       return {
         status: 'error',

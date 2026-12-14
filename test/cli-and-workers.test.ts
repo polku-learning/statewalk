@@ -1897,6 +1897,86 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
       ].join('\n'),
       true,
     );
+
+    runTscProbe(
+      'probe-10-narrowed-result-tuples-and-failures',
+      [
+        'import { check, model, replay, uses } from "statewalk";',
+        'import type { CheckFailure, Trace } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'type World = { readonly n: number };',
+        'const prod = uses(prodMod);',
+        'const init: readonly World[] = [{ n: 0 }];',
+        'const m = model({',
+        '  subjects: { counter: prod },',
+        '  init,',
+        '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: { bad: { swap: { "counter.add": (n: number, d: number) => n + d + 5 }, breaks: ["ok"] } },',
+        '});',
+        'const res = check(m);',
+        'export function extract(r: typeof res): { msg: string; trace: Trace<World> | undefined } {',
+        '  if (r.verdict === "counterexample") {',
+        '    const trace: Trace<World> = r.violations[0].trace;',
+        '    const msg: string = r.failures[0].message;',
+        '    const rep = replay(m, trace);',
+        '    if (rep.status === "ok") {',
+        '      const firstState: World = rep.states[0];',
+        '      return { msg: `${msg}:${firstState.n}`, trace };',
+        '    }',
+        '    if (rep.status === "violated") {',
+        '      const firstState: World = rep.states[0];',
+        '      const firstViolated: string = rep.violated[0];',
+        '      return { msg: `${firstViolated}:${firstState.n}`, trace };',
+        '    }',
+        '    return { msg: rep.error, trace };',
+        '  }',
+        '  if (r.verdict === "invalid_model") {',
+        '    const first: CheckFailure<World> = r.failures[0];',
+        '    if (first.kind === "invariant" || first.kind === "step" || first.kind === "reachable" || first.kind === "deadlock") {',
+        '      const prop: string = first.property;',
+        '      const trace: Trace<World> = first.trace;',
+        '      return { msg: `${prop}:${first.message}`, trace };',
+        '    }',
+        '    return { msg: first.message, trace: first.trace };',
+        '  }',
+        '  return { msg: r.verdict, trace: undefined };',
+        '}',
+        '',
+      ].join('\n'),
+      true,
+    );
+
+    runTscProbe(
+      'probe-11a-non-violation-failure-optional-property',
+      [
+        'import type { CheckFailure } from "statewalk";',
+        'export function readProp(f: CheckFailure<{ readonly n: number }>): string {',
+        '  if (f.kind === "soundness") {',
+        '    return f.property;',
+        '  }',
+        '  return f.message;',
+        '}',
+        '',
+      ].join('\n'),
+      false,
+    );
+
+    runTscProbe(
+      'probe-11b-non-violation-failure-optional-trace',
+      [
+        'import type { CheckFailure, Trace } from "statewalk";',
+        'export function readTrace(f: CheckFailure<{ readonly n: number }>): Trace<{ readonly n: number }> {',
+        '  if (f.kind === "vacuity") {',
+        '    return f.trace;',
+        '  }',
+        '  throw new Error(f.message);',
+        '}',
+        '',
+      ].join('\n'),
+      false,
+    );
   } finally {
     rmSync(packDir, { recursive: true, force: true });
     rmSync(consumerDir, { recursive: true, force: true });
