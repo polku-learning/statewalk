@@ -571,7 +571,7 @@ function classifyError(err: unknown): 'purity' | 'determinism' | 'soundness' {
   if (err instanceof Error && err.name === 'NonDeterministicError') {
     return 'determinism';
   }
-  if (err instanceof TypeError && /read only|not extensible|Cannot add property|Cannot assign|Cannot delete|Cannot define property/i.test(err.message)) {
+  if (err instanceof TypeError && /read only|not extensible|Cannot add property|Cannot assign|Cannot delete|Cannot define property|Cannot redefine property|trap returned falsish/i.test(err.message)) {
     return 'purity';
   }
   return 'soundness';
@@ -1173,7 +1173,9 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
   if (
     typeof prodModule !== 'object' ||
     prodModule === null ||
+    usesHandles.has(prodModule) ||
     Object.getPrototypeOf(prodModule) !== null ||
+    Object.isExtensible(prodModule) ||
     (prodModule as Record<PropertyKey, unknown>)[Symbol.toStringTag] !== 'Module'
   ) {
     throw new TypeError('uses() expects an ES module namespace object (import * as mod from "...")');
@@ -1209,8 +1211,7 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
     }
     return value;
   };
-  const shadow: Record<string, unknown> = {};
-  const proxy = new Proxy(shadow, {
+  const proxy = new Proxy(prodModule, {
     get(_target, prop): unknown {
       return readProp(prop);
     },
@@ -1224,11 +1225,32 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
       const desc = Reflect.getOwnPropertyDescriptor(prodModule, prop);
       if (desc === undefined) return undefined;
       return {
-        configurable: true,
+        configurable: desc.configurable === true,
         enumerable: desc.enumerable === true,
         writable: desc.writable === true,
         value: readProp(prop),
       };
+    },
+    getPrototypeOf(): null {
+      return null;
+    },
+    setPrototypeOf(_target, proto): boolean {
+      return proto === null;
+    },
+    isExtensible(): boolean {
+      return false;
+    },
+    preventExtensions(): boolean {
+      return true;
+    },
+    set(): boolean {
+      return false;
+    },
+    defineProperty(): boolean {
+      return false;
+    },
+    deleteProperty(): boolean {
+      return false;
     },
   });
   usesHandles.set(proxy, handle);

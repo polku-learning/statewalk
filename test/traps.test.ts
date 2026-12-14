@@ -695,14 +695,14 @@ test('uses() Proxy forwards ownKeys and getOwnPropertyDescriptor while preservin
   for (const key of expectedKeys) {
     const desc = descriptors[key];
     assert.ok(desc !== undefined);
-    assert.equal(desc.configurable, true);
+    assert.equal(desc.configurable, false);
     assert.equal(desc.enumerable, true);
     assert.equal(typeof desc.value, 'function');
   }
 
   const tagDesc = Object.getOwnPropertyDescriptor(prod, Symbol.toStringTag);
   assert.ok(tagDesc !== undefined);
-  assert.equal(tagDesc.configurable, true);
+  assert.equal(tagDesc.configurable, false);
   assert.equal(tagDesc.enumerable, false);
   assert.equal(tagDesc.value, 'Module');
   assert.equal(Object.getOwnPropertyDescriptor(prod, 'doesNotExist'), undefined);
@@ -904,4 +904,120 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   assert.equal(replayStateFreezes, 1 + replayNextCalls);
   assert.equal(replayStateKeyScans, 2 + replayNextCalls);
 });
+
+test('uses() enforces ES module namespace immutability traps and classifies subject mutations as purity', () => {
+  const prod = uses(counterProd);
+  const mutableProd = prod as unknown as Record<string, unknown>;
+
+  assert.equal(Object.getPrototypeOf(prod), null);
+  assert.equal(Object.isExtensible(prod), false);
+  assert.equal(Object.preventExtensions(prod), prod);
+  assert.equal(Reflect.setPrototypeOf(prod, null), true);
+  assert.equal(Reflect.setPrototypeOf(prod, {}), false);
+  assert.equal(Object.setPrototypeOf(prod, null), prod);
+  assert.throws(() => Object.setPrototypeOf(prod, {}), TypeError);
+  assert.throws(() => uses(prod), TypeError);
+
+  const extensibleFake = Object.create(null) as Record<PropertyKey, unknown>;
+  Object.defineProperty(extensibleFake, Symbol.toStringTag, {
+    value: 'Module',
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  extensibleFake['inc'] = (n: number) => n + 1;
+  assert.throws(() => uses(extensibleFake as Record<string, unknown>), TypeError);
+
+  assert.throws(() => {
+    mutableProd['inc'] = () => 999;
+  }, TypeError);
+  assert.equal(prod.inc(1), 2);
+
+  assert.throws(() => {
+    mutableProd['extra'] = 1;
+  }, TypeError);
+  assert.equal('extra' in prod, false);
+
+  assert.throws(() => {
+    delete mutableProd['inc'];
+  }, TypeError);
+  assert.equal(prod.inc(1), 2);
+
+  assert.throws(() => {
+    Object.defineProperty(prod, 'extra', { value: 1 });
+  }, TypeError);
+  assert.throws(() => {
+    Object.defineProperty(prod, 'inc', { value: () => 999 });
+  }, TypeError);
+
+  assert.equal(Reflect.set(prod, 'inc', () => 999), false);
+  assert.equal(Reflect.deleteProperty(prod, 'inc'), false);
+  assert.equal(Reflect.defineProperty(prod, 'extra', { value: 1 }), false);
+
+  assert.throws(() => Object.freeze(prod), TypeError);
+  assert.throws(() => Object.seal(prod), TypeError);
+  assert.equal(prod.inc(1), 2);
+
+  const mutations: readonly { readonly name: string; readonly mutate: (target: Record<string, unknown>) => void }[] = [
+    {
+      name: 'write',
+      mutate: (target) => {
+        target['inc'] = () => 999;
+      },
+    },
+    {
+      name: 'delete',
+      mutate: (target) => {
+        delete target['inc'];
+      },
+    },
+    {
+      name: 'defineProperty',
+      mutate: (target) => {
+        Object.defineProperty(target, 'extra', { value: 1 });
+      },
+    },
+    {
+      name: 'setPrototypeOf',
+      mutate: (target) => {
+        Object.setPrototypeOf(target, {});
+      },
+    },
+    {
+      name: 'freeze',
+      mutate: (target) => {
+        Object.freeze(target);
+      },
+    },
+  ];
+
+  for (const { name, mutate } of mutations) {
+    const subj = uses(counterProd);
+    const mutableSubj = subj as unknown as Record<string, unknown>;
+    const m = model({
+      subjects: { counter: subj },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          when: (w) => w.n < 2,
+          next: (w) => {
+            mutate(mutableSubj);
+            return { n: subj.inc(w.n) };
+          },
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+      terminal: (w) => w.n === 2,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    });
+    const res = check(m);
+    assert.equal(res.verdict, 'invalid_model', `expected invalid_model for ${name}`);
+    assert.equal(
+      res.failures.some((f) => f.kind === 'purity'),
+      true,
+      `expected purity failure for ${name}, got: ${JSON.stringify(res.failures)}`,
+    );
+  }
+});
+
 
