@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   cpSync,
   existsSync,
@@ -1088,6 +1088,8 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
     writeFileSync(modelFile, modelSource('  bound: (w) => w.n <= 10,\n  maxStates: 50,', 'n stays within LIMIT'), 'utf8');
     const staleLockRes = runCmd(binPath, ['check'], consumerDir);
     assert.equal(staleLockRes.status, 1);
+    assert.match(staleLockRes.stderr, /^@@ -\d+,\d+ \+\d+,\d+ @@ invariants$/m);
+    assert.match(staleLockRes.stderr, /^ {4}"invariants": \{$/m);
     assert.match(staleLockRes.stderr, /^- {5}"bounded": "n never exceeds LIMIT"$/m);
     assert.match(staleLockRes.stderr, /^\+ {5}"bounded": "n stays within LIMIT"$/m);
 
@@ -1900,5 +1902,401 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
   } finally {
     rmSync(packDir, { recursive: true, force: true });
     rmSync(consumerDir, { recursive: true, force: true });
+  }
+});
+
+type ParsedHunk = {
+  readonly beforeStart: number;
+  readonly beforeCount: number;
+  readonly afterStart: number;
+  readonly afterCount: number;
+  readonly section: string | undefined;
+  readonly lines: readonly string[];
+};
+
+const HUNK_HEADER_RE = /^@@ -(\d+),(\d+) \+(\d+),(\d+) @@(?: (.+))?$/;
+
+function extractDiffBlock(stderr: string): readonly string[] {
+  const lines = stderr.split('\n');
+  const startIdx = lines.findIndex((line) => line.includes(' is out of date'));
+  assert.notEqual(startIdx, -1, `expected out-of-date header in stderr:\n${stderr}`);
+  const endIdx = lines.findIndex((line, idx) => idx > startIdx && line.startsWith('Run with --write to update '));
+  assert.notEqual(endIdx, -1, `expected --write footer in stderr:\n${stderr}`);
+  return lines.slice(startIdx + 1, endIdx);
+}
+
+function parseUnifiedDiffHunks(stderr: string): readonly ParsedHunk[] {
+  const diffLines = extractDiffBlock(stderr);
+  assert.ok(diffLines.length > 0, `expected non-empty diff block in stderr:\n${stderr}`);
+  const hunks: ParsedHunk[] = [];
+  let current: {
+    beforeStart: number;
+    beforeCount: number;
+    afterStart: number;
+    afterCount: number;
+    section: string | undefined;
+    lines: string[];
+  } | null = null;
+
+  for (const line of diffLines) {
+    const headerMatch = HUNK_HEADER_RE.exec(line);
+    if (headerMatch !== null) {
+      if (current !== null) {
+        hunks.push(current);
+      }
+      current = {
+        beforeStart: Number(headerMatch[1]!),
+        beforeCount: Number(headerMatch[2]!),
+        afterStart: Number(headerMatch[3]!),
+        afterCount: Number(headerMatch[4]!),
+        section: headerMatch[5],
+        lines: [],
+      };
+      continue;
+    }
+    assert.notEqual(current, null, `found bare diff line outside unified hunk: ${JSON.stringify(line)}`);
+    assert.ok(
+      line.startsWith('  ') || line.startsWith('- ') || line.startsWith('+ '),
+      `unexpected diff line prefix: ${JSON.stringify(line)}`,
+    );
+    current!.lines.push(line);
+  }
+  if (current !== null) {
+    hunks.push(current);
+  }
+
+  assert.ok(hunks.length > 0, `expected at least one unified hunk in stderr:\n${stderr}`);
+
+  for (let i = 0; i < hunks.length; i += 1) {
+    const h = hunks[i]!;
+    let oldSeen = 0;
+    let newSeen = 0;
+    for (const line of h.lines) {
+      if (line.startsWith('  ')) {
+        oldSeen += 1;
+        newSeen += 1;
+      } else if (line.startsWith('- ')) {
+        oldSeen += 1;
+      } else if (line.startsWith('+ ')) {
+        newSeen += 1;
+      }
+    }
+    assert.equal(oldSeen, h.beforeCount, `hunk ${i} oldCount mismatch`);
+    assert.equal(newSeen, h.afterCount, `hunk ${i} newCount mismatch`);
+    if (i > 0) {
+      const prev = hunks[i - 1]!;
+      assert.ok(
+        prev.beforeStart + prev.beforeCount < h.beforeStart,
+        `adjacent hunks ${i - 1} and ${i} overlap or touch in old file`,
+      );
+      assert.ok(
+        prev.afterStart + prev.afterCount < h.afterStart,
+        `adjacent hunks ${i - 1} and ${i} overlap or touch in new file`,
+      );
+    }
+  }
+  return hunks;
+}
+
+function enclosingKeysForPrettyJson(text: string): readonly (readonly string[])[] {
+  const lines = text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
+  const stack: Array<{ readonly indent: number; readonly key: string }> = [];
+  const result: (readonly string[])[] = [];
+  for (const line of lines) {
+    let indent = 0;
+    while (indent < line.length && line[indent] === ' ') {
+      indent += 1;
+    }
+    const trimmed = line.slice(indent);
+    while (stack.length > 0 && stack[stack.length - 1]!.indent >= indent) {
+      stack.pop();
+    }
+    result.push(stack.map((frame) => frame.key));
+    const keyOpen = /^"((?:\\.|[^"\\])*)"\s*:\s*[{\[]$/.exec(trimmed);
+    if (indent > 0 && indent % 2 === 0 && keyOpen !== null) {
+      stack.push({ indent, key: JSON.parse(`"${keyOpen[1]!}"`) as string });
+    }
+  }
+  return result;
+}
+
+function assertEveryEditHasEnclosingContext(beforeText: string, afterText: string, stderr: string): readonly ParsedHunk[] {
+  const hunks = parseUnifiedDiffHunks(stderr);
+  const beforeKeys = enclosingKeysForPrettyJson(beforeText);
+  const afterKeys = enclosingKeysForPrettyJson(afterText);
+
+  for (const hunk of hunks) {
+    const headerSegments = hunk.section !== undefined ? hunk.section.split('.') : [];
+    const visibleBody = hunk.lines.join('\n');
+    let oldLine = hunk.beforeStart - 1;
+    let newLine = hunk.afterStart - 1;
+
+    for (const line of hunk.lines) {
+      if (line.startsWith('  ')) {
+        oldLine += 1;
+        newLine += 1;
+        continue;
+      }
+      const requiredKeys = line.startsWith('- ') ? (beforeKeys[oldLine] ?? []) : (afterKeys[newLine] ?? []);
+      if (line.startsWith('- ')) {
+        oldLine += 1;
+      } else {
+        newLine += 1;
+      }
+      for (const key of requiredKeys) {
+        const inHeader = headerSegments.includes(key) || (hunk.section !== undefined && hunk.section.includes(key));
+        const inContextOrEdit = visibleBody.includes(`"${key}":`);
+        assert.ok(
+          inHeader || inContextOrEdit,
+          `changed line ${JSON.stringify(line)} is missing enclosing key "${key}" in hunk header (${JSON.stringify(hunk.section)}) and body:\n${visibleBody}`,
+        );
+      }
+    }
+  }
+  return hunks;
+}
+
+test('CLI lockfile drift emits unified hunks with JSON section breadcrumbs across multi-section, deep, malformed, CRLF, and large diffs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-hunk-diff-'));
+  const refModelsUrl = new URL('./fixtures/reference-models.ts', import.meta.url).href;
+  try {
+    const grantModelFile = join(dir, 'coverage-grant.model.ts');
+    const grantLockFile = join(dir, 'coverage-grant.model.lock.json');
+    writeFileSync(
+      grantModelFile,
+      [
+        `import { buildCoverageGrant } from ${JSON.stringify(refModelsUrl)};`,
+        'export default buildCoverageGrant();',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const writeGrant = runCli(['check', grantModelFile, '--write'], dir);
+    assert.equal(writeGrant.status, 0, writeGrant.stderr);
+    const expectedGrantLock = readFileSync(grantLockFile, 'utf8');
+
+    const multiSectionDrifted = expectedGrantLock
+      .replace('"unfreeze"', '"thaw"')
+      .replace('"canExhaust": 2', '"canExhaust": 3')
+      .replace('"neverApplyWhileFrozen": 2', '"neverApplyWhileFrozen": 4');
+    assert.notEqual(multiSectionDrifted, expectedGrantLock);
+    writeFileSync(grantLockFile, multiSectionDrifted, 'utf8');
+    const multiRes = runCli(['check', grantModelFile], dir);
+    assert.equal(multiRes.status, 1);
+    const multiHunks = assertEveryEditHasEnclosingContext(multiSectionDrifted, expectedGrantLock, multiRes.stderr);
+    assert.ok(multiHunks.length >= 2, `expected separate hunks for actions and faults, got:\n${multiRes.stderr}`);
+    assert.ok(
+      multiHunks.some((h) => h.section === 'actions'),
+      `expected actions breadcrumb in hunk header:\n${multiRes.stderr}`,
+    );
+    assert.ok(
+      multiHunks.some((h) => h.section === 'faults.allowOverdraw'),
+      `expected faults.allowOverdraw breadcrumb in hunk header:\n${multiRes.stderr}`,
+    );
+    assert.match(multiRes.stderr, /"skipFrozenCheck": \{/);
+
+    const singleKeyDrifted = expectedGrantLock.replace(
+      'Remaining grant count is never negative',
+      'Remaining grant count is strictly >= 0',
+    );
+    writeFileSync(grantLockFile, singleKeyDrifted, 'utf8');
+    const singleRes = runCli(['check', grantModelFile], dir);
+    assert.equal(singleRes.status, 1);
+    const singleHunks = assertEveryEditHasEnclosingContext(singleKeyDrifted, expectedGrantLock, singleRes.stderr);
+    assert.equal(singleHunks.length, 1);
+    assert.equal(singleHunks[0]!.section, 'invariants');
+
+    writeFileSync(grantLockFile, 'not valid json\n', 'utf8');
+    const malformedRes = runCli(['check', grantModelFile], dir);
+    assert.equal(malformedRes.status, 1);
+    const malformedHunks = parseUnifiedDiffHunks(malformedRes.stderr);
+    assert.equal(malformedHunks.length, 1);
+    assert.equal(malformedHunks[0]!.section, undefined);
+    assert.equal(malformedHunks[0]!.beforeStart, 1);
+    assert.equal(malformedHunks[0]!.beforeCount, 1);
+    assert.match(malformedRes.stderr, /^- not valid json$/m);
+
+    const crlfLock = expectedGrantLock.replace(/\n/g, '\r\n');
+    writeFileSync(grantLockFile, crlfLock, 'utf8');
+    const crlfRes = runCli(['check', grantModelFile], dir);
+    assert.equal(crlfRes.status, 1);
+    const crlfHunks = parseUnifiedDiffHunks(crlfRes.stderr);
+    assert.ok(crlfHunks.length >= 1);
+
+    const largeLock = `${Array.from({ length: 12000 }, (_, i) => `junk-${i}`).join('\n')}\n`;
+    writeFileSync(grantLockFile, largeLock, 'utf8');
+    const largeRes = runCli(['check', grantModelFile], dir);
+    assert.equal(largeRes.status, 1);
+    const largeHunks = parseUnifiedDiffHunks(largeRes.stderr);
+    assert.equal(largeHunks.length, 1);
+    assert.equal(largeHunks[0]!.beforeCount, 12000);
+
+    const deepModelFile = join(dir, 'deep.model.ts');
+    const deepLockFile = join(dir, 'deep.model.lock.json');
+    writeFileSync(
+      join(dir, 'deep-prod.ts'),
+      ['export function bump(n: number): number {', '  return n + 1;', '}', ''].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      deepModelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./deep-prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    a01: { when: (w) => w.n === 0, next: (w) => ({ n: prod.bump(w.n) }) },',
+        '    a02: { when: (w) => w.n === 1, next: (w) => ({ n: prod.bump(w.n) }) },',
+        '    a03: { when: (w) => w.n === 2, next: (w) => ({ n: prod.bump(w.n) }) },',
+        '    a04: { when: (w) => w.n === 3, next: (w) => ({ n: prod.bump(w.n) }) },',
+        '    a05: { when: (w) => w.n === 4, next: (w) => ({ n: prod.bump(w.n) }) },',
+        '    a06: { when: (w) => w.n === 5, next: (w) => ({ n: prod.bump(w.n) }) },',
+        '    a07: { when: (w) => w.n === 6, next: (w) => ({ n: prod.bump(w.n) }) },',
+        '    a08: { when: (w) => w.n === 7, next: (w) => ({ n: prod.bump(w.n) }) },',
+        '  },',
+        '  invariants: {',
+        '    bounded: { claim: "n never exceeds 8", holds: (w) => w.n <= 8 },',
+        '  },',
+        '  terminal: (w) => w.n === 8,',
+        '  faults: {',
+        '    overshoot: { swap: { "counter.bump": (n: number) => n + 20 }, breaks: ["bounded"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const deepWrite = runCli(['check', deepModelFile, '--write'], dir);
+    assert.equal(deepWrite.status, 0, deepWrite.stderr);
+    const expectedDeepLock = readFileSync(deepLockFile, 'utf8');
+    const deepDrifted = expectedDeepLock.replace('"a07"', '"a07Renamed"');
+    writeFileSync(deepLockFile, deepDrifted, 'utf8');
+    const deepRes = runCli(['check', deepModelFile], dir);
+    assert.equal(deepRes.status, 1);
+    const deepHunks = assertEveryEditHasEnclosingContext(deepDrifted, expectedDeepLock, deepRes.stderr);
+    assert.equal(deepHunks.length, 1);
+    assert.equal(deepHunks[0]!.section, 'actions');
+    assert.doesNotMatch(deepHunks[0]!.lines.join('\n'), /"actions": \[/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI lockfile drift invariant holds across all reference models', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-ref-hunks-'));
+  const refModelsUrl = new URL('./fixtures/reference-models.ts', import.meta.url).href;
+  const referenceBuilders = [
+    ['coverage-grant', 'buildCoverageGrant'],
+    ['outbox', 'buildOutbox'],
+    ['queue-once-ack', 'buildQueueOnceAck'],
+    ['config-secret-cache', 'buildConfigSecretCache'],
+  ] as const;
+
+  try {
+    for (const [slug, builderName] of referenceBuilders) {
+      const modelFile = join(dir, `${slug}.model.ts`);
+      const lockFile = join(dir, `${slug}.model.lock.json`);
+      writeFileSync(
+        modelFile,
+        [
+          `import { ${builderName} } from ${JSON.stringify(refModelsUrl)};`,
+          `export default ${builderName}();`,
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const writeRes = runCli(['check', modelFile, '--write'], dir);
+      assert.equal(writeRes.status, 0, `${slug}: ${writeRes.stderr}`);
+      const expectedLock = readFileSync(lockFile, 'utf8');
+      const parsed = JSON.parse(expectedLock) as {
+        actions: string[];
+        invariants: Record<string, string>;
+        faults: Record<string, Record<string, number>>;
+      };
+
+      const actionMutated = structuredClone(parsed);
+      actionMutated.actions[actionMutated.actions.length - 1] = `${actionMutated.actions[actionMutated.actions.length - 1]!}Drifted`;
+
+      const invKey = Object.keys(parsed.invariants)[0]!;
+      const invMutated = structuredClone(parsed);
+      invMutated.invariants[invKey] = `${invMutated.invariants[invKey]!} (drifted)`;
+
+      const faultKey = Object.keys(parsed.faults)[0]!;
+      const propKey = Object.keys(parsed.faults[faultKey]!)[0]!;
+      const faultMutated = structuredClone(parsed);
+      faultMutated.faults[faultKey]![propKey] = (faultMutated.faults[faultKey]![propKey] ?? 0) + 7;
+
+      const combinedMutated = structuredClone(parsed);
+      combinedMutated.actions[combinedMutated.actions.length - 1] = `${combinedMutated.actions[combinedMutated.actions.length - 1]!}Drifted`;
+      combinedMutated.invariants[invKey] = `${combinedMutated.invariants[invKey]!} (drifted)`;
+      combinedMutated.faults[faultKey]![propKey] = (combinedMutated.faults[faultKey]![propKey] ?? 0) + 7;
+
+      for (const mutatedObj of [actionMutated, invMutated, faultMutated, combinedMutated]) {
+        const driftedText = JSON.stringify(mutatedObj, null, 2) + '\n';
+        writeFileSync(lockFile, driftedText, 'utf8');
+        const checkRes = runCli(['check', modelFile], dir);
+        assert.equal(checkRes.status, 1, `${slug}: expected lockfile drift failure`);
+        assertEveryEditHasEnclosingContext(driftedText, expectedLock, checkRes.stderr);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI flushes large (>64KB) stderr lockfile diffs completely under pipe backpressure before exiting', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-stderr-flush-'));
+  const refModelsUrl = new URL('./fixtures/reference-models.ts', import.meta.url).href;
+  try {
+    const modelFile = join(dir, 'coverage-grant.model.ts');
+    const lockFile = join(dir, 'coverage-grant.model.lock.json');
+    writeFileSync(
+      modelFile,
+      [
+        `import { buildCoverageGrant } from ${JSON.stringify(refModelsUrl)};`,
+        'export default buildCoverageGrant();',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const writeRes = runCli(['check', modelFile, '--write'], dir);
+    assert.equal(writeRes.status, 0, writeRes.stderr);
+
+    const lineCount = 20000;
+    const largeLock = `${Array.from({ length: lineCount }, (_, i) => `junk-${i}`).join('\n')}\n`;
+    writeFileSync(lockFile, largeLock, 'utf8');
+
+    const child = spawn(execPath, [CLI_PATH, 'check', modelFile], {
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderrText = '';
+    let pausedOnce = false;
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrText += chunk.toString('utf8');
+      if (!pausedOnce) {
+        pausedOnce = true;
+        child.stderr.pause();
+        setTimeout(() => {
+          child.stderr.resume();
+        }, 50);
+      }
+    });
+    const status = await new Promise<number | null>((resolveExit) => {
+      child.on('close', (code) => {
+        resolveExit(code);
+      });
+    });
+
+    assert.equal(status, 1);
+    assert.ok(Buffer.byteLength(stderrText) > 200_000, `expected >200KB stderr diff, got ${Buffer.byteLength(stderrText)} bytes`);
+    const hunks = parseUnifiedDiffHunks(stderrText);
+    assert.equal(hunks.length, 1);
+    assert.equal(hunks[0]!.beforeCount, lineCount);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

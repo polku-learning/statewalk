@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { extname, relative, resolve } from 'node:path';
-import { argv, cwd, exit, stderr, stdout } from 'node:process';
+import process, { argv, cwd, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { isModel } from './brand.js';
 import { check, replay } from './index.js';
@@ -266,7 +266,27 @@ function splitLines(text: string): readonly string[] {
   return trimmed.length === 0 ? [] : trimmed.split('\n');
 }
 
-function diffLineArrays(before: readonly string[], after: readonly string[]): readonly string[] {
+const DIFF_CONTEXT_LINES = 2;
+const MAX_LCS_CELLS = 250_000;
+const JSON_BLOCK_KEY_LINE = /^"((?:\\.|[^"\\])*)"\s*:\s*[{\[]$/;
+
+type DiffEntry =
+  | { readonly kind: 'context'; readonly beforeIndex: number; readonly afterIndex: number; readonly text: string }
+  | { readonly kind: 'remove'; readonly beforeIndex: number; readonly afterIndex: number; readonly text: string }
+  | { readonly kind: 'add'; readonly beforeIndex: number; readonly afterIndex: number; readonly text: string };
+
+type DiffEditEntry = Extract<DiffEntry, { readonly kind: 'remove' | 'add' }>;
+
+type DiffHunk = {
+  readonly beforeStart: number;
+  readonly beforeCount: number;
+  readonly afterStart: number;
+  readonly afterCount: number;
+  readonly section?: string;
+  readonly entries: readonly DiffEntry[];
+};
+
+function computeDiffEntries(before: readonly string[], after: readonly string[]): readonly DiffEntry[] {
   let start = 0;
   while (start < before.length && start < after.length && before[start] === after[start]) {
     start += 1;
@@ -287,56 +307,226 @@ function diffLineArrays(before: readonly string[], after: readonly string[]): re
     return [];
   }
 
-  if (m * n > 250_000) {
-    return [...a.map((line) => `- ${line}`), ...b.map((line) => `+ ${line}`)];
+  const entries: DiffEntry[] = [];
+  for (let idx = 0; idx < start; idx += 1) {
+    entries.push({ kind: 'context', beforeIndex: idx, afterIndex: idx, text: before[idx]! });
   }
 
-  const cols = n + 1;
-  const table = new Int32Array((m + 1) * cols);
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
+  if (m * n > MAX_LCS_CELLS) {
+    for (let i = 0; i < m; i += 1) {
+      entries.push({ kind: 'remove', beforeIndex: start + i, afterIndex: start, text: a[i]! });
+    }
+    for (let j = 0; j < n; j += 1) {
+      entries.push({ kind: 'add', beforeIndex: beforeEnd, afterIndex: start + j, text: b[j]! });
+    }
+  } else {
+    const cols = n + 1;
+    const table = new Int32Array((m + 1) * cols);
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (a[i] === b[j]) {
+          table[i * cols + j] = (table[(i + 1) * cols + (j + 1)] ?? 0) + 1;
+        } else {
+          const down = table[(i + 1) * cols + j] ?? 0;
+          const right = table[i * cols + (j + 1)] ?? 0;
+          table[i * cols + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
       if (a[i] === b[j]) {
-        table[i * cols + j] = (table[(i + 1) * cols + (j + 1)] ?? 0) + 1;
+        entries.push({ kind: 'context', beforeIndex: start + i, afterIndex: start + j, text: a[i]! });
+        i += 1;
+        j += 1;
+      } else if ((table[(i + 1) * cols + j] ?? 0) >= (table[i * cols + (j + 1)] ?? 0)) {
+        entries.push({ kind: 'remove', beforeIndex: start + i, afterIndex: start + j, text: a[i]! });
+        i += 1;
       } else {
-        const down = table[(i + 1) * cols + j] ?? 0;
-        const right = table[i * cols + (j + 1)] ?? 0;
-        table[i * cols + j] = down >= right ? down : right;
+        entries.push({ kind: 'add', beforeIndex: start + i, afterIndex: start + j, text: b[j]! });
+        j += 1;
+      }
+    }
+    while (i < m) {
+      entries.push({ kind: 'remove', beforeIndex: start + i, afterIndex: start + j, text: a[i]! });
+      i += 1;
+    }
+    while (j < n) {
+      entries.push({ kind: 'add', beforeIndex: start + i, afterIndex: start + j, text: b[j]! });
+      j += 1;
+    }
+  }
+
+  for (let k = 0; beforeEnd + k < before.length; k += 1) {
+    entries.push({
+      kind: 'context',
+      beforeIndex: beforeEnd + k,
+      afterIndex: afterEnd + k,
+      text: before[beforeEnd + k]!,
+    });
+  }
+
+  return entries;
+}
+
+function formatKeyStack(stack: readonly { readonly indent: number; readonly key: string }[]): string {
+  let path = '';
+  for (const frame of stack) {
+    path = joinDiffPath(path, frame.key);
+  }
+  return path;
+}
+
+function computeJsonEnclosingPaths(lines: readonly string[]): readonly string[] {
+  const stack: Array<{ readonly indent: number; readonly key: string }> = [];
+  const paths: string[] = [];
+  for (const line of lines) {
+    let indent = 0;
+    while (indent < line.length && line[indent] === ' ') {
+      indent += 1;
+    }
+    const trimmed = line.slice(indent);
+    if (trimmed.length === 0) {
+      paths.push(formatKeyStack(stack));
+      continue;
+    }
+    while (stack.length > 0 && stack[stack.length - 1]!.indent >= indent) {
+      stack.pop();
+    }
+    paths.push(formatKeyStack(stack));
+    if (indent > 0 && indent % 2 === 0) {
+      const match = JSON_BLOCK_KEY_LINE.exec(trimmed);
+      if (match !== null) {
+        try {
+          const decoded: unknown = JSON.parse(`"${match[1]!}"`);
+          if (typeof decoded === 'string') {
+            stack.push({ indent, key: decoded });
+          }
+        } catch {
+          continue;
+        }
       }
     }
   }
+  return paths;
+}
 
-  const lines: string[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      i += 1;
-      j += 1;
-    } else if ((table[(i + 1) * cols + j] ?? 0) >= (table[i * cols + (j + 1)] ?? 0)) {
-      lines.push(`- ${a[i]!}`);
-      i += 1;
+function resolveHunkSection(
+  firstEdit: DiffEditEntry,
+  beforePaths: readonly string[],
+  afterPaths: readonly string[],
+): string | undefined {
+  const primary = firstEdit.kind === 'remove' ? beforePaths[firstEdit.beforeIndex] : afterPaths[firstEdit.afterIndex];
+  if (primary !== undefined && primary.length > 0) {
+    return primary;
+  }
+  const fallback = firstEdit.kind === 'remove' ? afterPaths[firstEdit.afterIndex] : beforePaths[firstEdit.beforeIndex];
+  return fallback !== undefined && fallback.length > 0 ? fallback : undefined;
+}
+
+function createDiffHunk(
+  entries: readonly DiffEntry[],
+  windowStart: number,
+  windowEnd: number,
+  firstEdit: DiffEditEntry,
+  beforePaths: readonly string[],
+  afterPaths: readonly string[],
+): DiffHunk {
+  const hunkEntries = entries.slice(windowStart, windowEnd + 1);
+  let beforeCount = 0;
+  let afterCount = 0;
+  for (const entry of hunkEntries) {
+    if (entry.kind === 'context') {
+      beforeCount += 1;
+      afterCount += 1;
+    } else if (entry.kind === 'remove') {
+      beforeCount += 1;
     } else {
-      lines.push(`+ ${b[j]!}`);
-      j += 1;
+      afterCount += 1;
     }
   }
-  while (i < m) {
-    lines.push(`- ${a[i]!}`);
-    i += 1;
+  const firstEntry = hunkEntries[0]!;
+  const beforeStart = beforeCount === 0 ? firstEntry.beforeIndex : firstEntry.beforeIndex + 1;
+  const afterStart = afterCount === 0 ? firstEntry.afterIndex : firstEntry.afterIndex + 1;
+  const section = resolveHunkSection(firstEdit, beforePaths, afterPaths);
+  return {
+    beforeStart,
+    beforeCount,
+    afterStart,
+    afterCount,
+    ...(section !== undefined ? { section } : {}),
+    entries: hunkEntries,
+  };
+}
+
+function buildDiffHunks(before: readonly string[], after: readonly string[]): readonly DiffHunk[] {
+  const entries = computeDiffEntries(before, after);
+  const editIndices: number[] = [];
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    if (entries[idx]!.kind !== 'context') {
+      editIndices.push(idx);
+    }
   }
-  while (j < n) {
-    lines.push(`+ ${b[j]!}`);
-    j += 1;
+  if (editIndices.length === 0) {
+    return [];
   }
-  return lines;
+
+  const beforePaths = computeJsonEnclosingPaths(before);
+  const afterPaths = computeJsonEnclosingPaths(after);
+  const hunks: DiffHunk[] = [];
+
+  let firstEditIdx = editIndices[0]!;
+  let windowStart = Math.max(0, firstEditIdx - DIFF_CONTEXT_LINES);
+  let windowEnd = Math.min(entries.length - 1, firstEditIdx + DIFF_CONTEXT_LINES);
+
+  for (let k = 1; k < editIndices.length; k += 1) {
+    const editIdx = editIndices[k]!;
+    const nextStart = Math.max(0, editIdx - DIFF_CONTEXT_LINES);
+    const nextEnd = Math.min(entries.length - 1, editIdx + DIFF_CONTEXT_LINES);
+    if (nextStart <= windowEnd + 1) {
+      windowEnd = Math.max(windowEnd, nextEnd);
+    } else {
+      hunks.push(
+        createDiffHunk(entries, windowStart, windowEnd, entries[firstEditIdx]! as DiffEditEntry, beforePaths, afterPaths),
+      );
+      firstEditIdx = editIdx;
+      windowStart = nextStart;
+      windowEnd = nextEnd;
+    }
+  }
+
+  hunks.push(
+    createDiffHunk(entries, windowStart, windowEnd, entries[firstEditIdx]! as DiffEditEntry, beforePaths, afterPaths),
+  );
+  return hunks;
+}
+
+function formatDiffHunks(hunks: readonly DiffHunk[]): string {
+  const lines: string[] = [];
+  for (const hunk of hunks) {
+    const coords = `@@ -${hunk.beforeStart},${hunk.beforeCount} +${hunk.afterStart},${hunk.afterCount} @@`;
+    lines.push(hunk.section !== undefined ? `${coords} ${hunk.section}` : coords);
+    for (const entry of hunk.entries) {
+      if (entry.kind === 'context') {
+        lines.push(`  ${entry.text}`);
+      } else if (entry.kind === 'remove') {
+        lines.push(`- ${entry.text}`);
+      } else {
+        lines.push(`+ ${entry.text}`);
+      }
+    }
+  }
+  return lines.join('\n');
 }
 
 function formatLineDiff(before: string, after: string): string {
-  const diff = diffLineArrays(splitLines(before), splitLines(after));
-  if (diff.length > 0) {
-    return diff.join('\n');
+  const hunks = buildDiffHunks(splitLines(before), splitLines(after));
+  if (hunks.length > 0) {
+    return formatDiffHunks(hunks);
   }
-  return diffLineArrays(before.split('\n'), after.split('\n')).join('\n');
+  return formatDiffHunks(buildDiffHunks(before.split('\n'), after.split('\n')));
 }
 
 function lockPathFor(modelPath: string): string {
@@ -448,11 +638,11 @@ function usage(): void {
   stderr.write('Usage: statewalk check [files...] [--write]\n');
 }
 
-async function main(): Promise<void> {
+async function main(): Promise<number> {
   const args = argv.slice(2);
   if (args.length === 0 || args[0] !== 'check') {
     usage();
-    exit(2);
+    return 2;
   }
 
   let writeLock = false;
@@ -465,7 +655,7 @@ async function main(): Promise<void> {
     } else if (arg.startsWith('-')) {
       stderr.write(`Unknown option: ${arg}\n`);
       usage();
-      exit(2);
+      return 2;
     } else {
       fileArgs.push(resolve(cwd(), arg));
     }
@@ -483,7 +673,7 @@ async function main(): Promise<void> {
       }
       if (!exists) {
         stderr.write(`Model file not found: ${f}\n`);
-        exit(2);
+        return 2;
       }
       files.push(f);
     }
@@ -493,7 +683,7 @@ async function main(): Promise<void> {
 
   if (files.length === 0) {
     stderr.write('No *.model.ts files found.\n');
-    exit(2);
+    return 2;
   }
 
   installTsResolveHooks();
@@ -603,11 +793,12 @@ async function main(): Promise<void> {
   }
 
   if (hasLoadError) {
-    exit(2);
+    return 2;
   }
   if (hasCheckFailure) {
-    exit(1);
+    return 1;
   }
+  return 0;
 }
 
-await main();
+process.exitCode = await main();
