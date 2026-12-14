@@ -1897,6 +1897,174 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
       ].join('\n'),
       true,
     );
+
+    writeFileSync(
+      join(consumerDir, 'multi-prod.ts'),
+      [
+        'export function add(n: number, delta: number): number {',
+        '  return n + delta;',
+        '}',
+        'export function sub(n: number, delta: number): number {',
+        '  return n - delta;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const runDefaultStrictProbe = (name: string, source: string, expectSuccess: boolean): void => {
+      const filePath = join(consumerDir, `${name}.ts`);
+      writeFileSync(filePath, source, 'utf8');
+      const res = runCmd(
+        execPath,
+        [
+          TSC_PATH,
+          '--noEmit',
+          '--strict',
+          '--skipLibCheck',
+          'false',
+          '--module',
+          'NodeNext',
+          '--moduleResolution',
+          'NodeNext',
+          '--target',
+          'ES2024',
+          filePath,
+        ],
+        consumerDir,
+      );
+      if (expectSuccess) {
+        assert.equal(res.status, 0, `Default-strict probe "${name}" expected success, got:\n${res.stdout}\n${res.stderr}`);
+      } else {
+        assert.notEqual(res.status, 0, `Default-strict probe "${name}" expected tsc error, but compiled cleanly`);
+      }
+    };
+
+    for (const [label, swapExpr] of [
+      ['undefined', '{ "counter.add": undefined }'],
+      ['null', '{ "counter.add": null }'],
+      ['number', '{ "counter.add": 42 }'],
+      ['object', '{ "counter.add": {} }'],
+    ] as const) {
+      runDefaultStrictProbe(
+        `probe-10-default-strict-invalid-swap-${label}`,
+        [
+          'import { model, uses } from "statewalk";',
+          'import * as prodMod from "./multi-prod.js";',
+          'const prod = uses(prodMod);',
+          'export const m = model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+          '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+          '  faults: {',
+          `    bad: { swap: ${swapExpr}, breaks: ["ok"] },`,
+          '  },',
+          '});',
+          '',
+        ].join('\n'),
+        false,
+      );
+    }
+
+    runDefaultStrictProbe(
+      'probe-11-default-strict-valid-partial-swap-inferred-params',
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./multi-prod.js";',
+        'const prod = uses(prodMod);',
+        'export const m = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  faults: {',
+        '    overflow: {',
+        '      swap: {',
+        '        "counter.add": (n, d) => {',
+        '          const sum: number = n + d;',
+        '          return sum + 5;',
+        '        },',
+        '      },',
+        '      breaks: ["ok"],',
+        '    },',
+        '  },',
+        '});',
+        'export const mExplicit = model<{ readonly n: number }>({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  faults: {',
+        '    overflow: {',
+        '      swap: { "counter.add": (n: number, d: number) => n + d + 5 },',
+        '      breaks: ["ok"],',
+        '    },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      true,
+    );
+
+    writeFileSync(
+      join(consumerDir, 'invalid-swap-prod.mjs'),
+      'export function add(n, delta) { return n + delta; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(consumerDir, 'invalid-swap.model.mjs'),
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./invalid-swap-prod.mjs";',
+        'const prod = uses(prodMod);',
+        'export const invalidSwapModel = model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: { step: { when: (w) => w.n < 2, next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 } },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    undefSwap: { swap: { "counter.add": undefined }, breaks: ["bounded"] },',
+        '    numSwap: { swap: { "counter.add": 42 }, breaks: ["bounded"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const packedCliPath = join(consumerDir, 'node_modules', 'statewalk', 'dist', 'cli.js');
+    const packedCliRes = runCmd(execPath, [packedCliPath, 'check', 'invalid-swap.model.mjs'], consumerDir);
+    assert.notEqual(packedCliRes.status, 0);
+    const cliOutput = `${packedCliRes.stdout}\n${packedCliRes.stderr}`;
+    assert.match(cliOutput, /Fault "undefSwap" swap "counter\.add" must be a function, got undefined/);
+    assert.match(cliOutput, /Fault "numSwap" swap "counter\.add" must be a function, got number/);
+    assert.equal(cliOutput.includes('Reflect.apply'), false);
+    assert.equal(cliOutput.includes('Function.prototype.apply'), false);
+
+    const packedApiRes = runCmd(
+      execPath,
+      [
+        '--input-type=module',
+        '-e',
+        [
+          'import assert from "node:assert/strict";',
+          'import { check, replay } from "statewalk";',
+          'import { invalidSwapModel } from "./invalid-swap.model.mjs";',
+          'const c = check(invalidSwapModel);',
+          'assert.equal(c.verdict, "invalid_model");',
+          'assert.ok(c.failures.some((f) => f.kind === "fault" && f.message.includes("undefSwap") && f.message.includes("undefined")));',
+          'assert.ok(c.failures.some((f) => f.kind === "fault" && f.message.includes("numSwap") && f.message.includes("number")));',
+          'const r = replay(invalidSwapModel, { init: { n: 0 }, steps: [{ kind: "action", action: "step" }], fault: "undefSwap" });',
+          'assert.equal(r.status, "error");',
+          'assert.deepEqual(r.states, []);',
+          'assert.equal(r.failedStep, undefined);',
+        ].join(' '),
+      ],
+      consumerDir,
+    );
+    assert.equal(packedApiRes.status, 0, `${packedApiRes.stdout}\n${packedApiRes.stderr}`);
   } finally {
     rmSync(packDir, { recursive: true, force: true });
     rmSync(consumerDir, { recursive: true, force: true });

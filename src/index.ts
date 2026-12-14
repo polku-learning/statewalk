@@ -112,6 +112,7 @@ type TypedModelSpec<
   InvKey extends string,
   StepKey extends string,
   ReachKey extends string,
+  F extends Readonly<Record<string, Readonly<Record<string, unknown>>>>,
 > = {
   readonly subjects: S;
   readonly init: readonly W[];
@@ -128,12 +129,21 @@ type TypedModelSpec<
   readonly reachable?: string extends NoInfer<ActionKey>
     ? Readonly<Record<string, ReachableSpec<W>>>
     : Readonly<Record<ReachKey, ReachableSpec<W>>>;
-  readonly faults: Readonly<
-    Record<
-      string,
-      FaultSpec<SubjectSwaps<NoInfer<S>>, NoInfer<InvKey | StepKey | ReachKey> | 'deadlock'>
-    >
-  >;
+  readonly faults: {
+    readonly [FK in keyof F]: {
+      readonly swap: Partial<SubjectSwaps<NoInfer<S>>> &
+        (string extends keyof F
+          ? unknown
+          : string extends keyof F[FK]
+            ? unknown
+            : {
+                readonly [SK in keyof F[FK]]: SK extends keyof SubjectSwaps<NoInfer<S>>
+                  ? SubjectSwaps<NoInfer<S>>[SK]
+                  : never;
+              });
+      readonly breaks: readonly (NoInfer<InvKey | StepKey | ReachKey> | 'deadlock')[];
+    };
+  };
   readonly bound?: (w: W) => boolean;
   readonly terminal?: (w: W) => boolean;
   readonly maxStates?: number;
@@ -686,6 +696,51 @@ function resolveSwapTarget(
   return { handle, fnName };
 }
 
+function describeValueType(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+function isSwapFn(value: unknown): value is SwapFn {
+  return typeof value === 'function';
+}
+
+function resolveFaultOverrides(
+  faultName: string,
+  swap: unknown,
+  subjectsMap: ReadonlyMap<string, UsesHandle>,
+  baselineCalls?: ReadonlyMap<UsesHandle, ReadonlySet<string>>,
+): { readonly overrides: Map<UsesHandle, Map<string, SwapFn>> } | { readonly errors: readonly string[] } {
+  if (!isPlainObject(swap)) {
+    return { errors: [`Fault "${faultName}" swap must be a plain object, got ${describeValueType(swap)}`] };
+  }
+  const overrides = new Map<UsesHandle, Map<string, SwapFn>>();
+  const errors: string[] = [];
+  for (const swapKey of Object.keys(swap)) {
+    const resolved = resolveSwapTarget(faultName, swapKey, subjectsMap, baselineCalls);
+    if ('error' in resolved) {
+      errors.push(resolved.error);
+      continue;
+    }
+    const swapFn: unknown = swap[swapKey];
+    if (!isSwapFn(swapFn)) {
+      errors.push(`Fault "${faultName}" swap "${swapKey}" must be a function, got ${describeValueType(swapFn)}`);
+      continue;
+    }
+    let map = overrides.get(resolved.handle);
+    if (map === undefined) {
+      map = new Map<string, SwapFn>();
+      overrides.set(resolved.handle, map);
+    }
+    map.set(resolved.fnName, swapFn);
+  }
+  if (errors.length > 0) {
+    return { errors };
+  }
+  return { overrides };
+}
+
 function withSubjectScopes<T>(scopes: ReadonlyMap<UsesHandle, HandleScope>, fn: () => T): T {
   const pushed: UsesHandle[] = [];
   try {
@@ -1201,8 +1256,14 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
         if (active?.called !== null && active?.called !== undefined) {
           active.called.add(prop);
         }
-        const swapped = active?.overrides?.get(prop);
-        return Reflect.apply(swapped !== undefined ? swapped : value, prodModule, args);
+        if (active?.overrides?.has(prop)) {
+          const swapped: unknown = active.overrides.get(prop);
+          if (typeof swapped !== 'function') {
+            throw new TypeError(`Fault swap override for "${prop}" must be a function, got ${describeValueType(swapped)}`);
+          }
+          return Reflect.apply(swapped, prodModule, args);
+        }
+        return Reflect.apply(value, prodModule, args);
       };
       wrapperCache.set(prop, { targetFn: value, wrapper });
       return wrapper;
@@ -1245,8 +1306,9 @@ export function model<
   InvKey extends string = string,
   StepKey extends string = never,
   ReachKey extends string = never,
+  F extends Readonly<Record<string, Readonly<Record<string, unknown>>>> = Readonly<Record<string, Readonly<Record<string, unknown>>>>,
 >(
-  spec: TypedModelSpec<W, S, ActionKey, A, EnvKey, E, InvKey, StepKey, ReachKey> &
+  spec: TypedModelSpec<W, S, ActionKey, A, EnvKey, E, InvKey, StepKey, ReachKey, F> &
     (NoInfer<W> extends JsonCompatible<NoInfer<W>> ? unknown : { readonly init: readonly JsonCompatible<NoInfer<W>>[] }),
 ): Model<W> {
   const m = Object.freeze({ spec: spec as unknown as ModelSpec<W> });
@@ -1386,39 +1448,23 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   if (!hardFail) {
     for (const faultName of Object.keys(spec.faults)) {
       const faultSpec = spec.faults[faultName]!;
-      const swapKeys = Object.keys(faultSpec.swap);
-      if (swapKeys.length === 0 || faultSpec.breaks.length === 0) {
-        failures.push({ kind: 'fault', message: `Fault "${faultName}" must specify non-empty swap and breaks` });
+      const resolvedOverrides = resolveFaultOverrides(faultName, faultSpec.swap, subjectsMap, baselineCalls);
+      if ('errors' in resolvedOverrides) {
+        for (const err of resolvedOverrides.errors) {
+          failures.push({ kind: 'fault', message: err });
+        }
         faultReports[faultName] = { broken: [], violations: {} };
         continue;
       }
-
-      let swapValid = true;
-      const overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
-      for (const swapKey of swapKeys) {
-        const swapFn = faultSpec.swap[swapKey]!;
-        const resolved = resolveSwapTarget(faultName, swapKey, subjectsMap, baselineCalls);
-        if ('error' in resolved) {
-          swapValid = false;
-          failures.push({ kind: 'fault', message: resolved.error });
-        } else {
-          let map = overridesByHandle.get(resolved.handle);
-          if (map === undefined) {
-            map = new Map<string, SwapFn>();
-            overridesByHandle.set(resolved.handle, map);
-          }
-          map.set(resolved.fnName, swapFn as SwapFn);
-        }
-      }
-
-      if (!swapValid) {
+      if (resolvedOverrides.overrides.size === 0 || faultSpec.breaks.length === 0) {
+        failures.push({ kind: 'fault', message: `Fault "${faultName}" must specify non-empty swap and breaks` });
         faultReports[faultName] = { broken: [], violations: {} };
         continue;
       }
 
       const faultScopes = new Map<UsesHandle, HandleScope>();
       for (const handle of subjectsMap.values()) {
-        faultScopes.set(handle, { called: null, overrides: overridesByHandle.get(handle) ?? null });
+        faultScopes.set(handle, { called: null, overrides: resolvedOverrides.overrides.get(handle) ?? null });
       }
 
       const stopWhenBroken = new Set<string>();
@@ -1539,7 +1585,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
     return { status: 'error', finalState: trace.init, states: [], violated: [], error: subjectErrors[0]! };
   }
 
-  const overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
+  let overridesByHandle: ReadonlyMap<UsesHandle, ReadonlyMap<string, SwapFn>> = new Map();
   if (trace.fault !== undefined) {
     const faultSpec =
       typeof trace.fault === 'string' && Object.hasOwn(spec.faults, trace.fault)
@@ -1548,19 +1594,11 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
     if (faultSpec === undefined) {
       return { status: 'error', finalState: trace.init, states: [], violated: [], error: `Unknown fault "${String(trace.fault)}"` };
     }
-    for (const swapKey of Object.keys(faultSpec.swap)) {
-      const swapFn = faultSpec.swap[swapKey]!;
-      const resolved = resolveSwapTarget(trace.fault, swapKey, subjectsMap);
-      if ('error' in resolved) {
-        return { status: 'error', finalState: trace.init, states: [], violated: [], error: resolved.error };
-      }
-      let map = overridesByHandle.get(resolved.handle);
-      if (map === undefined) {
-        map = new Map<string, SwapFn>();
-        overridesByHandle.set(resolved.handle, map);
-      }
-      map.set(resolved.fnName, swapFn as SwapFn);
+    const resolvedOverrides = resolveFaultOverrides(trace.fault, faultSpec.swap, subjectsMap);
+    if ('errors' in resolvedOverrides) {
+      return { status: 'error', finalState: trace.init, states: [], violated: [], error: resolvedOverrides.errors[0]! };
     }
+    overridesByHandle = resolvedOverrides.overrides;
   }
 
   const replayScopes = new Map<UsesHandle, HandleScope>();
