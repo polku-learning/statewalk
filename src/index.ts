@@ -708,10 +708,13 @@ function evaluateStateTransitions<W>(
   currKey: string,
   hooks: EvalHooks,
   onTransition: (t: EvaluatedTransition<W>) => boolean,
+  transitionScopes?: ReadonlyMap<UsesHandle, HandleScope>,
 ): StateEvaluation {
   let hasNonSelfOut = false;
   let truncatedByBound = false;
   let stoppedEarly = false;
+  const runInTransition = <T>(fn: () => T): T =>
+    transitionScopes !== undefined && transitionScopes.size > 0 ? withSubjectScopes(transitionScopes, fn) : fn();
 
   outer: for (const entry of actions) {
     const stats = hooks.actionStats?.get(entry.key);
@@ -720,11 +723,11 @@ function evaluateStateTransitions<W>(
 
     if (hasParams) {
       const label = `Action "${entry.name}" params()`;
-      const p1 = hooks.runGuard(() => entry.spec.params!(state), label);
+      const p1 = hooks.runGuard(() => runInTransition(() => entry.spec.params!(state)), label);
       if (!Array.isArray(p1)) hooks.failSoundness(`${label} must return an array`);
       const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`), label);
       if (hooks.doubleCheck) {
-        const p2 = hooks.runGuard(() => entry.spec.params!(state), label);
+        const p2 = hooks.runGuard(() => runInTransition(() => entry.spec.params!(state)), label);
         if (!Array.isArray(p2)) hooks.failSoundness(`${label} must return an array`);
         const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`), label);
         if (deduped.key !== p2Key) hooks.failDeterminism(label);
@@ -736,7 +739,7 @@ function evaluateStateTransitions<W>(
     for (const param of paramList) {
       if (entry.spec.when !== undefined) {
         const label = `Action "${entry.name}" when()`;
-        const enabled = hooks.runBool(() => entry.spec.when!(state, param), label);
+        const enabled = hooks.runBool(() => runInTransition(() => entry.spec.when!(state, param)), label);
         if (enabled) {
           if (stats !== undefined) stats.sawTrue = true;
         } else {
@@ -747,10 +750,10 @@ function evaluateStateTransitions<W>(
 
       const stepInfo = makeStep(entry.kind, entry.name, hasParams, param);
       const nextLabel = `Action "${entry.name}" next()`;
-      const n1 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
+      const n1 = hooks.runGuard(() => runInTransition(() => entry.spec.next(state, param)), nextLabel, stepInfo);
       const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`), nextLabel, stepInfo);
       if (hooks.doubleCheck) {
-        const n2 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
+        const n2 = hooks.runGuard(() => runInTransition(() => entry.spec.next(state, param)), nextLabel, stepInfo);
         const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`), nextLabel, stepInfo);
         if (nextKey !== n2Key) hooks.failDeterminism(nextLabel, stepInfo);
       }
@@ -801,6 +804,7 @@ function explore<W>(
   collectVacuity = true,
   referenceKeys?: ReadonlyMap<string, number>,
   retainKeys = false,
+  transitionScopes?: ReadonlyMap<UsesHandle, HandleScope>,
 ): ExploreOutcome<W> {
   const actions = listActions(spec, reverseActions);
   const invariantNames = Object.keys(spec.invariants);
@@ -1028,7 +1032,7 @@ function explore<W>(
           return false;
         }
         return true;
-      });
+      }, transitionScopes);
 
       if (evalRes.truncatedByBound) truncatedCount += 1;
 
@@ -1070,7 +1074,7 @@ function explore<W>(
     }
 
     if (!stoppedEarly && hasReachable && !needReachable && !failures.some(isHardFailure)) {
-      return explore(spec, maxStates, faultName, reverseActions, undefined, collectVacuity, referenceKeys, retainKeys);
+      return explore(spec, maxStates, faultName, reverseActions, undefined, collectVacuity, referenceKeys, retainKeys, transitionScopes);
     }
 
     if (!stoppedEarly && needReachable) {
@@ -1315,7 +1319,9 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false, undefined, true, undefined, true));
+  const base = withSubjectScopes(emptyScopes, () =>
+    explore(spec, maxStates, undefined, false, undefined, true, undefined, true, baselineScopes),
+  );
   failures.push(...base.failures);
 
   const subjectCallsSummary: Record<string, readonly string[]> = {};
@@ -1417,8 +1423,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       }
 
       const faultScopes = new Map<UsesHandle, HandleScope>();
-      for (const handle of subjectsMap.values()) {
-        faultScopes.set(handle, { called: null, overrides: overridesByHandle.get(handle) ?? null });
+      for (const [handle, overrides] of overridesByHandle.entries()) {
+        faultScopes.set(handle, { called: null, overrides });
       }
 
       const stopWhenBroken = new Set<string>();
@@ -1428,7 +1434,9 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
 
-      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken, false));
+      const faultOutcome = withSubjectScopes(emptyScopes, () =>
+        explore(spec, maxStates, faultName, false, stopWhenBroken, false, undefined, false, faultScopes),
+      );
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
           failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
@@ -1495,6 +1503,7 @@ function checkReplayReachable<W>(
   queue: Array<{ readonly state: W; readonly key: string }>,
   hooks: EvalHooks,
   violated: Set<string>,
+  transitionScopes?: ReadonlyMap<UsesHandle, HandleScope>,
 ): void {
   if (spec.reachable === undefined || remaining.size === 0) return;
 
@@ -1510,16 +1519,24 @@ function checkReplayReachable<W>(
     }
     if (remaining.size === 0) break;
 
-    evaluateStateTransitions(spec, actions, curr, currKey, hooks, (t) => {
-      if (!seen.has(t.nextKey)) {
-        if (seen.size >= maxStates) {
-          throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
+    evaluateStateTransitions(
+      spec,
+      actions,
+      curr,
+      currKey,
+      hooks,
+      (t) => {
+        if (!seen.has(t.nextKey)) {
+          if (seen.size >= maxStates) {
+            throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
+          }
+          seen.add(t.nextKey);
+          queue.push({ state: t.nextState, key: t.nextKey });
         }
-        seen.add(t.nextKey);
-        queue.push({ state: t.nextState, key: t.nextKey });
-      }
-      return true;
-    });
+        return true;
+      },
+      transitionScopes,
+    );
   }
 
   for (const name of remaining) {
@@ -1563,12 +1580,18 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
     }
   }
 
-  const replayScopes = new Map<UsesHandle, HandleScope>();
+  const emptyScopes = new Map<UsesHandle, HandleScope>();
   for (const handle of subjectsMap.values()) {
-    replayScopes.set(handle, { called: null, overrides: overridesByHandle.get(handle) ?? null });
+    emptyScopes.set(handle, { called: null, overrides: null });
   }
+  const replayScopes = new Map<UsesHandle, HandleScope>();
+  for (const [handle, overrides] of overridesByHandle.entries()) {
+    replayScopes.set(handle, { called: null, overrides });
+  }
+  const runInReplayScope = <T>(fn: () => T): T =>
+    replayScopes.size > 0 ? withSubjectScopes(replayScopes, fn) : fn();
 
-  return withSubjectScopes(replayScopes, () => {
+  return withSubjectScopes(emptyScopes, () => {
     let current: W = trace.init;
     const states: W[] = [];
     const violated = new Set<string>();
@@ -1629,7 +1652,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           if (step.param === undefined) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: missing required param for "${step.action}"`, failedStep: i };
           }
-          const rawParams = actionSpec.params(current);
+          const rawParams = runInReplayScope(() => actionSpec.params!(current));
           if (!Array.isArray(rawParams)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: Action "${step.action}" params() must return an array`, failedStep: i };
           }
@@ -1638,10 +1661,16 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i };
           }
         }
-        if (actionSpec.when !== undefined && !expectBool(actionSpec.when(current, param), `Action "${step.action}" when()`)) {
+        if (
+          actionSpec.when !== undefined &&
+          !expectBool(runInReplayScope(() => actionSpec.when!(current, param)), `Action "${step.action}" when()`)
+        ) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i };
         }
-        const { value: next, key: nextKey } = freezeAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`);
+        const { value: next, key: nextKey } = freezeAndKey(
+          runInReplayScope(() => actionSpec.next(current, param)),
+          `trace.steps[${i}].next`,
+        );
         if (spec.bound !== undefined && !expectBool(spec.bound(next), 'bound()')) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i };
         }
@@ -1679,17 +1708,25 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         const seen = hasReachable ? new Set<string>([currentKey]) : undefined;
         const queue: Array<{ readonly state: W; readonly key: string }> = [];
         let hitMaxStatesOnStart = false;
-        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (t) => {
-          if (seen !== undefined && !seen.has(t.nextKey)) {
-            if (seen.size >= maxStates) {
-              hitMaxStatesOnStart = true;
-              return false;
+        const evalRes = evaluateStateTransitions(
+          spec,
+          actions,
+          current,
+          currentKey,
+          replayHooks,
+          (t) => {
+            if (seen !== undefined && !seen.has(t.nextKey)) {
+              if (seen.size >= maxStates) {
+                hitMaxStatesOnStart = true;
+                return false;
+              }
+              seen.add(t.nextKey);
+              queue.push({ state: t.nextState, key: t.nextKey });
             }
-            seen.add(t.nextKey);
-            queue.push({ state: t.nextState, key: t.nextKey });
-          }
-          return true;
-        });
+            return true;
+          },
+          replayScopes,
+        );
         if (evalRes.isDeadlock) violated.add('deadlock');
         if (hasReachable && seen !== undefined) {
           const remaining = new Set<string>(reachNames);
@@ -1703,7 +1740,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             if (hitMaxStatesOnStart) {
               throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
             }
-            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated);
+            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated, replayScopes);
           }
         }
       } catch (err) {

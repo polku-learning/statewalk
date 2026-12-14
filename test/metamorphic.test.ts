@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { check, model } from '../dist/index.js';
+import { check, model, uses } from '../dist/index.js';
 import type { ActionSpec, JsonValue, ModelSpec } from '../dist/index.js';
 import {
   buildConfigSecretCacheSpec,
@@ -12,6 +12,7 @@ import * as constantCacheProd from './fixtures/constant-cache-prod.ts';
 import * as constantGrantProd from './fixtures/constant-grant-prod.ts';
 import * as constantOutboxProd from './fixtures/constant-outbox-prod.ts';
 import * as constantQueueProd from './fixtures/constant-queue-prod.ts';
+import * as oracleSub from './fixtures/oracle-subjects.ts';
 
 type AnyWorld = Record<string, JsonValue>;
 
@@ -78,6 +79,67 @@ const CORRUPTIONS: readonly Corruption[] = [
   {
     name: 'deleted fault',
     apply: (t) => ({ ...t.buildClean(), faults: {} }),
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'oracle-only uses() and fault swap',
+    apply: (t) => {
+      const base = t.buildClean();
+      const oracleOnly = uses(oracleSub);
+      const invariants: Record<string, ModelSpec<AnyWorld>['invariants'][string]> = {};
+      const allProps: string[] = [];
+      for (const [k, inv] of Object.entries(base.invariants)) {
+        allProps.push(k);
+        invariants[k] = {
+          claim: inv.claim,
+          holds: (w) => oracleOnly.identity(1) === 1 && inv.holds(w),
+        };
+      }
+      const steps =
+        base.steps !== undefined
+          ? Object.fromEntries(
+              Object.entries(base.steps).map(([k, st]) => {
+                allProps.push(k);
+                return [
+                  k,
+                  {
+                    claim: st.claim,
+                    holds: (prev: AnyWorld, info: Parameters<typeof st.holds>[1], next: AnyWorld) =>
+                      oracleOnly.identity(1) === 1 && st.holds(prev, info, next),
+                  },
+                ];
+              }),
+            )
+          : undefined;
+      const reachable =
+        base.reachable !== undefined
+          ? Object.fromEntries(
+              Object.entries(base.reachable).map(([k, r]) => {
+                allProps.push(k);
+                return [
+                  k,
+                  {
+                    claim: r.claim,
+                    goal: (w: AnyWorld) => oracleOnly.identity(1) === 1 && r.goal(w),
+                  },
+                ];
+              }),
+            )
+          : undefined;
+      return {
+        ...base,
+        subjects: { oracleOnly },
+        invariants,
+        ...(steps !== undefined ? { steps } : {}),
+        ...(reachable !== undefined ? { reachable } : {}),
+        faults: {
+          oracleSwap: {
+            swap: { 'oracleOnly.identity': () => 0 },
+            breaks: allProps,
+          },
+        },
+      };
+    },
     expectedVerdicts: ['invalid_model'],
   },
   {
@@ -418,6 +480,16 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         assert.ok(
           mutated.failures.some((f) => f.kind === 'soundness'),
           `${target.name} + "${corruption.name}": must trigger soundness failure`,
+        );
+      }
+      if (corruption.name === 'oracle-only uses() and fault swap') {
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'vacuity' && f.message.includes('0 invoked functions')),
+          `${target.name} + "${corruption.name}": must trigger vacuity gate 4 failure`,
+        );
+        assert.ok(
+          mutated.failures.some((f) => f.kind === 'fault'),
+          `${target.name} + "${corruption.name}": must trigger fault swap validation failure`,
         );
       }
     }
