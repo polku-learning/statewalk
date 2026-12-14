@@ -420,6 +420,23 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
           `${target.name} + "${corruption.name}": must trigger soundness failure`,
         );
       }
+      const hasBaselineHardFailure = mutated.failures.some(
+        (f) =>
+          (f.kind === 'soundness' || f.kind === 'purity' || f.kind === 'determinism' || f.kind === 'limit') &&
+          !f.message.startsWith('Fault "'),
+      );
+      if (hasBaselineHardFailure) {
+        assert.equal(
+          mutated.failures.some((f) => f.kind === 'vacuity'),
+          false,
+          `${target.name} + "${corruption.name}": baseline hard failure must not emit vacuity failures: ${JSON.stringify(mutated.failures)}`,
+        );
+        assert.equal(
+          mutated.failures.some((f) => f.kind === 'fault'),
+          false,
+          `${target.name} + "${corruption.name}": baseline hard failure must not emit fault failures: ${JSON.stringify(mutated.failures)}`,
+        );
+      }
     }
   }
 });
