@@ -148,6 +148,192 @@ test('Live heap per state stays bounded and flat under 24 duplicate multi-edges 
   );
 });
 
+test('High-fanout check() with reachable keeps per-state edge overhead bounded via forward-star and SoA storage', () => {
+  const N = 20_000;
+  const fanout = 5;
+  const runHighFanout = (withReachable: boolean): MemSample => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'statewalk-fanout-test-'));
+    try {
+      const subjectPath = join(tmpDir, 'fanout-subject.mjs');
+      writeFileSync(
+        subjectPath,
+        [
+          'export function step(id, delta, n) { return (id + delta) % n; }',
+          'export function makePayload(id, size) { return `${id}:${"x".repeat(size)}`; }',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const script = [
+        `import { check, model, uses } from ${JSON.stringify(DIST_INDEX)};`,
+        `import * as memSub from ${JSON.stringify(subjectPath)};`,
+        'const cfg = JSON.parse(process.argv[1]);',
+        'const N = cfg.states;',
+        'const deltas = Array.from({ length: cfg.fanout }, (_, i) => i + 1);',
+        'let livePeak = 0;',
+        'globalThis.gc();',
+        'globalThis.gc();',
+        'const baseHeap = process.memoryUsage().heapUsed;',
+        'const sub = uses(memSub);',
+        'const m = model({',
+        '  subjects: { sub },',
+        '  init: [{ id: 0, payload: memSub.makePayload(0, 32) }],',
+        '  maxStates: N + 10,',
+        '  actions: {',
+        '    advance: {',
+        '      params: () => deltas,',
+        '      when: (w, d) => !(w.id === N - 1 && d === cfg.fanout),',
+        '      next: (w, d) => {',
+        '        const nextId = sub.step(w.id, d, N);',
+        '        return { id: nextId, payload: sub.makePayload(nextId, 32) };',
+        '      },',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    inRange: {',
+        '      claim: "id in [0, N)",',
+        '      holds: (w) => {',
+        '        if (w.id === N - 1) {',
+        '          globalThis.gc();',
+        '          globalThis.gc();',
+        '          const live = process.memoryUsage().heapUsed;',
+        '          if (live > livePeak) livePeak = live;',
+        '        }',
+        '        return w.id >= 0 && w.id < N;',
+        '      },',
+        '    },',
+        '  },',
+        '  ...(cfg.withReachable ? { reachable: { backToZero: { claim: "can reach 0", goal: (w) => w.id === 0 } } } : {}),',
+        '  faults: {',
+        '    outOfRange: { swap: { "sub.step": () => N + 5 }, breaks: ["inRange"] },',
+        '    ...(cfg.withReachable ? { stuck: { swap: { "sub.step": (id) => (id === 0 ? 1 : id) }, breaks: ["backToZero"] } } : {}),',
+        '  },',
+        '});',
+        'const res = check(m);',
+        'const liveDeltaBytes = Math.max(0, livePeak - baseHeap);',
+        'process.stdout.write(JSON.stringify({',
+        '  verdict: res.verdict,',
+        '  states: res.states,',
+        '  edges: res.edges,',
+        '  liveDeltaBytes,',
+        '  liveBytesPerState: Math.round(liveDeltaBytes / N),',
+        '}));',
+      ].join('\n');
+      const raw = execFileSync(
+        execPath,
+        ['--expose-gc', '--input-type=module', '-e', script, JSON.stringify({ states: N, fanout, withReachable })],
+        { encoding: 'utf8' },
+      );
+      return JSON.parse(raw) as MemSample;
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  };
+
+  const withoutReach = runHighFanout(false);
+  const withReach = runHighFanout(true);
+  assert.equal(withoutReach.verdict, 'verified');
+  assert.equal(withReach.verdict, 'verified');
+  assert.equal(withReach.states, N);
+  assert.equal(withReach.edges, N * fanout - 1);
+  const reachEdgeOverhead = withReach.liveBytesPerState - withoutReach.liveBytesPerState;
+  assert.ok(
+    reachEdgeOverhead < 100,
+    `Expected forward-star reachable edge overhead <100 B/state, got ${reachEdgeOverhead} B/state (withReach=${withReach.liveBytesPerState}, withoutReach=${withoutReach.liveBytesPerState})`,
+  );
+  assert.ok(
+    withReach.liveBytesPerState < 360,
+    `Expected total live heap <360 B/state with reachable fanout ${fanout}, got ${withReach.liveBytesPerState} B/state`,
+  );
+});
+
+test('replay() reachability BFS clears and compacts dequeued 512-byte states', () => {
+  const N = 20_000;
+  const payloadSize = 512;
+  const tmpDir = mkdtempSync(join(tmpdir(), 'statewalk-replay-mem-test-'));
+  try {
+    const subjectPath = join(tmpDir, 'replay-mem-subject.mjs');
+    writeFileSync(
+      subjectPath,
+      [
+        'export function step(id, n) { return (id + 1) % n; }',
+        'export function makePayload(id, size) { return `${id}:${"p".repeat(size)}`; }',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const script = [
+      `import { model, replay, uses } from ${JSON.stringify(DIST_INDEX)};`,
+      `import * as memSub from ${JSON.stringify(subjectPath)};`,
+      'const cfg = JSON.parse(process.argv[1]);',
+      'const N = cfg.states;',
+      'let livePeak = 0;',
+      'globalThis.gc();',
+      'globalThis.gc();',
+      'const baseHeap = process.memoryUsage().heapUsed;',
+      'const sub = uses(memSub);',
+      'const m = model({',
+      '  subjects: { sub },',
+      '  init: [{ id: 0, payload: memSub.makePayload(0, cfg.payloadSize) }],',
+      '  maxStates: N + 10,',
+      '  actions: {',
+      '    advance: {',
+      '      when: (w) => w.id < N - 1,',
+      '      next: (w) => {',
+      '        const nextId = sub.step(w.id, N);',
+      '        return { id: nextId, payload: sub.makePayload(nextId, cfg.payloadSize) };',
+      '      },',
+      '    },',
+      '  },',
+      '  invariants: {',
+      '    inRange: { claim: "id in [0, N)", holds: (w) => w.id >= 0 && w.id < N },',
+      '  },',
+      '  reachable: {',
+      '    reachEnd: {',
+      '      claim: "can reach N - 1",',
+      '      goal: (w) => {',
+      '        if (w.id === N - 1) {',
+      '          globalThis.gc();',
+      '          globalThis.gc();',
+      '          const live = process.memoryUsage().heapUsed;',
+      '          if (live > livePeak) livePeak = live;',
+      '        }',
+      '        return w.id === N - 1;',
+      '      },',
+      '    },',
+      '  },',
+      '  faults: {',
+      '    outOfRange: { swap: { "sub.step": () => N + 5 }, breaks: ["inRange"] },',
+      '  },',
+      '});',
+      'const res = replay(m, { init: { id: 0, payload: memSub.makePayload(0, cfg.payloadSize) }, steps: [] });',
+      'const liveDeltaBytes = Math.max(0, livePeak - baseHeap);',
+      'process.stdout.write(JSON.stringify({',
+      '  status: res.status,',
+      '  liveDeltaBytes,',
+      '  liveBytesPerState: Math.round(liveDeltaBytes / N),',
+      '}));',
+    ].join('\n');
+    const raw = execFileSync(
+      execPath,
+      ['--expose-gc', '--input-type=module', '-e', script, JSON.stringify({ states: N, payloadSize })],
+      { encoding: 'utf8' },
+    );
+    const sample = JSON.parse(raw) as {
+      readonly status: string;
+      readonly liveDeltaBytes: number;
+      readonly liveBytesPerState: number;
+    };
+    assert.equal(sample.status, 'ok');
+    assert.ok(
+      sample.liveBytesPerState < 800,
+      `Expected replay() reachability BFS to release dequeued 512B states (<800 B/state), got ${sample.liveBytesPerState} B/state (${sample.liveDeltaBytes} B)`,
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('Multi-init reachable violations, duplicate multi-edges, and action-order mismatch hard-failure precedence remain exact', () => {
   type MultiState = { readonly branch: number; readonly step: number };
 
