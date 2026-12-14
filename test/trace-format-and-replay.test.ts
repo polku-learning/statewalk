@@ -956,3 +956,346 @@ test('CLI formatTrace skips reachability BFS while preserving post-step terminal
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('check() and replay() reject undefined, non-function, and conflicting fault swaps upfront', () => {
+  const prod = uses(counterProd);
+  const mUndefined = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {
+      undefSwap: {
+        swap: {
+          'counter.inc': undefined,
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const undefCheck = check(mUndefined);
+  assert.equal(undefCheck.verdict, 'invalid_model');
+  assert.ok(
+    undefCheck.failures.some((f) => f.kind === 'fault' && f.message.includes('must be a function')),
+    JSON.stringify(undefCheck.failures),
+  );
+  assert.equal(undefCheck.failures.some((f) => f.kind === 'soundness'), false);
+
+  const undefReplay = replay(mUndefined, {
+    init: { n: 0 },
+    fault: 'undefSwap',
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(undefReplay.status, 'error');
+  assert.equal(undefReplay.failedStep, undefined);
+  assert.deepEqual(undefReplay.states, []);
+  assert.match(undefReplay.error, /must be a function/);
+
+  const mNonFn = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {
+      badSwap: {
+        swap: {
+          'counter.inc': 42 as unknown as (n: number) => number,
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const nonFnCheck = check(mNonFn);
+  assert.equal(nonFnCheck.verdict, 'invalid_model');
+  assert.ok(
+    nonFnCheck.failures.some((f) => f.kind === 'fault' && f.message.includes('must be a function')),
+    JSON.stringify(nonFnCheck.failures),
+  );
+  assert.equal(nonFnCheck.failures.some((f) => f.kind === 'soundness'), false);
+
+  const nonFnReplay = replay(mNonFn, {
+    init: { n: 0 },
+    fault: 'badSwap',
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(nonFnReplay.status, 'error');
+  assert.equal(nonFnReplay.failedStep, undefined);
+  assert.deepEqual(nonFnReplay.states, []);
+  assert.match(nonFnReplay.error, /must be a function/);
+
+  const mConflict = model<{ readonly n: number }>({
+    subjects: { primary: prod, alias: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {
+      clash: {
+        swap: {
+          'primary.inc': (n: number) => n + 5,
+          'alias.inc': (n: number) => n + 10,
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const conflictCheck = check(mConflict);
+  assert.equal(conflictCheck.verdict, 'invalid_model');
+  assert.ok(
+    conflictCheck.failures.some((f) => f.kind === 'fault' && f.message.includes('conflicting swap overrides')),
+    JSON.stringify(conflictCheck.failures),
+  );
+
+  const conflictReplay = replay(mConflict, {
+    init: { n: 0 },
+    fault: 'clash',
+    steps: [{ kind: 'action', action: 'step' }],
+  });
+  assert.equal(conflictReplay.status, 'error');
+  assert.equal(conflictReplay.failedStep, undefined);
+  assert.deepEqual(conflictReplay.states, []);
+  assert.match(conflictReplay.error, /conflicting swap overrides/);
+});
+
+test('check() tracks fault swap invocations, flags uncalled swaps on early exit, skips on hard fault failure, and deduplicates breaks', () => {
+  const prod = uses(counterProd);
+  const mEarlyExit = model<{ readonly n: number; readonly stage: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0, stage: 0 }],
+    actions: {
+      first: {
+        when: (w) => w.stage === 0,
+        next: (w) => ({ n: prod.inc(w.n), stage: 1 }),
+      },
+      second: {
+        when: (w) => w.stage === 1,
+        next: (w) => ({ n: prod.add(w.n, 1), stage: 2 }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    terminal: (w) => w.stage === 2,
+    faults: {
+      earlyStop: {
+        swap: {
+          'counter.inc': () => 99,
+          'counter.add': (a: number, b: number) => a + b + 50,
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const earlyRes = check(mEarlyExit);
+  assert.equal(earlyRes.verdict, 'invalid_model');
+  assert.ok(
+    earlyRes.failures.some(
+      (f) => f.kind === 'fault' && f.message.includes('counter.add') && f.message.includes('never invoked during fault exploration'),
+    ),
+    JSON.stringify(earlyRes.failures),
+  );
+
+  const mHardFail = model<{ readonly n: number; readonly stage: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0, stage: 0 }],
+    actions: {
+      first: {
+        when: (w) => w.stage === 0,
+        next: (w) => ({ n: prod.inc(w.n), stage: 1 }),
+      },
+      second: {
+        when: (w) => w.stage === 1,
+        next: (w) => ({ n: prod.add(w.n, 1), stage: 2 }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    terminal: (w) => w.stage === 2,
+    faults: {
+      crashFirst: {
+        swap: {
+          'counter.inc': () => {
+            throw new Error('hard fault crash');
+          },
+          'counter.add': (a: number, b: number) => a + b + 50,
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const hardRes = check(mHardFail);
+  assert.equal(hardRes.verdict, 'invalid_model');
+  assert.ok(hardRes.failures.some((f) => f.kind === 'soundness' && f.message.includes('hard fault crash')));
+  assert.equal(
+    hardRes.failures.some((f) => f.kind === 'fault' && f.message.includes('never invoked during fault exploration')),
+    false,
+    JSON.stringify(hardRes.failures),
+  );
+
+  const mDupBreaks = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {
+      overflow: {
+        swap: { 'counter.inc': (n: number) => n + 5 },
+        breaks: ['bounded', 'bounded'],
+      },
+    },
+  });
+
+  const dupRes = check(mDupBreaks);
+  assert.equal(dupRes.verdict, 'verified');
+  assert.deepEqual(dupRes.faults['overflow']?.broken, ['bounded']);
+
+  const mDupMiss = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {
+      noBreak: {
+        swap: { 'counter.inc': (n: number) => n + 1 },
+        breaks: ['bounded', 'bounded'],
+      },
+    },
+  });
+
+  const dupMissRes = check(mDupMiss);
+  assert.equal(dupMissRes.verdict, 'invalid_model');
+  const didNotBreakFailures = dupMissRes.failures.filter(
+    (f) => f.kind === 'fault' && f.property === 'bounded' && f.message.includes('did not break'),
+  );
+  assert.equal(didNotBreakFailures.length, 1);
+});
+
+test('check() and replay() resolve dotted subject names including longest-prefix overlap', () => {
+  const prodA = uses(counterProd);
+  const prodAB = uses(counterProd);
+  const mDotted = model<{ readonly a: number; readonly ab: number }>({
+    subjects: {
+      a: prodA,
+      'a.b': prodAB,
+    },
+    init: [{ a: 0, ab: 0 }],
+    actions: {
+      stepA: {
+        when: (w) => w.a < 1,
+        next: (w) => ({ ...w, a: prodA.inc(w.a) }),
+      },
+      stepAB: {
+        when: (w) => w.ab < 1,
+        next: (w) => ({ ...w, ab: prodAB.inc(w.ab) }),
+      },
+    },
+    invariants: {
+      aBounded: { claim: 'a <= 1', holds: (w) => w.a <= 1 },
+      abBounded: { claim: 'ab <= 1', holds: (w) => w.ab <= 1 },
+    },
+    terminal: (w) => w.a === 1 && w.ab === 1,
+    faults: {
+      breakA: {
+        swap: { 'a.inc': (n: number) => n + 5 },
+        breaks: ['aBounded'],
+      },
+      breakAB: {
+        swap: { 'a.b.inc': (n: number) => n + 5 },
+        breaks: ['abBounded'],
+      },
+    },
+  });
+
+  const dottedRes = check(mDotted);
+  assert.equal(dottedRes.verdict, 'verified', JSON.stringify(dottedRes.failures));
+  assert.deepEqual(dottedRes.faults['breakAB']?.broken, ['abBounded']);
+
+  const abViol = dottedRes.faults['breakAB']?.violations['abBounded'];
+  assert.ok(abViol !== undefined);
+  const abReplay = replay(mDotted, abViol.trace);
+  assert.equal(abReplay.status, 'violated');
+  assert.deepEqual(abReplay.violated, ['abBounded']);
+  assert.deepEqual(abReplay.finalState, { a: 0, ab: 5 });
+
+  const mUnknownDotted = model<{ readonly n: number }>({
+    subjects: { 'svc.counter': prodA },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prodA.inc(w.n) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      badTarget: {
+        swap: { 'other.counter.inc': (n: number) => n + 5 } as Record<string, (n: number) => number>,
+        breaks: ['bounded'],
+      },
+      trailingDot: {
+        swap: { 'svc.counter.': (n: number) => n + 5 } as Record<string, (n: number) => number>,
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const unknownRes = check(mUnknownDotted);
+  assert.equal(unknownRes.verdict, 'invalid_model');
+  assert.ok(
+    unknownRes.failures.some((f) => f.kind === 'fault' && f.message.includes('references unknown subject "other"')),
+    JSON.stringify(unknownRes.failures),
+  );
+  assert.ok(
+    unknownRes.failures.some((f) => f.kind === 'fault' && f.message.includes('must be qualified as "<subject>.<fn>"')),
+    JSON.stringify(unknownRes.failures),
+  );
+});
+
