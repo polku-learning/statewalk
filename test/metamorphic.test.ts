@@ -423,3 +423,70 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
     }
   }
 });
+
+test('Metamorphic Gate 6 law rejects bound-pruning faults that only push reachable properties into bound() truncation', () => {
+  const grantBase = buildCoverageGrantSpec();
+  const grantBoundFault = check(
+    model({
+      ...grantBase,
+      bound: (w) => w.remaining <= 2,
+      faults: {
+        ...grantBase.faults,
+        boundPruneOnly: {
+          swap: { 'grant.applyGrant': () => 99 },
+          breaks: ['canExhaust'],
+        },
+      },
+    }),
+  );
+  assert.equal(grantBoundFault.verdict, 'invalid_model');
+  assert.ok(
+    grantBoundFault.failures.some(
+      (f) =>
+        f.kind === 'fault' &&
+        f.property === 'canExhaust' &&
+        f.message.includes('Fault "boundPruneOnly" did not break expected property "canExhaust"'),
+    ),
+    `Expected Gate 6 fault failure for CoverageGrant boundPruneOnly, got ${JSON.stringify(grantBoundFault.failures)}`,
+  );
+
+  const outboxBase = buildOutboxSpec();
+  const outboxBoundFault = check(
+    model({
+      ...outboxBase,
+      actions: {
+        ...outboxBase.actions,
+        claimOutbox: {
+          when: (w) => w.outboxPhase === 'pending',
+          next: (w) => ({
+            ...w,
+            outboxPhase: 'publishing' as const,
+            attempts: w.attempts + 1,
+          }),
+        },
+      },
+      bound: (w) => w.attempts <= 2,
+      faults: {
+        ...outboxBase.faults,
+        boundPruneOnly: {
+          swap: {
+            'outbox.onRelayOutcome'() {
+              return [{ type: 'requeue' as const }];
+            },
+          },
+          breaks: ['canFinish'],
+        },
+      },
+    }),
+  );
+  assert.equal(outboxBoundFault.verdict, 'invalid_model');
+  assert.ok(
+    outboxBoundFault.failures.some(
+      (f) =>
+        f.kind === 'fault' &&
+        f.property === 'canFinish' &&
+        f.message.includes('Fault "boundPruneOnly" did not break expected property "canFinish"'),
+    ),
+    `Expected Gate 6 fault failure for Outbox boundPruneOnly, got ${JSON.stringify(outboxBoundFault.failures)}`,
+  );
+});
