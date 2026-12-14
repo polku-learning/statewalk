@@ -553,18 +553,48 @@ function formatPath(segments: readonly PathSegment[]): string {
   return out;
 }
 
-function readPathKey(state: unknown, segments: readonly PathSegment[]): string {
+const ABSENT = Symbol('absent');
+
+function readPathValue(state: unknown, segments: readonly PathSegment[]): unknown {
   let cursor: unknown = state;
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
     if (typeof seg === 'number') {
-      if (!Array.isArray(cursor) || seg < 0 || seg >= cursor.length) return '<absent>';
+      if (!Array.isArray(cursor) || seg < 0 || seg >= cursor.length) return ABSENT;
       cursor = cursor[seg];
     } else {
-      if (!isPlainObject(cursor) || !Object.prototype.hasOwnProperty.call(cursor, seg)) return '<absent>';
+      if (!isPlainObject(cursor) || !Object.hasOwn(cursor, seg)) return ABSENT;
       cursor = cursor[seg];
     }
   }
-  return canonicalKey(cursor);
+  return cursor;
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === ABSENT || b === ABSENT) return false;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aIsArr = Array.isArray(a);
+  if (aIsArr !== Array.isArray(b)) return false;
+  if (aIsArr) {
+    const arrA = a as readonly unknown[];
+    const arrB = b as readonly unknown[];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i += 1) {
+      if (!valuesEqual(arrA[i], arrB[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]!;
+    if (!Object.hasOwn(objB, k) || !valuesEqual(objA[k], objB[k])) return false;
+  }
+  return true;
 }
 
 function classifyError(err: unknown): 'purity' | 'determinism' | 'soundness' {
@@ -938,10 +968,44 @@ function explore<W>(
       frozenInits.push(frozenInit);
     }
 
-    const remainingPaths: Array<{ readonly pathKey: string; readonly segments: readonly PathSegment[] }> | undefined =
-      initPaths !== undefined
-        ? Array.from(initPaths.entries(), ([pathKey, segments]) => ({ pathKey, segments }))
-        : undefined;
+    const remainingUniformPaths: Array<{
+      readonly pathKey: string;
+      readonly segments: readonly PathSegment[];
+      readonly initValue: unknown;
+    }> | undefined = initPaths !== undefined ? [] : undefined;
+    const remainingMultiInitPaths: Array<{
+      readonly pathKey: string;
+      readonly segments: readonly PathSegment[];
+    }> | undefined = initPaths !== undefined ? [] : undefined;
+
+    if (initPaths !== undefined && remainingUniformPaths !== undefined && remainingMultiInitPaths !== undefined) {
+      const firstInit = frozenInits[0]!.value;
+      if (frozenInits.length === 1) {
+        for (const [pathKey, segments] of initPaths) {
+          remainingUniformPaths.push({
+            pathKey,
+            segments,
+            initValue: readPathValue(firstInit, segments),
+          });
+        }
+      } else {
+        for (const [pathKey, segments] of initPaths) {
+          const firstValue = readPathValue(firstInit, segments);
+          let isUniform = true;
+          for (let i = 1; i < frozenInits.length; i += 1) {
+            if (!valuesEqual(firstValue, readPathValue(frozenInits[i]!.value, segments))) {
+              isUniform = false;
+              break;
+            }
+          }
+          if (isUniform) {
+            remainingUniformPaths.push({ pathKey, segments, initValue: firstValue });
+          } else {
+            remainingMultiInitPaths.push({ pathKey, segments });
+          }
+        }
+      }
+    }
 
     let stoppedEarly = false;
     for (const frozenInit of frozenInits) {
@@ -978,6 +1042,11 @@ function explore<W>(
       u.key = undefined;
       head += 1;
 
+      const uMultiValues: unknown[] | undefined =
+        remainingMultiInitPaths !== undefined && remainingMultiInitPaths.length > 0
+          ? remainingMultiInitPaths.map((entry) => readPathValue(uState, entry.segments))
+          : undefined;
+
       const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (t) => {
         if (spec.steps !== undefined) {
           for (const stepName of stepNames) {
@@ -995,19 +1064,39 @@ function explore<W>(
         let targetId = lookupNodeId(t.nextKey);
         if (targetId === undefined) {
           targetId = addNode(t.nextState, t.nextKey, u.id, t.stepInfo);
+          if (remainingUniformPaths !== undefined && changedFields !== undefined && remainingUniformPaths.length > 0) {
+            for (let i = remainingUniformPaths.length - 1; i >= 0; i -= 1) {
+              const entry = remainingUniformPaths[i]!;
+              if (!valuesEqual(readPathValue(t.nextState, entry.segments), entry.initValue)) {
+                changedFields.add(entry.pathKey);
+                const lastIdx = remainingUniformPaths.length - 1;
+                if (i !== lastIdx) {
+                  remainingUniformPaths[i] = remainingUniformPaths[lastIdx]!;
+                }
+                remainingUniformPaths.pop();
+              }
+            }
+          }
         }
 
         if (!t.isSelfLoop) {
-          if (remainingPaths !== undefined && changedFields !== undefined && remainingPaths.length > 0) {
-            for (let i = remainingPaths.length - 1; i >= 0; i -= 1) {
-              const entry = remainingPaths[i]!;
-              if (readPathKey(uState, entry.segments) !== readPathKey(t.nextState, entry.segments)) {
+          if (
+            remainingMultiInitPaths !== undefined &&
+            uMultiValues !== undefined &&
+            changedFields !== undefined &&
+            remainingMultiInitPaths.length > 0
+          ) {
+            for (let i = remainingMultiInitPaths.length - 1; i >= 0; i -= 1) {
+              const entry = remainingMultiInitPaths[i]!;
+              if (!valuesEqual(uMultiValues[i], readPathValue(t.nextState, entry.segments))) {
                 changedFields.add(entry.pathKey);
-                const lastIdx = remainingPaths.length - 1;
+                const lastIdx = remainingMultiInitPaths.length - 1;
                 if (i !== lastIdx) {
-                  remainingPaths[i] = remainingPaths[lastIdx]!;
+                  remainingMultiInitPaths[i] = remainingMultiInitPaths[lastIdx]!;
+                  uMultiValues[i] = uMultiValues[lastIdx];
                 }
-                remainingPaths.pop();
+                remainingMultiInitPaths.pop();
+                uMultiValues.pop();
               }
             }
           }
@@ -1154,8 +1243,8 @@ function unfiredReasonSuffix(stats: ActionStats): string {
 function formatStuckValues<W>(frozenInits: readonly W[], segments: readonly PathSegment[]): string {
   const values = new Set<string>();
   for (const initState of frozenInits) {
-    const value = readPathKey(initState, segments);
-    if (value !== '<absent>') values.add(value);
+    const value = readPathValue(initState, segments);
+    if (value !== ABSENT) values.add(canonicalKey(value));
   }
   if (values.size === 0) return '<absent>';
   return Array.from(values).sort().join(', ');

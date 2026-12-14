@@ -256,3 +256,300 @@ test('fault pass stops immediately on step invariant violation and swap-pop rema
   assert.equal(resWideStuck.verdict, 'invalid_model');
   assert.ok(resWideStuck.failures.some((f) => f.kind === 'vacuity' && f.message.includes('f29')));
 });
+
+test('check() tracks uniform-init late-changing array fields in O(V) without per-edge canonical serialization', () => {
+  type ArrayWorld = {
+    readonly n: number;
+    readonly a0: readonly number[];
+    readonly a1: readonly number[];
+    readonly a2: readonly number[];
+    readonly a3: readonly number[];
+    readonly a4: readonly number[];
+    readonly a5: readonly number[];
+    readonly a6: readonly number[];
+    readonly a7: readonly number[];
+  };
+
+  const stateCount = 200;
+  const fanout = 10;
+  const params = Array.from({ length: fanout }, (_, i) => i + 1);
+  const baseArr = Array.from({ length: 32 }, (_, i) => i);
+  const altArr = Array.from({ length: 32 }, (_, i) => i + 1);
+
+  const buildModel = (changeAt: number) => {
+    const sub = uses(oracleSub);
+    return model<ArrayWorld>({
+      subjects: { sub },
+      init: [{
+        n: 0,
+        a0: baseArr,
+        a1: baseArr,
+        a2: baseArr,
+        a3: baseArr,
+        a4: baseArr,
+        a5: baseArr,
+        a6: baseArr,
+        a7: baseArr,
+      }],
+      actions: {
+        step: {
+          params: () => params,
+          when: (w) => w.n < stateCount - 1,
+          next: (w, p) => {
+            const nextN = p === 1
+              ? Math.min(stateCount - 1, sub.inc(w.n, 1))
+              : (w.n === 0 ? 1 : w.n - 1);
+            const arr = nextN >= changeAt ? altArr : baseArr;
+            return {
+              n: nextN,
+              a0: arr,
+              a1: arr,
+              a2: arr,
+              a3: arr,
+              a4: arr,
+              a5: arr,
+              a6: arr,
+              a7: arr,
+            };
+          },
+        },
+      },
+      invariants: {
+        nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+      },
+      terminal: (w) => w.n === stateCount - 1,
+      faults: {
+        neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+      },
+      maxStates: stateCount + 10,
+    });
+  };
+
+  const lateModel = buildModel(stateCount - 1);
+  const origStringify = JSON.stringify;
+  let numberStringifyCalls = 0;
+  JSON.stringify = ((value: unknown, replacer?: unknown, space?: unknown) => {
+    if (typeof value === 'number') numberStringifyCalls += 1;
+    return origStringify(value, replacer as Parameters<typeof JSON.stringify>[1], space as Parameters<typeof JSON.stringify>[2]);
+  }) as typeof JSON.stringify;
+
+  let lateRes: ReturnType<typeof check<ArrayWorld>>;
+  try {
+    lateRes = check(lateModel);
+  } finally {
+    JSON.stringify = origStringify;
+  }
+
+  assert.equal(lateRes.verdict, 'verified', JSON.stringify(lateRes.failures, null, 2));
+  assert.equal(lateRes.states, stateCount);
+  assert.equal(lateRes.edges, (stateCount - 1) * fanout);
+  assert.equal(
+    numberStringifyCalls,
+    0,
+    `expected zero canonicalKey JSON.stringify(number) allocations during vacuity gate 3, got ${numberStringifyCalls}`,
+  );
+});
+
+test('check() preserves vacuity gate 3 soundness for uniform-init, multi-init cross-edges, -0, __proto__, reordered keys, absent paths, and stuck diagnostics', () => {
+  const sub1 = uses(oracleSub);
+  const crossEdgeModel = model<{ readonly tag: string; readonly n: number }>({
+    subjects: { sub: sub1 },
+    init: [
+      { tag: 'a', n: 0 },
+      { tag: 'b', n: 0 },
+    ],
+    actions: {
+      jump: {
+        when: (w) => w.tag === 'a' && w.n === 0,
+        next: (w) => ({ tag: 'b', n: sub1.inc(w.n, 0) }),
+      },
+      finish: {
+        when: (w) => w.tag === 'b' && w.n === 0,
+        next: (w) => ({ tag: 'b', n: sub1.inc(w.n, 1) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.tag === 'b' && w.n === 1,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const crossRes = check(crossEdgeModel);
+  assert.equal(crossRes.verdict, 'verified', JSON.stringify(crossRes.failures, null, 2));
+
+  const sub2 = uses(oracleSub);
+  const negZeroModel = model<{ readonly n: number; readonly z: number }>({
+    subjects: { sub: sub2 },
+    init: [{ n: 0, z: -0 }],
+    actions: {
+      step: {
+        when: (w) => w.n === 0,
+        next: (w) => ({ n: sub2.inc(w.n, 1), z: 0 }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const negZeroRes = check(negZeroModel);
+  assert.equal(negZeroRes.verdict, 'invalid_model');
+  assert.ok(
+    negZeroRes.failures.some(
+      (f) => f.kind === 'vacuity' && f.message === 'State field "z" never changes value across reachable transitions (stuck at 0)',
+    ),
+    JSON.stringify(negZeroRes.failures, null, 2),
+  );
+
+  const sub3 = uses(oracleSub);
+  const protoInit = JSON.parse('{"n":0,"box":{"__proto__":1}}') as { readonly n: number; readonly box: Record<string, number> };
+  const protoNextSame = JSON.parse('{"n":1,"box":{"__proto__":1}}') as { readonly n: number; readonly box: Record<string, number> };
+  const protoStuckModel = model<{ readonly n: number; readonly box: Record<string, number> }>({
+    subjects: { sub: sub3 },
+    init: [protoInit],
+    actions: {
+      step: {
+        when: (w) => w.n === 0,
+        next: (w) => ({ n: sub3.inc(w.n, 1), box: protoNextSame.box }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const protoStuckRes = check(protoStuckModel);
+  assert.equal(protoStuckRes.verdict, 'invalid_model');
+  assert.ok(
+    protoStuckRes.failures.some(
+      (f) => f.kind === 'vacuity' && f.message === 'State field "box.__proto__" never changes value across reachable transitions (stuck at 1)',
+    ),
+    JSON.stringify(protoStuckRes.failures, null, 2),
+  );
+
+  const sub4 = uses(oracleSub);
+  const protoChangedBox = JSON.parse('{"__proto__":2}') as Record<string, number>;
+  const protoChangedModel = model<{ readonly n: number; readonly box: Record<string, number> }>({
+    subjects: { sub: sub4 },
+    init: [protoInit],
+    actions: {
+      step: {
+        when: (w) => w.n === 0,
+        next: (w) => ({ n: sub4.inc(w.n, 1), box: protoChangedBox }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const protoChangedRes = check(protoChangedModel);
+  assert.equal(protoChangedRes.verdict, 'verified', JSON.stringify(protoChangedRes.failures, null, 2));
+
+  const sub5 = uses(oracleSub);
+  const reorderedObjStuckModel = model<{
+    readonly n: number;
+    readonly bag: Record<string, number>;
+  }>({
+    subjects: { sub: sub5 },
+    init: [
+      { n: 0, bag: {} },
+      { n: 0, bag: JSON.parse('{"__proto__":1,"a":2,"b":3}') as Record<string, number> },
+    ],
+    actions: {
+      step: {
+        when: (w) => w.n === 0,
+        next: (w) => ({
+          n: sub5.inc(w.n, 1),
+          bag: Object.keys(w.bag).length === 0
+            ? {}
+            : (JSON.parse('{"b":3,"a":2,"__proto__":1}') as Record<string, number>),
+        }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const reorderedObjStuckRes = check(reorderedObjStuckModel);
+  assert.equal(reorderedObjStuckRes.verdict, 'invalid_model');
+  assert.ok(
+    reorderedObjStuckRes.failures.some(
+      (f) => f.kind === 'vacuity' && f.message === 'State field "bag" never changes value across reachable transitions (stuck at {"__proto__":1,"a":2,"b":3}, {})',
+    ),
+    JSON.stringify(reorderedObjStuckRes.failures, null, 2),
+  );
+
+  const sub6 = uses(oracleSub);
+  const absentLiteralChangeModel = model<{ readonly n: number; readonly note?: string }>({
+    subjects: { sub: sub6 },
+    init: [{ n: 0, note: '<absent>' }],
+    actions: {
+      step: {
+        when: (w) => w.n === 0,
+        next: (w) => ({ n: sub6.inc(w.n, 1) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const absentLiteralChangeRes = check(absentLiteralChangeModel);
+  assert.equal(absentLiteralChangeRes.verdict, 'verified', JSON.stringify(absentLiteralChangeRes.failures, null, 2));
+
+  const sub7 = uses(oracleSub);
+  const absentLiteralStuckModel = model<{ readonly n: number; readonly opt?: string }>({
+    subjects: { sub: sub7 },
+    init: [
+      { n: 0 },
+      { n: 0, opt: '<absent>' },
+    ],
+    actions: {
+      step: {
+        when: (w) => w.n === 0,
+        next: (w) => (w.opt !== undefined ? { n: sub7.inc(w.n, 1), opt: w.opt } : { n: sub7.inc(w.n, 1) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const absentLiteralStuckRes = check(absentLiteralStuckModel);
+  assert.equal(absentLiteralStuckRes.verdict, 'invalid_model');
+  assert.ok(
+    absentLiteralStuckRes.failures.some(
+      (f) => f.kind === 'vacuity' && f.message === 'State field "opt" never changes value across reachable transitions (stuck at "<absent>")',
+    ),
+    JSON.stringify(absentLiteralStuckRes.failures, null, 2),
+  );
+});
