@@ -1597,7 +1597,40 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
       'utf8',
     );
 
-    const runTscProbe = (name: string, source: string, expectSuccess: boolean): void => {
+    type ParsedDiagnostic = {
+      readonly file: string;
+      readonly line: number;
+      readonly col: number;
+      readonly code: string;
+      readonly message: string;
+    };
+
+    type ExpectedDiagnostic = {
+      readonly lineContains: string;
+      readonly codes?: readonly string[];
+    };
+
+    const parseDiagnostics = (output: string): readonly ParsedDiagnostic[] => {
+      const diagnostics: ParsedDiagnostic[] = [];
+      for (const rawLine of output.split(/\r?\n/u)) {
+        const match = /^(.+?)\((\d+),(\d+)\): error (TS\d+): (.+)$/u.exec(rawLine);
+        if (match === null) continue;
+        diagnostics.push({
+          file: match[1] ?? '',
+          line: Number(match[2]),
+          col: Number(match[3]),
+          code: match[4] ?? '',
+          message: match[5] ?? '',
+        });
+      }
+      return diagnostics;
+    };
+
+    const runTscProbe = (
+      name: string,
+      source: string,
+      expected: readonly ExpectedDiagnostic[],
+    ): void => {
       const filePath = join(consumerDir, `${name}.ts`);
       writeFileSync(filePath, source, 'utf8');
       const res = runCmd(
@@ -1605,6 +1638,8 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         [
           TSC_PATH,
           '--noEmit',
+          '--pretty',
+          'false',
           '--strict',
           '--noUncheckedIndexedAccess',
           '--exactOptionalPropertyTypes',
@@ -1621,10 +1656,39 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         ],
         consumerDir,
       );
-      if (expectSuccess) {
-        assert.equal(res.status, 0, `Probe "${name}" expected success, got:\n${res.stdout}\n${res.stderr}`);
-      } else {
-        assert.notEqual(res.status, 0, `Probe "${name}" expected tsc error, but compiled cleanly`);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      const diagnostics = parseDiagnostics(combined);
+      if (expected.length === 0) {
+        assert.equal(res.status, 0, `Probe "${name}" expected success, got:\n${combined}`);
+        assert.equal(diagnostics.length, 0, `Probe "${name}" expected 0 diagnostics, got:\n${combined}`);
+        return;
+      }
+      assert.notEqual(res.status, 0, `Probe "${name}" expected tsc error, but compiled cleanly`);
+      assert.equal(
+        diagnostics.length,
+        expected.length,
+        `Probe "${name}" expected exactly ${expected.length} diagnostic(s), got ${diagnostics.length}:\n${combined}`,
+      );
+      const sourceLines = source.split('\n');
+      for (let i = 0; i < expected.length; i += 1) {
+        const diag = diagnostics[i];
+        const exp = expected[i];
+        assert.ok(diag !== undefined && exp !== undefined);
+        assert.ok(
+          diag.file.endsWith(`${name}.ts`),
+          `Probe "${name}" diagnostic in unexpected file "${diag.file}":\n${combined}`,
+        );
+        const offendingLine = sourceLines[diag.line - 1] ?? '';
+        assert.ok(
+          offendingLine.includes(exp.lineContains),
+          `Probe "${name}" diagnostic on line ${diag.line} ("${offendingLine.trim()}") did not match "${exp.lineContains}":\n${combined}`,
+        );
+        if (exp.codes !== undefined) {
+          assert.ok(
+            exp.codes.includes(diag.code),
+            `Probe "${name}" expected code in [${exp.codes.join(', ')}], got ${diag.code}:\n${combined}`,
+          );
+        }
       }
     };
 
@@ -1642,7 +1706,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '});',
         '',
       ].join('\n'),
-      false,
+      [{ lineContains: 'subjects: { counter: prodMod },' }],
     );
 
     runTscProbe(
@@ -1666,7 +1730,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '});',
         '',
       ].join('\n'),
-      false,
+      [{ lineContains: 'when: (w, p: string) => w.n < p.length,', codes: ['TS2322'] }],
     );
 
     runTscProbe(
@@ -1689,7 +1753,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '});',
         '',
       ].join('\n'),
-      false,
+      [{ lineContains: 'next: (w, p: string) => ({ n: prod.add(w.n, p.length) }),', codes: ['TS2322'] }],
     );
 
     runTscProbe(
@@ -1758,7 +1822,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '});',
         '',
       ].join('\n'),
-      true,
+      [],
     );
 
     runTscProbe(
@@ -1778,7 +1842,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '});',
         '',
       ].join('\n'),
-      false,
+      [{ lineContains: '"counter.nonExistent"', codes: ['TS2353'] }],
     );
 
     runTscProbe(
@@ -1798,7 +1862,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '});',
         '',
       ].join('\n'),
-      false,
+      [{ lineContains: '"counter.add": (n: string) => n', codes: ['TS2322'] }],
     );
 
     runTscProbe(
@@ -1818,7 +1882,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '});',
         '',
       ].join('\n'),
-      false,
+      [{ lineContains: 'breaks: ["okTypo"]', codes: ['TS2820', 'TS2322'] }],
     );
 
     for (const [label, initExpr] of [
@@ -1845,7 +1909,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
           '});',
           '',
         ].join('\n'),
-        false,
+        [{ lineContains: `init: ${initExpr},`, codes: ['TS2322'] }],
       );
     }
 
@@ -1870,7 +1934,7 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         '});',
         '',
       ].join('\n'),
-      false,
+      [{ lineContains: 'step.action === "stepTypo"', codes: ['TS2367'] }],
     );
 
     runTscProbe(
@@ -1895,7 +1959,193 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         'export const replayed = firstTrace !== undefined ? replay(m, firstTrace) : undefined;',
         '',
       ].join('\n'),
-      true,
+      [],
+    );
+
+    const buildCacheModelSource = (overrides: {
+      readonly subjectsLine?: string;
+      readonly initExpr?: string;
+      readonly r1CompleteOkNext?: string;
+      readonly r1CompleteOkWhen?: string;
+      readonly swapLine?: string;
+      readonly breaksLine?: string;
+    }): string =>
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'type CacheState = "empty" | "pending" | "resolved_ok" | "resolved_err";',
+        'type ReqState = "idle" | "waiting" | "got_ok" | "got_err";',
+        'type CacheWorld = {',
+        '  readonly secretsHealthy: boolean;',
+        '  readonly cacheState: CacheState;',
+        '  readonly cacheGen: number;',
+        '  readonly r1State: ReqState;',
+        '  readonly r1Gen: number;',
+        '  readonly r2State: ReqState;',
+        '  readonly r2Gen: number;',
+        '  readonly r2AfterRecovery: boolean;',
+        '};',
+        'const prod = uses(prodMod);',
+        'const bothFinished = (w: CacheWorld): boolean => (w.r1State === "got_ok" || w.r1State === "got_err") && (w.r2State === "got_ok" || w.r2State === "got_err");',
+        'const init: readonly CacheWorld[] = [{ secretsHealthy: false, cacheState: "empty", cacheGen: 0, r1State: "idle", r1Gen: 0, r2State: "idle", r2Gen: 0, r2AfterRecovery: false }];',
+        'export const m = model({',
+        `  ${overrides.subjectsLine ?? 'subjects: { cache: prod },'}`,
+        `  init: ${overrides.initExpr ?? 'init'},`,
+        '  actions: {',
+        '    r1StartMiss: {',
+        '      when: (w) => w.r1State === "idle" && w.cacheState === "empty" && w.cacheGen < 2,',
+        '      next: (w) => ({ ...w, cacheState: "pending", cacheGen: prod.add(w.cacheGen, 1), r1State: "waiting", r1Gen: prod.add(w.cacheGen, 1) }),',
+        '    },',
+        '    r1JoinOrHit: {',
+        '      when: (w) => w.r1State === "idle" && w.cacheState !== "empty",',
+        '      next: (w) => ({ ...w, r1State: "waiting", r1Gen: w.cacheGen }),',
+        '    },',
+        '    r2JoinOrHit: {',
+        '      when: (w) => w.r2State === "idle" && w.cacheState !== "empty",',
+        '      next: (w) => ({ ...w, r2State: "waiting", r2Gen: w.cacheGen, r2AfterRecovery: w.secretsHealthy && w.r1State === "got_err" }),',
+        '    },',
+        '    r2StartMiss: {',
+        '      when: (w) => w.r2State === "idle" && w.cacheState === "empty" && w.cacheGen < 2,',
+        '      next: (w) => ({ ...w, cacheState: "pending", cacheGen: prod.add(w.cacheGen, 1), r2State: "waiting", r2Gen: prod.add(w.cacheGen, 1), r2AfterRecovery: w.secretsHealthy && w.r1State === "got_err" }),',
+        '    },',
+        '    r1CompleteOk: {',
+        `      ${overrides.r1CompleteOkWhen ?? 'when: (w) => w.r1State === "waiting" && w.cacheState === "resolved_ok" && w.cacheGen === w.r1Gen,'}`,
+        `      ${overrides.r1CompleteOkNext ?? 'next: (w) => ({ ...w, r1State: "got_ok" }),'}`,
+        '    },',
+        '    r1CompleteErr: {',
+        '      when: (w) => w.r1State === "waiting" && (w.cacheState === "resolved_err" || w.r1Gen < w.cacheGen),',
+        '      next: (w) => ({ ...w, r1State: "got_err", cacheState: "empty" }),',
+        '    },',
+        '    r2CompleteOk: {',
+        '      when: (w) => w.r2State === "waiting" && w.cacheState === "resolved_ok" && w.cacheGen === w.r2Gen,',
+        '      next: (w) => ({ ...w, r2State: "got_ok" }),',
+        '    },',
+        '    r2CompleteErr: {',
+        '      when: (w) => w.r2State === "waiting" && (w.cacheState === "resolved_err" || w.r2Gen < w.cacheGen),',
+        '      next: (w) => ({ ...w, r2State: "got_err", cacheState: "empty" }),',
+        '    },',
+        '  },',
+        '  environment: {',
+        '    secretsRecover: {',
+        '      when: (w) => !w.secretsHealthy && !bothFinished(w),',
+        '      next: (w) => ({ ...w, secretsHealthy: true }),',
+        '    },',
+        '    resolveOk: {',
+        '      when: (w) => w.cacheState === "pending" && w.secretsHealthy,',
+        '      next: (w) => ({ ...w, cacheState: "resolved_ok" }),',
+        '    },',
+        '    resolveErr: {',
+        '      when: (w) => w.cacheState === "pending" && !w.secretsHealthy,',
+        '      next: (w) => ({ ...w, cacheState: "resolved_err" }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    noPermanentFailureLatch: {',
+        '      claim: "Failed first request does not leave cache latched in resolved_err",',
+        '      holds: (w) => !(w.r1State === "got_err" && w.r2State === "idle") || w.cacheState !== "resolved_err",',
+        '    },',
+        '    postRecoveryRequestSucceeds: {',
+        '      claim: "Post-recovery request never receives got_err",',
+        '      holds: (w) => !w.r2AfterRecovery || w.r2State !== "got_err",',
+        '    },',
+        '  },',
+        '  terminal: (w) => bothFinished(w),',
+        '  faults: {',
+        '    LatchOnError: {',
+        `      ${overrides.swapLine ?? 'swap: { "cache.add": (n: number, d: number) => n + d + 1 },'}`,
+        `      ${overrides.breaksLine ?? 'breaks: ["noPermanentFailureLatch"],'}`,
+        '    },',
+        '  },',
+        '});',
+        '',
+      ].join('\n');
+
+    runTscProbe(
+      'probe-10-cache-fault-breaks-typo-isolation',
+      buildCacheModelSource({ breaksLine: 'breaks: ["noPermanentFailureLatchTypo"],' }),
+      [{ lineContains: 'breaks: ["noPermanentFailureLatchTypo"],', codes: ['TS2820'] }],
+    );
+
+    runTscProbe(
+      'probe-11-cache-fault-swap-typo-isolation',
+      buildCacheModelSource({ swapLine: 'swap: { "cache.addTypo": (n: number, d: number) => n + d },' }),
+      [{ lineContains: '"cache.addTypo"', codes: ['TS2353'] }],
+    );
+
+    runTscProbe(
+      'probe-12-cache-unwrapped-subject-isolation',
+      buildCacheModelSource({ subjectsLine: 'subjects: { cache: prodMod },' }),
+      [{ lineContains: 'subjects: { cache: prodMod },' }],
+    );
+
+    runTscProbe(
+      'probe-13-cache-non-json-init-isolation',
+      buildCacheModelSource({
+        initExpr:
+          '[{ secretsHealthy: false, cacheState: "empty" as CacheState, cacheGen: 0, r1State: "idle" as ReqState, r1Gen: 0, r2State: "idle" as ReqState, r2Gen: 0, r2AfterRecovery: false, at: new Date() }]',
+      }),
+      [{ lineContains: 'at: new Date()', codes: ['TS2322'] }],
+    );
+
+    runTscProbe(
+      'probe-14-cache-bad-next-return-isolation',
+      buildCacheModelSource({ r1CompleteOkNext: 'next: (w) => ({ ...w, cacheGen: "not-a-number" }),' }),
+      [{ lineContains: 'cacheGen: "not-a-number"', codes: ['TS2322'] }],
+    );
+
+    runTscProbe(
+      'probe-15-cache-mismatched-callback-annotation-isolation',
+      buildCacheModelSource({ r1CompleteOkWhen: 'when: (w: { readonly bogus: boolean }) => w.bogus,' }),
+      [{ lineContains: 'when: (w: { readonly bogus: boolean }) => w.bogus,', codes: ['TS2322'] }],
+    );
+
+    runTscProbe(
+      'probe-16-explicit-world-and-modelspec',
+      [
+        'import { model, uses } from "statewalk";',
+        'import type { ModelSpec } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'interface ExplicitWorld {',
+        '  readonly n: number;',
+        '  readonly done: boolean;',
+        '}',
+        'const prod = uses(prodMod);',
+        'export const explicitModel = model<ExplicitWorld>({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0, done: false }],',
+        '  actions: {',
+        '    inc: {',
+        '      when: (w) => w.n < 3 && !w.done,',
+        '      next: (w) => ({ ...w, n: prod.add(w.n, 1) }),',
+        '    },',
+        '    stepBy: {',
+        '      params: (w) => (w.done ? [] : [1, 2]),',
+        '      when: (w) => w.n < 3,',
+        '      next: (w) => ({ ...w, done: true }),',
+        '    },',
+        '  },',
+        '  invariants: { ok: { claim: "n <= 3", holds: (w) => w.n <= 3 } },',
+        '  steps: { s: { claim: "step", holds: (prev, _step, next) => next.n >= prev.n } },',
+        '  reachable: { r: { claim: "done", goal: (w) => w.done } },',
+        '  terminal: (w) => w.done,',
+        '  faults: {},',
+        '});',
+        'const spec: ModelSpec<ExplicitWorld> = {',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0, done: false }],',
+        '  actions: {',
+        '    inc: {',
+        '      when: (w) => w.n < 3,',
+        '      next: (w) => ({ ...w, n: prod.add(w.n, 1) }),',
+        '    },',
+        '  },',
+        '  invariants: { ok: { claim: "n <= 3", holds: (w) => w.n <= 3 } },',
+        '  faults: {},',
+        '};',
+        'export const fromSpec = model(spec);',
+        '',
+      ].join('\n'),
+      [],
     );
   } finally {
     rmSync(packDir, { recursive: true, force: true });
