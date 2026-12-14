@@ -1318,7 +1318,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false, undefined, true, undefined, true));
   failures.push(...base.failures);
 
-  const subjectCallsSummary: Record<string, readonly string[]> = {};
+  const subjectCallsSummary = Object.create(null) as Record<string, readonly string[]>;
   for (const [subjectName, handle] of subjectsMap.entries()) {
     const called = Array.from(baselineCalls.get(handle) ?? []).sort();
     subjectCallsSummary[subjectName] = called;
@@ -1380,7 +1380,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const faultReports: Record<string, FaultReport<W>> = {};
+  const faultReports = Object.create(null) as Record<string, FaultReport<W>>;
   const brokenByAnyFault = new Set<string>();
 
   if (!hardFail) {
@@ -1389,7 +1389,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       const swapKeys = Object.keys(faultSpec.swap);
       if (swapKeys.length === 0 || faultSpec.breaks.length === 0) {
         failures.push({ kind: 'fault', message: `Fault "${faultName}" must specify non-empty swap and breaks` });
-        faultReports[faultName] = { broken: [], violations: {} };
+        faultReports[faultName] = { broken: [], violations: Object.create(null) as Record<string, PropertyViolation<W>> };
         continue;
       }
 
@@ -1412,7 +1412,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       }
 
       if (!swapValid) {
-        faultReports[faultName] = { broken: [], violations: {} };
+        faultReports[faultName] = { broken: [], violations: Object.create(null) as Record<string, PropertyViolation<W>> };
         continue;
       }
 
@@ -1435,7 +1435,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
       const broken: string[] = [];
-      const faultViolations: Record<string, PropertyViolation<W>> = {};
+      const faultViolations = Object.create(null) as Record<string, PropertyViolation<W>>;
       for (const [propName, viol] of faultOutcome.violations.entries()) faultViolations[propName] = viol;
       const actualBroken = Array.from(faultOutcome.violations.keys()).sort();
       const actualSummary = actualBroken.length > 0 ? actualBroken.join(', ') : 'none';
