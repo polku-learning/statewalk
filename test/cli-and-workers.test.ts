@@ -382,18 +382,49 @@ function lineIndent(line: string): number {
   return match?.[1]?.length ?? 0;
 }
 
+const NODE20_CHECKED_ACTIONS = new Set(['actions/checkout', 'actions/setup-node']);
+const DEPRECATED_NODE20_SHAS = new Set([
+  '11d5960a326750d5838078e36cf38b85af677262',
+  '49933ea5288caeca8642d1e84afbd3f7d6820020',
+]);
+
+function findUnignoredNpmInstallCommands(script: string): string[] {
+  const unfolded = script.replace(/\\\r?\n/g, ' ');
+  const segments = unfolded.split(/\r?\n|&&|\|\||;|\|/);
+  const offending: string[] = [];
+  for (const rawSegment of segments) {
+    const segment = rawSegment.replace(/(?:^|\s)#.*$/, '').trim();
+    if (segment === '') continue;
+    if (!/(?:^|\s)npm\s+(?:-\S+\s+)*(?:ci|install)(?:\s|$)/.test(segment)) continue;
+    if (!/(?:^|\s)--ignore-scripts(?:=true)?(?:\s|$)/.test(segment)) {
+      offending.push(segment);
+    }
+  }
+  return offending;
+}
+
 function findWorkflowPolicyViolations(content: string): readonly string[] {
   const rawLines = content.split(/\r?\n/);
   const lines: string[] = [];
+  const runBlocks: { startLine: number; script: string }[] = [];
   let blockScalarIndent: number | undefined;
+  let activeRunBlock: { startLine: number; lines: string[] } | undefined;
 
-  for (const rawLine of rawLines) {
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i] ?? '';
     const trimmed = rawLine.trim();
     const indent = lineIndent(rawLine);
     if (blockScalarIndent !== undefined) {
       if (trimmed === '' || indent > blockScalarIndent) {
         lines.push('');
+        if (activeRunBlock !== undefined) {
+          activeRunBlock.lines.push(rawLine);
+        }
         continue;
+      }
+      if (activeRunBlock !== undefined) {
+        runBlocks.push({ startLine: activeRunBlock.startLine, script: activeRunBlock.lines.join('\n') });
+        activeRunBlock = undefined;
       }
       blockScalarIndent = undefined;
     }
@@ -405,16 +436,97 @@ function findWorkflowPolicyViolations(content: string): readonly string[] {
     lines.push(clean);
     if (/:\s*[|>][-+]?\s*$/.test(clean)) {
       blockScalarIndent = indent;
+      if (/^\s*(?:-\s+)?run:\s*[|>][-+]?\s*$/.test(clean)) {
+        activeRunBlock = { startLine: i + 1, lines: [] };
+      }
+      continue;
     }
+    const singleRunMatch = /^\s*(?:-\s+)?run:\s*(.+)$/.exec(clean);
+    if (singleRunMatch !== null) {
+      const rawCmd = (singleRunMatch[1] ?? '').trim();
+      const unquoted = rawCmd.replace(/^(['"])(.*)\1$/, '$2');
+      runBlocks.push({ startLine: i + 1, script: unquoted });
+    }
+  }
+  if (activeRunBlock !== undefined) {
+    runBlocks.push({ startLine: activeRunBlock.startLine, script: activeRunBlock.lines.join('\n') });
   }
 
   const violations: string[] = [];
   let hasTopLevelPermissions = false;
   let hasTopLevelContentsRead = false;
+  let hasTopLevelConcurrency = false;
+  let hasTopLevelConcurrencyGroup = false;
+  let hasTopLevelConcurrencyCancelInProgress = false;
+
+  for (const runBlock of runBlocks) {
+    const offending = findUnignoredNpmInstallCommands(runBlock.script);
+    for (const cmd of offending) {
+      violations.push(`line ${runBlock.startLine}: npm install/ci command must include --ignore-scripts (${cmd})`);
+    }
+  }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line === undefined || line === '') continue;
+
+    const concurrencyMatch = /^concurrency:\s*(.*)$/.exec(line);
+    if (concurrencyMatch !== null) {
+      hasTopLevelConcurrency = true;
+      for (let j = i + 1; j < lines.length; j++) {
+        const sub = lines[j];
+        if (sub === undefined || sub === '') continue;
+        if (lineIndent(sub) === 0) break;
+        const entry = sub.trim();
+        if (/^group:\s*\S+/.test(entry)) {
+          hasTopLevelConcurrencyGroup = true;
+        }
+        if (/^cancel-in-progress:\s*\S+/.test(entry)) {
+          hasTopLevelConcurrencyCancelInProgress = true;
+        }
+      }
+      continue;
+    }
+
+    if (/^jobs:\s*$/.test(line)) {
+      let jobIndent: number | undefined;
+      for (let j = i + 1; j < lines.length; j++) {
+        const sub = lines[j];
+        if (sub === undefined || sub === '') continue;
+        const subIndent = lineIndent(sub);
+        if (subIndent === 0) break;
+        if (jobIndent === undefined) {
+          jobIndent = subIndent;
+        }
+        if (subIndent !== jobIndent) continue;
+        const jobMatch = /^([^:\s]+):\s*$/.exec(sub.trim());
+        if (jobMatch === null) continue;
+        const jobName = jobMatch[1] ?? '';
+        let jobPropIndent: number | undefined;
+        let hasTimeoutMinutes = false;
+        for (let k = j + 1; k < lines.length; k++) {
+          const bodyLine = lines[k];
+          if (bodyLine === undefined || bodyLine === '') continue;
+          const bodyIndent = lineIndent(bodyLine);
+          if (bodyIndent <= jobIndent) break;
+          if (jobPropIndent === undefined) {
+            jobPropIndent = bodyIndent;
+          }
+          if (bodyIndent !== jobPropIndent) continue;
+          const timeoutMatch = /^timeout-minutes:\s*(.*)$/.exec(bodyLine.trim());
+          if (timeoutMatch === null) continue;
+          hasTimeoutMinutes = true;
+          const timeoutValue = (timeoutMatch[1] ?? '').trim();
+          if (!/^[1-9]\d*$/.test(timeoutValue)) {
+            violations.push(`line ${k + 1}: job "${jobName}" timeout-minutes must be a positive integer (${timeoutValue})`);
+          }
+        }
+        if (!hasTimeoutMinutes) {
+          violations.push(`line ${j + 1}: job "${jobName}" must declare a positive numeric timeout-minutes`);
+        }
+      }
+      continue;
+    }
 
     const permMatch = /^(\s*)permissions:\s*(.*)$/.exec(line);
     if (permMatch !== null) {
@@ -452,6 +564,21 @@ function findWorkflowPolicyViolations(content: string): readonly string[] {
     const target = rawTarget.replace(/^['"]|['"]$/g, '');
     if (!/^[^@\s]+@[0-9a-f]{40}$/.test(target)) {
       violations.push(`line ${i + 1}: uses target must be pinned to a 40-char lowercase hex SHA (${target})`);
+    }
+
+    const atIndex = target.indexOf('@');
+    const actionName = atIndex >= 0 ? target.slice(0, atIndex) : target;
+    const actionRef = atIndex >= 0 ? target.slice(atIndex + 1) : '';
+    if (NODE20_CHECKED_ACTIONS.has(actionName)) {
+      if (DEPRECATED_NODE20_SHAS.has(actionRef)) {
+        violations.push(`line ${i + 1}: ${actionName} pins deprecated node20 SHA (${actionRef})`);
+      }
+      const rawLine = rawLines[i] ?? '';
+      const commentMatch = /#(.*)$/.exec(rawLine);
+      const versionMatch = commentMatch?.[1] !== undefined ? /\bv(\d+)(?:\.\d+)*\b/i.exec(commentMatch[1]) : null;
+      if (versionMatch?.[1] !== undefined && Number(versionMatch[1]) < 5) {
+        violations.push(`line ${i + 1}: ${actionName} must not pin version comment below v5 (${versionMatch[0]})`);
+      }
     }
 
     if (!target.startsWith('actions/checkout@')) continue;
@@ -513,10 +640,21 @@ function findWorkflowPolicyViolations(content: string): readonly string[] {
     violations.push('top-level permissions block must declare contents: read');
   }
 
+  if (!hasTopLevelConcurrency) {
+    violations.push('missing top-level concurrency block');
+  } else {
+    if (!hasTopLevelConcurrencyGroup) {
+      violations.push('top-level concurrency block must declare group');
+    }
+    if (!hasTopLevelConcurrencyCancelInProgress) {
+      violations.push('top-level concurrency block must declare cancel-in-progress');
+    }
+  }
+
   return violations;
 }
 
-test('Static workflow security policy: least-privilege permissions, SHA-pinned actions, and persist-credentials: false', () => {
+test('Static workflow security policy: least-privilege permissions, concurrency, timeouts, SHA-pinned node24 actions, --ignore-scripts, and persist-credentials: false', () => {
   const workflowsDir = resolve(REPO_ROOT, '.github/workflows');
   const workflowFiles = readdirSync(workflowsDir)
     .filter((name) => name.endsWith('.yml') || name.endsWith('.yaml'))
@@ -529,59 +667,126 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
     assert.deepEqual(violations, [], `${file} violated workflow policy:\n${violations.join('\n')}`);
   }
 
+  const validBaseline = [
+    'permissions:',
+    '  contents: read',
+    'concurrency:',
+    '  group: ${{ github.workflow }}-${{ github.ref }}',
+    "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}",
+    'jobs:',
+    '  t:',
+    '    timeout-minutes: 15',
+    '    steps:',
+    '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+    '        with:',
+    '          persist-credentials: false',
+    '      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0',
+    '      - run: npm ci --ignore-scripts',
+  ].join('\n');
+  assert.deepEqual(findWorkflowPolicyViolations(validBaseline), []);
+
   const missingPermissions = findWorkflowPolicyViolations(
-    [
-      'name: T',
-      'jobs:',
-      '  t:',
-      '    steps:',
-      '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-      '        with:',
-      '          persist-credentials: false',
-    ].join('\n'),
+    validBaseline.replace('permissions:\n  contents: read\n', ''),
   );
-  assert.ok(missingPermissions.length > 0);
+  assert.ok(missingPermissions.some((v) => /missing top-level permissions block/.test(v)));
 
   const writeScope = findWorkflowPolicyViolations(
-    [
-      'permissions:',
-      '  contents: read',
-      '  packages: write',
-      'jobs:',
-      '  t:',
-      '    steps:',
-      '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-      '        with:',
-      '          persist-credentials: false',
-    ].join('\n'),
+    validBaseline.replace('  contents: read', '  contents: read\n  packages: write'),
   );
-  assert.ok(writeScope.length > 0);
+  assert.ok(writeScope.some((v) => /must not grant write scope/.test(v)));
 
   const floatingTag = findWorkflowPolicyViolations(
-    [
-      'permissions:',
-      '  contents: read',
-      'jobs:',
-      '  t:',
-      '    steps:',
-      '      - uses: actions/checkout@v4',
-      '        with:',
-      '          persist-credentials: false',
-    ].join('\n'),
+    validBaseline.replace(
+      'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+      'actions/checkout@v7',
+    ),
   );
-  assert.ok(floatingTag.length > 0);
+  assert.ok(floatingTag.some((v) => /40-char lowercase hex SHA/.test(v)));
 
   const missingPersistFalse = findWorkflowPolicyViolations(
-    [
-      'permissions:',
-      '  contents: read',
-      'jobs:',
-      '  t:',
-      '    steps:',
-      '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-    ].join('\n'),
+    validBaseline.replace('        with:\n          persist-credentials: false\n', ''),
   );
-  assert.ok(missingPersistFalse.length > 0);
+  assert.ok(missingPersistFalse.some((v) => /persist-credentials: false/.test(v)));
+
+  const missingConcurrency = findWorkflowPolicyViolations(
+    validBaseline.replace(
+      "concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n",
+      '',
+    ),
+  );
+  assert.ok(missingConcurrency.some((v) => /missing top-level concurrency block/.test(v)));
+
+  const missingConcurrencyCancel = findWorkflowPolicyViolations(
+    validBaseline.replace("  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n", ''),
+  );
+  assert.ok(missingConcurrencyCancel.some((v) => /concurrency block must declare cancel-in-progress/.test(v)));
+
+  const missingConcurrencyGroup = findWorkflowPolicyViolations(
+    validBaseline.replace('  group: ${{ github.workflow }}-${{ github.ref }}\n', ''),
+  );
+  assert.ok(missingConcurrencyGroup.some((v) => /concurrency block must declare group/.test(v)));
+
+  const missingTimeout = findWorkflowPolicyViolations(
+    validBaseline.replace('    timeout-minutes: 15\n', ''),
+  );
+  assert.ok(missingTimeout.some((v) => /job "t" must declare a positive numeric timeout-minutes/.test(v)));
+
+  const zeroTimeout = findWorkflowPolicyViolations(
+    validBaseline.replace('    timeout-minutes: 15', '    timeout-minutes: 0'),
+  );
+  assert.ok(zeroTimeout.some((v) => /timeout-minutes must be a positive integer/.test(v)));
+
+  const stepOnlyTimeout = findWorkflowPolicyViolations(
+    validBaseline
+      .replace('    timeout-minutes: 15\n', '')
+      .replace('      - run: npm ci --ignore-scripts', '      - run: npm ci --ignore-scripts\n        timeout-minutes: 5'),
+  );
+  assert.ok(stepOnlyTimeout.some((v) => /job "t" must declare a positive numeric timeout-minutes/.test(v)));
+
+  const unignoredSingleLineNpmCi = findWorkflowPolicyViolations(
+    validBaseline.replace('      - run: npm ci --ignore-scripts', '      - run: npm ci'),
+  );
+  assert.ok(unignoredSingleLineNpmCi.some((v) => /must include --ignore-scripts/.test(v)));
+
+  const unignoredMultiLineNpmInstall = findWorkflowPolicyViolations(
+    validBaseline.replace(
+      '      - run: npm ci --ignore-scripts',
+      '      - run: |\n          echo installing\n          npm install --no-audit',
+    ),
+  );
+  assert.ok(unignoredMultiLineNpmInstall.some((v) => /must include --ignore-scripts/.test(v)));
+
+  const ignoredMultiLineContinuation = findWorkflowPolicyViolations(
+    validBaseline.replace(
+      '      - run: npm ci --ignore-scripts',
+      '      - run: |\n          npm ci \\\n            --ignore-scripts',
+    ),
+  );
+  assert.deepEqual(ignoredMultiLineContinuation, []);
+
+  const deprecatedCheckoutSha = findWorkflowPolicyViolations(
+    validBaseline.replace(
+      'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+      'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+    ),
+  );
+  assert.ok(deprecatedCheckoutSha.some((v) => /actions\/checkout pins deprecated node20 SHA/.test(v)));
+
+  const deprecatedSetupNodeSha = findWorkflowPolicyViolations(
+    validBaseline.replace(
+      'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0',
+      'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020',
+    ),
+  );
+  assert.ok(deprecatedSetupNodeSha.some((v) => /actions\/setup-node pins deprecated node20 SHA/.test(v)));
+
+  const deprecatedVersionComment = findWorkflowPolicyViolations(
+    validBaseline.replace(
+      'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+      'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.4.0',
+    ),
+  );
+  assert.ok(deprecatedVersionComment.some((v) => /must not pin version comment below v5/.test(v)));
 });
 
 test('CLI statewalk check & --write end-to-end with extensionless TS imports, lock summary, orphan lockfiles, multi-model rejection, and exit codes', () => {
