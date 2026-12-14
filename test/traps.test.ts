@@ -828,6 +828,7 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
 
   const origFreeze = Object.freeze;
   const origKeys = Object.keys;
+  const origOwnNames = Object.getOwnPropertyNames;
   let stateFreezes = 0;
   let paramFreezes = 0;
   let stateKeyScans = 0;
@@ -843,6 +844,11 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
     if (isParamObj(obj)) paramKeyScans += 1;
     return origKeys(obj);
   }) as typeof Object.keys;
+  Object.getOwnPropertyNames = ((obj: object): string[] => {
+    if (isStateObj(obj)) stateKeyScans += 1;
+    if (isParamObj(obj)) paramKeyScans += 1;
+    return origOwnNames(obj);
+  }) as typeof Object.getOwnPropertyNames;
 
   let res: ReturnType<typeof check<{ readonly n: number }>>;
   try {
@@ -850,6 +856,7 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   } finally {
     Object.freeze = origFreeze;
     Object.keys = origKeys;
+    Object.getOwnPropertyNames = origOwnNames;
   }
 
   assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
@@ -891,6 +898,10 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
     if (isStateObj(obj)) replayStateKeyScans += 1;
     return origKeys(obj);
   }) as typeof Object.keys;
+  Object.getOwnPropertyNames = ((obj: object): string[] => {
+    if (isStateObj(obj)) replayStateKeyScans += 1;
+    return origOwnNames(obj);
+  }) as typeof Object.getOwnPropertyNames;
 
   let rep: ReturnType<typeof replay<{ readonly n: number }>>;
   try {
@@ -898,10 +909,269 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   } finally {
     Object.freeze = origFreeze;
     Object.keys = origKeys;
+    Object.getOwnPropertyNames = origOwnNames;
   }
 
   assert.equal(rep.status, 'ok');
   assert.equal(replayStateFreezes, 1 + replayNextCalls);
   assert.equal(replayStateKeyScans, 2 + replayNextCalls);
+});
+
+test('Strict own-property and prototype checks reject array subclasses, extra array props, array symbols, non-enumerable props across init, next, params, doubleCheck, and replay', () => {
+  const prod = uses(counterProd);
+  class SubArray<T> extends Array<T> {}
+  const sym = Symbol('hidden');
+
+  const makeExtraArray = (items: readonly number[]): readonly number[] => {
+    const arr = [...items];
+    (arr as unknown as Record<string, unknown>)['extra'] = 'hidden';
+    return arr;
+  };
+  const makeNonEnumExtraArray = (items: readonly number[]): readonly number[] => {
+    const arr = [...items];
+    Object.defineProperty(arr, 'extra', { value: 'hidden', enumerable: false });
+    return arr;
+  };
+  const makeSymArray = (items: readonly number[]): readonly number[] => {
+    const arr = [...items];
+    (arr as unknown as Record<symbol, unknown>)[sym] = 'hidden';
+    return arr;
+  };
+  const makeNonEnumIndexArray = (): readonly number[] => {
+    const arr = [1];
+    Object.defineProperty(arr, '0', { value: 1, enumerable: false });
+    return arr;
+  };
+  const makeSparseExtraArray = (): readonly number[] => {
+    const arr = new Array<number>(2);
+    arr[0] = 1;
+    (arr as unknown as Record<string, unknown>)['extra'] = 2;
+    return arr;
+  };
+  const makeSubArray = (items: readonly number[]): readonly number[] => {
+    const arr = new SubArray<number>();
+    for (const item of items) arr.push(item);
+    return arr;
+  };
+  const makeNonEnumObj = (n: number): { readonly n: number } => {
+    const obj: { n: number } = { n };
+    Object.defineProperty(obj, 'hidden', { value: 'secret', enumerable: false });
+    return obj;
+  };
+  const makeNullProtoNonEnumObj = (n: number): { readonly n: number } => {
+    const obj = Object.create(null) as { n: number };
+    obj.n = n;
+    Object.defineProperty(obj, 'hidden', { value: 'secret', enumerable: false });
+    return obj;
+  };
+
+  const badInitCases: readonly unknown[] = [
+    { n: 0, items: makeSubArray([]) },
+    { n: 0, items: makeSubArray([1]) },
+    { n: 0, items: makeExtraArray([]) },
+    { n: 0, items: makeExtraArray([1]) },
+    { n: 0, items: makeNonEnumExtraArray([1]) },
+    { n: 0, items: makeSymArray([1]) },
+    { n: 0, items: makeNonEnumIndexArray() },
+    { n: 0, items: makeSparseExtraArray() },
+    makeNonEnumObj(0),
+    makeNullProtoNonEnumObj(0),
+  ];
+
+  for (const badInit of badInitCases) {
+    const m = model<{ readonly n: number; readonly items?: readonly number[] }>({
+      subjects: { counter: prod },
+      init: [badInit as { readonly n: number; readonly items?: readonly number[] }],
+      actions: {
+        step: {
+          when: (w) => w.n < 1,
+          next: (w) => ({ n: prod.inc(w.n), items: [] }),
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+      terminal: (w) => w.n === 1,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    });
+    const r = check(m);
+    assert.equal(r.verdict, 'invalid_model');
+    assert.ok(r.failures.some((f) => f.kind === 'soundness'));
+  }
+
+  const badNextFactories: readonly ((n: number) => { readonly n: number; readonly items?: readonly number[] })[] = [
+    (n) => ({ n, items: makeSubArray([n]) }),
+    (n) => ({ n, items: makeExtraArray([n]) }),
+    (n) => ({ n, items: makeNonEnumExtraArray([n]) }),
+    (n) => ({ n, items: makeSymArray([n]) }),
+    (n) => ({ n, items: makeNonEnumIndexArray() }),
+    (n) => ({ n, items: makeSparseExtraArray() }),
+    (n) => makeNonEnumObj(n),
+    (n) => makeNullProtoNonEnumObj(n),
+  ];
+
+  for (const makeBadNext of badNextFactories) {
+    const mFirst = model<{ readonly n: number; readonly items?: readonly number[] }>({
+      subjects: { counter: prod },
+      init: [{ n: 0, items: [] }],
+      actions: {
+        step: {
+          when: (w) => w.n < 1,
+          next: (w) => makeBadNext(prod.inc(w.n)),
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+      terminal: (w) => w.n === 1,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    });
+    const rFirst = check(mFirst);
+    assert.equal(rFirst.verdict, 'invalid_model');
+    assert.ok(rFirst.failures.some((f) => f.kind === 'soundness'));
+
+    let calls = 0;
+    const mSecond = model<{ readonly n: number; readonly items?: readonly number[] }>({
+      subjects: { counter: prod },
+      init: [{ n: 0, items: [] }],
+      actions: {
+        step: {
+          when: (w) => w.n < 1,
+          next: (w) => {
+            calls += 1;
+            const nextN = prod.inc(w.n);
+            return calls % 2 === 1 ? { n: nextN, items: [nextN] } : makeBadNext(nextN);
+          },
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+      terminal: (w) => w.n === 1,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    });
+    const rSecond = check(mSecond);
+    assert.equal(rSecond.verdict, 'invalid_model');
+    assert.ok(rSecond.failures.some((f) => f.kind === 'soundness'));
+  }
+
+  const badParamsFactories: readonly (() => readonly unknown[])[] = [
+    () => makeSubArray([1, 2]),
+    () => makeExtraArray([1, 2]),
+    () => makeNonEnumExtraArray([1, 2]),
+    () => makeSymArray([1, 2]),
+    () => makeNonEnumIndexArray(),
+    () => makeSparseExtraArray(),
+    () => [makeNonEnumObj(1), { n: 2 }],
+    () => [makeNullProtoNonEnumObj(1), { n: 2 }],
+  ];
+
+  for (const makeBadParams of badParamsFactories) {
+    const mFirst = model<{ readonly n: number }>({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          params: () => makeBadParams(),
+          when: (w) => w.n === 0,
+          next: (w, p) => ({ n: prod.inc(w.n) + (typeof p === 'number' ? p : (p as { readonly n: number }).n) - 1 }),
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+      terminal: (w) => w.n > 0,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    });
+    const rFirst = check(mFirst);
+    assert.equal(rFirst.verdict, 'invalid_model');
+    assert.ok(rFirst.failures.some((f) => f.kind === 'soundness'));
+
+    let calls = 0;
+    const mSecond = model<{ readonly n: number }>({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          params: () => {
+            calls += 1;
+            return calls % 2 === 1 ? [1, 2] : makeBadParams();
+          },
+          when: (w) => w.n === 0,
+          next: (w, p) => ({ n: prod.inc(w.n) + (typeof p === 'number' ? p : (p as { readonly n: number }).n) - 1 }),
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+      terminal: (w) => w.n > 0,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    });
+    const rSecond = check(mSecond);
+    assert.equal(rSecond.verdict, 'invalid_model');
+    assert.ok(rSecond.failures.some((f) => f.kind === 'soundness'));
+  }
+
+  const mReplay = model<{ readonly n: number; readonly items: readonly number[] }>({
+    subjects: { counter: prod },
+    init: [{ n: 0, items: [] }],
+    actions: {
+      step: {
+        params: () => [{ d: 1, tag: [1] }, { d: 2, tag: [2] }],
+        when: (w) => w.n === 0,
+        next: (w, p) => {
+          const param = p as { readonly d: number; readonly tag: readonly number[] };
+          return { n: prod.inc(w.n) + param.d - 1, items: param.tag };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n > 0,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+
+  const badReplayInits: readonly unknown[] = [
+    { n: 0, items: makeSubArray([]) },
+    { n: 0, items: makeExtraArray([]) },
+    { n: 0, items: makeSymArray([]) },
+    Object.defineProperty({ n: 0, items: [] }, 'hidden', { value: 1, enumerable: false }),
+    Object.defineProperty(Object.assign(Object.create(null) as Record<string, unknown>, { n: 0, items: [] }), 'hidden', {
+      value: 1,
+      enumerable: false,
+    }),
+  ];
+  for (const badInit of badReplayInits) {
+    const r = replay(mReplay, { init: badInit as { readonly n: number; readonly items: readonly number[] }, steps: [] });
+    assert.equal(r.status, 'error');
+  }
+
+  const badReplayParams: readonly unknown[] = [
+    { d: 1, tag: makeSubArray([1]) },
+    { d: 1, tag: makeExtraArray([1]) },
+    { d: 1, tag: makeSymArray([1]) },
+    { d: 1, tag: makeNonEnumIndexArray() },
+    Object.defineProperty({ d: 1, tag: [1] }, 'hidden', { value: 1, enumerable: false }),
+  ];
+  for (const badParam of badReplayParams) {
+    const r = replay(mReplay, {
+      init: { n: 0, items: [] },
+      steps: [{ kind: 'action', action: 'step', param: badParam as JsonValue }],
+    });
+    assert.equal(r.status, 'error');
+  }
+
+  const nullProtoInit = Object.assign(Object.create(null) as Record<string, unknown>, { n: 0, items: [] }) as {
+    readonly n: number;
+    readonly items: readonly number[];
+  };
+  const mValidNullProto = model<{ readonly n: number; readonly items: readonly number[] }>({
+    subjects: { counter: prod },
+    init: [nullProtoInit],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) =>
+          Object.assign(Object.create(null) as Record<string, unknown>, { n: prod.inc(w.n), items: [1] }) as {
+            readonly n: number;
+            readonly items: readonly number[];
+          },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const rValidNullProto = check(mValidNullProto);
+  assert.equal(rValidNullProto.verdict, 'verified', JSON.stringify(rValidNullProto.failures, null, 2));
 });
 

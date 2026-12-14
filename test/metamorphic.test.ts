@@ -353,7 +353,369 @@ const CORRUPTIONS: readonly Corruption[] = [
     },
     expectedVerdicts: ['invalid_model'],
   },
+  {
+    name: 'array subclass in next',
+    apply: (t) => {
+      class SubArray<T> extends Array<T> {}
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          const arr = new SubArray<number>();
+          arr.push(1);
+          return { ...next, subArr: arr };
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call array subclass in next',
+    apply: (t) => {
+      class SubArray<T> extends Array<T> {}
+      const base = t.buildClean();
+      let calls = 0;
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          calls += 1;
+          if (calls % 2 === 1) return { ...next, subArr: [1] };
+          const arr = new SubArray<number>();
+          arr.push(1);
+          return { ...next, subArr: arr };
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'extra array property in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          const arr: number[] = [1];
+          (arr as unknown as Record<string, unknown>)['extra'] = 'hidden';
+          return { ...next, extraArr: arr };
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call extra array property in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      let calls = 0;
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          calls += 1;
+          if (calls % 2 === 1) return { ...next, extraArr: [1] };
+          const arr: number[] = [1];
+          (arr as unknown as Record<string, unknown>)['extra'] = 'hidden';
+          return { ...next, extraArr: arr };
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'own array symbol in next',
+    apply: (t) => {
+      const sym = Symbol('arrSym');
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          const arr: number[] = [1];
+          (arr as unknown as Record<symbol, unknown>)[sym] = 'hidden';
+          return { ...next, symArr: arr };
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call own array symbol in next',
+    apply: (t) => {
+      const sym = Symbol('arrSym');
+      const base = t.buildClean();
+      let calls = 0;
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          calls += 1;
+          if (calls % 2 === 1) return { ...next, symArr: [1] };
+          const arr: number[] = [1];
+          (arr as unknown as Record<symbol, unknown>)[sym] = 'hidden';
+          return { ...next, symArr: arr };
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'non-enumerable object property in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          const out: AnyWorld = { ...next };
+          Object.defineProperty(out, 'hidden', { value: 1, enumerable: false });
+          return out;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call non-enumerable object property in next',
+    apply: (t) => {
+      const base = t.buildClean();
+      let calls = 0;
+      return {
+        ...base,
+        actions: wrapActions(base.actions, (next) => {
+          calls += 1;
+          if (calls % 2 === 1) return next;
+          const out: AnyWorld = { ...next };
+          Object.defineProperty(out, 'hidden', { value: 1, enumerable: false });
+          return out;
+        }),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'array subclass in params',
+    apply: (t) => {
+      class SubArray<T> extends Array<T> {}
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: (w) => {
+              const baseParams = targetAction.params !== undefined ? targetAction.params(w) : [1, 2];
+              const sub = new SubArray<unknown>();
+              for (const item of baseParams) sub.push(item);
+              return sub;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call array subclass in params',
+    apply: (t) => {
+      class SubArray<T> extends Array<T> {}
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      let calls = 0;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: (w) => {
+              calls += 1;
+              const baseParams = targetAction.params !== undefined ? targetAction.params(w) : [1, 2];
+              if (calls % 2 === 1) return [...baseParams];
+              const sub = new SubArray<unknown>();
+              for (const item of baseParams) sub.push(item);
+              return sub;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'extra array property in params',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: (w) => {
+              const baseParams = targetAction.params !== undefined ? [...targetAction.params(w)] : [1, 2];
+              (baseParams as unknown as Record<string, unknown>)['extra'] = 'hidden';
+              return baseParams;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call extra array property in params',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      let calls = 0;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: (w) => {
+              calls += 1;
+              const baseParams = targetAction.params !== undefined ? [...targetAction.params(w)] : [1, 2];
+              if (calls % 2 === 0) {
+                (baseParams as unknown as Record<string, unknown>)['extra'] = 'hidden';
+              }
+              return baseParams;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'own array symbol in params',
+    apply: (t) => {
+      const sym = Symbol('paramsSym');
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: (w) => {
+              const baseParams = targetAction.params !== undefined ? [...targetAction.params(w)] : [1, 2];
+              (baseParams as unknown as Record<symbol, unknown>)[sym] = 'hidden';
+              return baseParams;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call own array symbol in params',
+    apply: (t) => {
+      const sym = Symbol('paramsSym');
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      let calls = 0;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: (w) => {
+              calls += 1;
+              const baseParams = targetAction.params !== undefined ? [...targetAction.params(w)] : [1, 2];
+              if (calls % 2 === 0) {
+                (baseParams as unknown as Record<symbol, unknown>)[sym] = 'hidden';
+              }
+              return baseParams;
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'non-enumerable object property in params',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: () => {
+              const p1: Record<string, unknown> = { v: 1 };
+              Object.defineProperty(p1, 'hidden', { value: 1, enumerable: false });
+              return [p1, { v: 2 }];
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'second-call non-enumerable object property in params',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params !== undefined) ?? Object.keys(base.actions)[0]!;
+      const targetAction = base.actions[targetKey]!;
+      let calls = 0;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            ...targetAction,
+            params: () => {
+              calls += 1;
+              const p1: Record<string, unknown> = { v: 1 };
+              if (calls % 2 === 0) {
+                Object.defineProperty(p1, 'hidden', { value: 1, enumerable: false });
+              }
+              return [p1, { v: 2 }];
+            },
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
 ];
+
+const SOUNDNESS_CORRUPTIONS = new Set<string>([
+  'getter smuggling in next',
+  'second-call getter smuggling in next',
+  'array subclass in next',
+  'second-call array subclass in next',
+  'extra array property in next',
+  'second-call extra array property in next',
+  'own array symbol in next',
+  'second-call own array symbol in next',
+  'non-enumerable object property in next',
+  'second-call non-enumerable object property in next',
+  'array subclass in params',
+  'second-call array subclass in params',
+  'extra array property in params',
+  'second-call extra array property in params',
+  'own array symbol in params',
+  'second-call own array symbol in params',
+  'non-enumerable object property in params',
+  'second-call non-enumerable object property in params',
+]);
 
 test('Metamorphic corruption loop rejects 100% of mechanical corruptions across all 4 reference models', () => {
   const origDate = globalThis.Date;
@@ -411,10 +773,7 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
           `${target.name} + "${corruption.name}": must trigger vacuity failure with all stuck values`,
         );
       }
-      if (
-        corruption.name === 'getter smuggling in next' ||
-        corruption.name === 'second-call getter smuggling in next'
-      ) {
+      if (SOUNDNESS_CORRUPTIONS.has(corruption.name)) {
         assert.ok(
           mutated.failures.some((f) => f.kind === 'soundness'),
           `${target.name} + "${corruption.name}": must trigger soundness failure`,
