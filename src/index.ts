@@ -176,6 +176,7 @@ export type FaultReport<W = JsonValue> = {
 type CheckResultBase<W> = {
   readonly states: number;
   readonly edges: number;
+  readonly maxShortestSteps: number;
   readonly subjects: Readonly<Record<string, readonly string[]>>;
   readonly faults: Readonly<Record<string, FaultReport<W>>>;
 };
@@ -272,6 +273,7 @@ type EvalHooks = {
 type ExploreOutcome<W> = {
   readonly states: number;
   readonly edges: number;
+  readonly maxShortestSteps: number;
   readonly truncatedByBound: number;
   keyToId: ReadonlyMap<string, number> | undefined;
   readonly keyMismatch: boolean;
@@ -826,6 +828,7 @@ function explore<W>(
   const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
   let totalEdges = 0;
   let truncatedCount = 0;
+  let maxShortestSteps = 0;
 
   if (actionStats !== undefined) {
     for (const a of actions) {
@@ -962,7 +965,12 @@ function explore<W>(
     };
 
     let head = 0;
+    let nextDepthStart = nodes.length;
     while (!stoppedEarly && head < nodes.length) {
+      if (head === nextDepthStart) {
+        maxShortestSteps += 1;
+        nextDepthStart = nodes.length;
+      }
       const u = nodes[head]!;
       currentNodeId = u.id;
       const uState = u.state!;
@@ -1122,6 +1130,7 @@ function explore<W>(
   return {
     states: nodes.length,
     edges: totalEdges,
+    maxShortestSteps,
     truncatedByBound: truncatedCount,
     keyToId: retainKeys ? keyToId : undefined,
     keyMismatch,
@@ -1283,6 +1292,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       verdict: 'invalid_model',
       states: 0,
       edges: 0,
+      maxShortestSteps: 0,
       truncatedByBound: 0,
       subjects: {},
       violations: [],
@@ -1326,6 +1336,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     } else if (
       base.states !== rev.states ||
       base.edges !== rev.edges ||
+      base.maxShortestSteps !== rev.maxShortestSteps ||
       base.truncatedByBound !== rev.truncatedByBound ||
       rev.keyMismatch ||
       !sameStringSet(new Set(base.violations.keys()), new Set(rev.violations.keys()))
@@ -1452,54 +1463,26 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const violations = Array.from(base.violations.values());
-  if (failures.length === 0) {
-    if (base.truncatedByBound > 0) {
-      return {
-        verdict: 'verified_within_bound',
-        states: base.states,
-        edges: base.edges,
-        truncatedByBound: base.truncatedByBound,
-        subjects: subjectCallsSummary,
-        violations: [],
-        failures: [],
-        faults: faultReports,
-      };
-    }
-    return {
-      verdict: 'verified',
-      states: base.states,
-      edges: base.edges,
-      truncatedByBound: 0,
-      subjects: subjectCallsSummary,
-      violations: [],
-      failures: [],
-      faults: faultReports,
-    };
-  }
-
-  if (!failures.some(isHardFailure) && violations.length > 0) {
-    return {
-      verdict: 'counterexample',
-      states: base.states,
-      edges: base.edges,
-      truncatedByBound: base.truncatedByBound,
-      subjects: subjectCallsSummary,
-      violations,
-      failures,
-      faults: faultReports,
-    };
-  }
-
-  return {
-    verdict: 'invalid_model',
+  const explored = {
     states: base.states,
     edges: base.edges,
-    truncatedByBound: base.truncatedByBound,
+    maxShortestSteps: base.maxShortestSteps,
     subjects: subjectCallsSummary,
+    faults: faultReports,
+  };
+  if (failures.length === 0) {
+    return base.truncatedByBound > 0
+      ? { ...explored, verdict: 'verified_within_bound', truncatedByBound: base.truncatedByBound, violations: [], failures: [] }
+      : { ...explored, verdict: 'verified', truncatedByBound: 0, violations: [], failures: [] };
+  }
+
+  const violations = Array.from(base.violations.values());
+  return {
+    ...explored,
+    verdict: !failures.some(isHardFailure) && violations.length > 0 ? 'counterexample' : 'invalid_model',
+    truncatedByBound: base.truncatedByBound,
     violations,
     failures,
-    faults: faultReports,
   };
 }
 
