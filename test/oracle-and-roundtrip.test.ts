@@ -332,6 +332,19 @@ test('Independent 30-line naive oracle agrees on reachable state count, verdict,
   }
 });
 
+function assertLimitTraceRoundTrip<W>(label: string, makeFresh: () => Model<W>, trace: Trace<W>): void {
+  for (const candidate of [trace, JSON.parse(JSON.stringify(trace)) as Trace<W>]) {
+    const replayed = replay(makeFresh(), candidate);
+    assert.equal(replayed.states.length, candidate.steps.length + 1, `${label}: limit trace states length mismatch`);
+    assert.deepEqual(replayed.states[0], candidate.init, `${label}: limit trace states[0] mismatch`);
+    if (replayed.status === 'error') {
+      assert.equal(replayed.failedStep, undefined, `${label}: limit trace failed during step replay: ${replayed.error}`);
+    } else {
+      assert.deepEqual(replayed.states[replayed.states.length - 1], replayed.finalState, `${label}: limit trace finalState mismatch`);
+    }
+  }
+}
+
 function assertAllCounterexamplesRoundTrip<W>(label: string, makeFresh: () => Model<W>): number {
   const res = check(makeFresh());
   const allViolations: PropertyViolation<W>[] = [...res.violations];
@@ -357,6 +370,12 @@ function assertAllCounterexamplesRoundTrip<W>(label: string, makeFresh: () => Mo
       assert.equal(replayed.states.length, trace.steps.length + 1, `${label} [${v.property}]: states length mismatch`);
       assert.deepEqual(replayed.states[0], trace.init, `${label} [${v.property}]: states[0] mismatch`);
       assert.deepEqual(replayed.states[replayed.states.length - 1], replayed.finalState, `${label} [${v.property}]: states[last] mismatch`);
+    }
+  }
+  for (const f of res.failures) {
+    if (f.kind === 'limit') {
+      assert.ok(f.trace !== undefined, `${label}: limit failure missing trace`);
+      assertLimitTraceRoundTrip(label, makeFresh, f.trace);
     }
   }
   return allViolations.length;
@@ -536,8 +555,127 @@ test('Unbounded fault terminates early once expected properties break and round-
 
   const reachLimitRes = check(makeReachableLimitFaultModel());
   assert.equal(reachLimitRes.verdict, 'invalid_model');
-  assert.ok(reachLimitRes.failures.some((f) => f.kind === 'limit'));
+  const reachLimitFailure = reachLimitRes.failures.find((f) => f.kind === 'limit');
+  assert.ok(reachLimitFailure !== undefined);
+  assert.ok(reachLimitFailure.trace !== undefined);
+  assert.equal(reachLimitFailure.trace.fault, 'diverge');
+  assertLimitTraceRoundTrip('reachable-limit-fault', makeReachableLimitFaultModel, reachLimitFailure.trace);
   assert.ok(reachLimitRes.failures.some((f) => f.kind === 'fault' && f.property === 'backToZero'));
+});
+
+test('maxStates limit failures attach shortest BFS frontier traces on expansion, init, and fault overflows', () => {
+  const makeExpansionOverflow = (): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }],
+      maxStates: 3,
+      actions: {
+        step: {
+          next: (w) => ({ s: sub.inc(w.s) }),
+        },
+      },
+      invariants: {
+        nonNeg: { claim: 's >= 0', holds: (w) => w.s >= 0 },
+      },
+      faults: {},
+    });
+  };
+
+  const expRes = check(makeExpansionOverflow());
+  assert.equal(expRes.verdict, 'invalid_model');
+  assert.equal(expRes.states, 3);
+  const expLimit = expRes.failures.find((f) => f.kind === 'limit');
+  assert.ok(expLimit !== undefined);
+  assert.ok(expLimit.trace !== undefined);
+  assert.deepEqual(expLimit.trace, {
+    init: { s: 0 },
+    steps: [
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+      { kind: 'action', action: 'step' },
+    ],
+  });
+  assertLimitTraceRoundTrip('expansion-overflow', makeExpansionOverflow, expLimit.trace);
+  const expReplayed = replay(makeExpansionOverflow(), expLimit.trace);
+  assert.equal(expReplayed.status, 'ok');
+  assert.deepEqual(expReplayed.states, [{ s: 0 }, { s: 1 }, { s: 2 }, { s: 3 }]);
+
+  const makeInitOverflow = (): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }, { s: 1 }, { s: 2 }],
+      maxStates: 2,
+      actions: {
+        step: {
+          when: (w) => w.s < 2,
+          next: (w) => ({ s: sub.inc(w.s) }),
+        },
+      },
+      invariants: {
+        nonNeg: { claim: 's >= 0', holds: (w) => w.s >= 0 },
+      },
+      terminal: (w) => w.s === 2,
+      faults: {},
+    });
+  };
+
+  const initRes = check(makeInitOverflow());
+  assert.equal(initRes.verdict, 'invalid_model');
+  assert.equal(initRes.states, 2);
+  const initLimit = initRes.failures.find((f) => f.kind === 'limit');
+  assert.ok(initLimit !== undefined);
+  assert.ok(initLimit.trace !== undefined);
+  assert.deepEqual(initLimit.trace, {
+    init: { s: 2 },
+    steps: [],
+  });
+  assertLimitTraceRoundTrip('init-overflow', makeInitOverflow, initLimit.trace);
+  const initReplayed = replay(makeInitOverflow(), initLimit.trace);
+  assert.equal(initReplayed.status, 'ok');
+  assert.deepEqual(initReplayed.states, [{ s: 2 }]);
+
+  const makeFaultDivergeOverflow = (): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }],
+      maxStates: 4,
+      actions: {
+        step: {
+          when: (w) => w.s !== 2,
+          next: (w) => ({ s: sub.stepMod4(w.s) }),
+        },
+        wrap: {
+          when: (w) => w.s === 2,
+          next: () => ({ s: 0 }),
+        },
+      },
+      invariants: {
+        nonNeg: { claim: 's >= 0', holds: (w) => w.s >= 0 },
+      },
+      faults: {
+        diverge: {
+          swap: { 'sub.stepMod4': (n: number) => (n === 1 ? 3 : n + 1) },
+          breaks: ['nonNeg'],
+        },
+      },
+    });
+  };
+
+  const faultRes = check(makeFaultDivergeOverflow());
+  assert.equal(faultRes.verdict, 'invalid_model');
+  const faultLimit = faultRes.failures.find((f) => f.kind === 'limit');
+  assert.ok(faultLimit !== undefined);
+  assert.ok(faultLimit.trace !== undefined);
+  assert.equal(faultLimit.trace.fault, 'diverge');
+  assert.deepEqual(faultLimit.trace.init, { s: 0 });
+  assert.equal(faultLimit.trace.steps.length, 4);
+  assertLimitTraceRoundTrip('fault-overflow', makeFaultDivergeOverflow, faultLimit.trace);
+  const faultReplayed = replay(makeFaultDivergeOverflow(), faultLimit.trace);
+  assert.equal(faultReplayed.status, 'ok');
+  assert.deepEqual(faultReplayed.states, [{ s: 0 }, { s: 1 }, { s: 3 }, { s: 4 }, { s: 5 }]);
 });
 
 test('Deep violating chain runs in linear time with lazy trace building and round-trips shortest counterexamples', () => {

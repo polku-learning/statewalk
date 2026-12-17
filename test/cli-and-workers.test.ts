@@ -1566,7 +1566,7 @@ test('CLI lockfile always emits environment and records deterministic shortest c
   }
 });
 
-test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model contract probes', () => {
+test('Packed dist/index.d.ts enforces all 10 strict tsc --noEmit generic model contract probes', () => {
   const packDir = mkdtempSync(join(tmpdir(), 'statewalk-types-pack-'));
   const consumerDir = mkdtempSync(join(tmpdir(), 'statewalk-types-consumer-'));
   try {
@@ -1893,6 +1893,37 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
         'const res = check(m);',
         'export const firstTrace: Trace<World> | undefined = res.failures[0]?.trace;',
         'export const replayed = firstTrace !== undefined ? replay(m, firstTrace) : undefined;',
+        '',
+      ].join('\n'),
+      true,
+    );
+
+    runTscProbe(
+      'probe-10-limit-failure-trace-narrowing',
+      [
+        'import { check, model, replay, uses } from "statewalk";',
+        'import type { Trace } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'type World = { readonly n: number };',
+        'const prod = uses(prodMod);',
+        'const init: readonly World[] = [{ n: 0 }];',
+        'const m = model({',
+        '  subjects: { counter: prod },',
+        '  init,',
+        '  maxStates: 2,',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        'const res = check(m);',
+        'export const limitTraces: Trace<World>[] = [];',
+        'for (const f of res.failures) {',
+        '  if (f.kind === "limit") {',
+        '    const narrowed: Trace<World> = f.trace;',
+        '    replay(m, narrowed);',
+        '    limitTraces.push(narrowed);',
+        '  }',
+        '}',
         '',
       ].join('\n'),
       true,

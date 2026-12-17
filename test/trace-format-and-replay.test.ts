@@ -956,3 +956,58 @@ test('CLI formatTrace skips reachability BFS while preserving post-step terminal
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI renders init, per-step state diffs, and trace JSON on maxStates limit failures', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-limit-trace-cli-'));
+  try {
+    writeFileSync(
+      join(dir, 'prod.ts'),
+      [
+        'export function inc(n: number): number {',
+        '  return n + 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const limitModel = join(dir, 'limit-overflow.model.ts');
+    writeFileSync(
+      limitModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { counter: prod },',
+        '  init: [{ n: 0 }],',
+        '  maxStates: 3,',
+        '  actions: {',
+        '    step: { next: (w) => ({ n: prod.inc(w.n) }) },',
+        '  },',
+        '  invariants: {',
+        '    nonNeg: { claim: "n >= 0", holds: (w) => w.n >= 0 },',
+        '  },',
+        '  reachable: {',
+        '    goal: { claim: "reaches 99", goal: (w) => w.n === 99 },',
+        '  },',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const limitRes = runCli(['check', limitModel], dir);
+    assert.equal(limitRes.status, 1);
+    assert.ok(limitRes.stderr.includes('- [limit] State space exceeded maxStates (3)'), limitRes.stderr);
+    assert.ok(limitRes.stderr.includes('  init: {"n":0}'), limitRes.stderr);
+    assert.ok(limitRes.stderr.includes('  1. [action] step -> n: 0 -> 1'), limitRes.stderr);
+    assert.ok(limitRes.stderr.includes('  2. [action] step -> n: 1 -> 2'), limitRes.stderr);
+    assert.ok(limitRes.stderr.includes('  3. [action] step -> n: 2 -> 3'), limitRes.stderr);
+    assert.ok(limitRes.stderr.includes('  trace JSON: '), limitRes.stderr);
+    assert.equal(limitRes.stderr.includes('  error: '), false, limitRes.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
