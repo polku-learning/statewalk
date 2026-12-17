@@ -229,7 +229,25 @@ type UsesHandle = {
   readonly pushScope: (scope: HandleScope) => void;
   readonly popScope: () => void;
 };
-type ActionEntry<W> = { readonly name: string; readonly kind: 'action' | 'environment'; readonly key: string; readonly spec: ActionSpec<W> };
+type ActionEntry<W> = {
+  readonly name: string;
+  readonly kind: 'action' | 'environment';
+  readonly key: string;
+  readonly spec: ActionSpec<W>;
+  readonly hasParams: boolean;
+  readonly paramsLabel: string;
+  readonly paramsPath: string;
+  readonly whenLabel: string;
+  readonly nextLabel: string;
+  readonly nextPath: string;
+  readonly staticStep: TraceStep | undefined;
+};
+type ExportSlot = {
+  targetFn: SwapFn;
+  activeFn: SwapFn;
+  recorded: boolean;
+  readonly wrapper: SwapFn;
+};
 type GraphNode<W> = {
   readonly id: number;
   state: W | undefined;
@@ -247,13 +265,6 @@ type ActionStats = {
 };
 type TerminalStats = { sawTrue: boolean; sawFalse: boolean };
 type PathSegment = string | number;
-type EvaluatedTransition<W> = {
-  readonly entry: ActionEntry<W>;
-  readonly stepInfo: TraceStep;
-  readonly nextState: W;
-  readonly nextKey: string;
-  readonly isSelfLoop: boolean;
-};
 type StateEvaluation = {
   readonly hasNonSelfOut: boolean;
   readonly truncatedByBound: boolean;
@@ -263,11 +274,10 @@ type StateEvaluation = {
 };
 type EvalHooks = {
   readonly doubleCheck: boolean;
-  readonly runGuard: <T>(fn: () => T, label: string, extraStep?: TraceStep) => T;
-  readonly runBool: (fn: () => unknown, label: string, extraStep?: TraceStep) => boolean;
+  readonly onError: (err: unknown, label: string, extraStep?: TraceStep) => never;
   readonly failDeterminism: (label: string, extraStep?: TraceStep) => never;
-  readonly failSoundness: (message: string) => never;
-  readonly actionStats?: ReadonlyMap<string, ActionStats>;
+  readonly failSoundness: (message: string, extraStep?: TraceStep) => never;
+  readonly actionStats?: readonly ActionStats[];
   readonly terminalStats?: TerminalStats;
 };
 type ExploreOutcome<W> = {
@@ -295,6 +305,7 @@ class AbortExplore<W = JsonValue> extends Error {
 }
 
 const DEFAULT_MAX_STATES = 100_000;
+const EMPTY_PARAMS: readonly unknown[] = Object.freeze([undefined]);
 const usesHandles = new WeakMap<object, UsesHandle>();
 
 function resolveMaxStates(maxStates: number | undefined): { readonly value: number } | { readonly error: string } {
@@ -608,16 +619,35 @@ function buildTrace<W>(nodes: readonly GraphNode<W>[], targetId: number, extraSt
   return faultName !== undefined ? { init, steps: revSteps, fault: faultName } : { init, steps: revSteps };
 }
 
-function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
-  const entries: ActionEntry<W>[] = Object.keys(spec.actions).map((name) => ({
+function makeActionEntry<W>(name: string, kind: 'action' | 'environment', spec: ActionSpec<W>): ActionEntry<W> {
+  const hasParams = spec.params !== undefined;
+  return {
     name,
-    kind: 'action',
-    key: `action:${name}`,
-    spec: spec.actions[name]!,
-  }));
+    kind,
+    key: `${kind}:${name}`,
+    spec,
+    hasParams,
+    paramsLabel: `Action "${name}" params()`,
+    paramsPath: `${name}.params`,
+    whenLabel: `Action "${name}" when()`,
+    nextLabel: `Action "${name}" next()`,
+    nextPath: `${name}.next`,
+    staticStep: hasParams ? undefined : Object.freeze({ action: name, kind }),
+  };
+}
+
+function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
+  const entries: ActionEntry<W>[] = [];
+  const actionNames = Object.keys(spec.actions);
+  for (let i = 0; i < actionNames.length; i += 1) {
+    const name = actionNames[i]!;
+    entries.push(makeActionEntry(name, 'action', spec.actions[name]!));
+  }
   if (spec.environment !== undefined) {
-    for (const name of Object.keys(spec.environment)) {
-      entries.push({ name, kind: 'environment', key: `environment:${name}`, spec: spec.environment[name]! });
+    const envNames = Object.keys(spec.environment);
+    for (let i = 0; i < envNames.length; i += 1) {
+      const name = envNames[i]!;
+      entries.push(makeActionEntry(name, 'environment', spec.environment[name]!));
     }
   }
   if (reverse) entries.reverse();
@@ -707,36 +737,78 @@ function evaluateStateTransitions<W>(
   state: W,
   currKey: string,
   hooks: EvalHooks,
-  onTransition: (t: EvaluatedTransition<W>) => boolean,
+  onTransition: (entry: ActionEntry<W>, param: unknown, nextState: W, nextKey: string, isSelfLoop: boolean) => boolean,
 ): StateEvaluation {
   let hasNonSelfOut = false;
   let truncatedByBound = false;
   let stoppedEarly = false;
+  const doubleCheck = hooks.doubleCheck;
+  const boundFn = spec.bound;
+  const actionStats = hooks.actionStats;
 
-  outer: for (const entry of actions) {
-    const stats = hooks.actionStats?.get(entry.key);
-    const hasParams = entry.spec.params !== undefined;
-    let paramList: readonly unknown[] = [undefined];
+  outer: for (let aIdx = 0; aIdx < actions.length; aIdx += 1) {
+    const entry = actions[aIdx]!;
+    const stats = actionStats !== undefined ? actionStats[aIdx] : undefined;
+    const actionSpec = entry.spec;
+    let paramList: readonly unknown[] = EMPTY_PARAMS;
 
-    if (hasParams) {
-      const label = `Action "${entry.name}" params()`;
-      const p1 = hooks.runGuard(() => entry.spec.params!(state), label);
-      if (!Array.isArray(p1)) hooks.failSoundness(`${label} must return an array`);
-      const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`), label);
-      if (hooks.doubleCheck) {
-        const p2 = hooks.runGuard(() => entry.spec.params!(state), label);
-        if (!Array.isArray(p2)) hooks.failSoundness(`${label} must return an array`);
-        const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`), label);
-        if (deduped.key !== p2Key) hooks.failDeterminism(label);
+    if (entry.hasParams) {
+      const paramsFn = actionSpec.params!;
+      let p1: unknown;
+      try {
+        p1 = paramsFn(state);
+      } catch (err) {
+        throw hooks.onError(err, entry.paramsLabel);
+      }
+      if (!Array.isArray(p1)) throw hooks.failSoundness(`${entry.paramsLabel} must return an array`);
+      let deduped: { readonly params: readonly unknown[]; readonly key: string; readonly itemKeys: ReadonlySet<string> };
+      try {
+        deduped = freezeAndDeduplicateParams(p1, entry.paramsPath);
+      } catch (err) {
+        throw hooks.onError(err, entry.paramsLabel);
+      }
+      if (doubleCheck) {
+        let p2: unknown;
+        try {
+          p2 = paramsFn(state);
+        } catch (err) {
+          throw hooks.onError(err, entry.paramsLabel);
+        }
+        if (!Array.isArray(p2)) throw hooks.failSoundness(`${entry.paramsLabel} must return an array`);
+        let p2Key: string;
+        try {
+          p2Key = validateAndKey(p2, entry.paramsPath);
+        } catch (err) {
+          throw hooks.onError(err, entry.paramsLabel);
+        }
+        if (deduped.key !== p2Key) throw hooks.failDeterminism(entry.paramsLabel);
       }
       if (stats !== undefined && deduped.params.length >= 2) stats.sawMultiParams = true;
       paramList = deduped.params;
     }
 
-    for (const param of paramList) {
-      if (entry.spec.when !== undefined) {
-        const label = `Action "${entry.name}" when()`;
-        const enabled = hooks.runBool(() => entry.spec.when!(state, param), label);
+    const whenFn = actionSpec.when;
+    const nextFn = actionSpec.next;
+    for (let pIdx = 0; pIdx < paramList.length; pIdx += 1) {
+      const param = paramList[pIdx];
+      if (whenFn !== undefined) {
+        let enabled: unknown;
+        try {
+          enabled = whenFn(state, param);
+        } catch (err) {
+          throw hooks.onError(err, entry.whenLabel);
+        }
+        if (typeof enabled !== 'boolean') throw hooks.failSoundness(`${entry.whenLabel} must return a boolean`);
+        if (doubleCheck) {
+          let enabled2: unknown;
+          try {
+            enabled2 = whenFn(state, param);
+          } catch (err) {
+            throw hooks.onError(err, entry.whenLabel);
+          }
+          if (typeof enabled2 !== 'boolean') throw hooks.failSoundness(`${entry.whenLabel} must return a boolean`);
+          if (enabled !== enabled2) throw hooks.failDeterminism(entry.whenLabel);
+        }
         if (enabled) {
           if (stats !== undefined) stats.sawTrue = true;
         } else {
@@ -745,20 +817,58 @@ function evaluateStateTransitions<W>(
         }
       }
 
-      const stepInfo = makeStep(entry.kind, entry.name, hasParams, param);
-      const nextLabel = `Action "${entry.name}" next()`;
-      const n1 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
-      const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`), nextLabel, stepInfo);
-      if (hooks.doubleCheck) {
-        const n2 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
-        const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`), nextLabel, stepInfo);
-        if (nextKey !== n2Key) hooks.failDeterminism(nextLabel, stepInfo);
+      let fn1: W;
+      let nextKey: string;
+      try {
+        const n1 = nextFn(state, param);
+        const frozen = freezeAndKey(n1, entry.nextPath);
+        fn1 = frozen.value;
+        nextKey = frozen.key;
+      } catch (err) {
+        throw hooks.onError(err, entry.nextLabel, entry.staticStep ?? makeStep(entry.kind, entry.name, true, param));
+      }
+      if (doubleCheck) {
+        let n2Key: string;
+        try {
+          const n2 = nextFn(state, param);
+          n2Key = validateAndKey(n2, entry.nextPath);
+        } catch (err) {
+          throw hooks.onError(err, entry.nextLabel, entry.staticStep ?? makeStep(entry.kind, entry.name, true, param));
+        }
+        if (nextKey !== n2Key) {
+          throw hooks.failDeterminism(entry.nextLabel, entry.staticStep ?? makeStep(entry.kind, entry.name, true, param));
+        }
       }
 
-      if (spec.bound !== undefined && !hooks.runBool(() => spec.bound!(fn1), 'bound()', stepInfo)) {
-        truncatedByBound = true;
-        if (stats !== undefined) stats.sawBoundPruned = true;
-        continue;
+      if (boundFn !== undefined) {
+        let inBound: unknown;
+        try {
+          inBound = boundFn(fn1);
+        } catch (err) {
+          throw hooks.onError(err, 'bound()', entry.staticStep ?? makeStep(entry.kind, entry.name, true, param));
+        }
+        if (typeof inBound !== 'boolean') {
+          throw hooks.failSoundness('bound() must return a boolean', entry.staticStep ?? makeStep(entry.kind, entry.name, true, param));
+        }
+        if (doubleCheck) {
+          let inBound2: unknown;
+          try {
+            inBound2 = boundFn(fn1);
+          } catch (err) {
+            throw hooks.onError(err, 'bound()', entry.staticStep ?? makeStep(entry.kind, entry.name, true, param));
+          }
+          if (typeof inBound2 !== 'boolean') {
+            throw hooks.failSoundness('bound() must return a boolean', entry.staticStep ?? makeStep(entry.kind, entry.name, true, param));
+          }
+          if (inBound !== inBound2) {
+            throw hooks.failDeterminism('bound()', entry.staticStep ?? makeStep(entry.kind, entry.name, true, param));
+          }
+        }
+        if (!inBound) {
+          truncatedByBound = true;
+          if (stats !== undefined) stats.sawBoundPruned = true;
+          continue;
+        }
       }
 
       const isSelfLoop = nextKey === currKey;
@@ -768,7 +878,7 @@ function evaluateStateTransitions<W>(
         hasNonSelfOut = true;
         if (stats !== undefined) stats.fired = true;
       }
-      if (!onTransition({ entry, stepInfo, nextState: fn1, nextKey, isSelfLoop })) {
+      if (!onTransition(entry, param, fn1, nextKey, isSelfLoop)) {
         stoppedEarly = true;
         break outer;
       }
@@ -779,12 +889,32 @@ function evaluateStateTransitions<W>(
     return { hasNonSelfOut, truncatedByBound, isTerminal: false, isDeadlock: false, stoppedEarly: true };
   }
 
-  const isTerminal = spec.terminal !== undefined ? hooks.runBool(() => spec.terminal!(state), 'terminal()') : false;
-  if (spec.terminal !== undefined && hooks.terminalStats !== undefined) {
-    if (isTerminal) {
-      hooks.terminalStats.sawTrue = true;
-    } else {
-      hooks.terminalStats.sawFalse = true;
+  let isTerminal = false;
+  if (spec.terminal !== undefined) {
+    let term1: unknown;
+    try {
+      term1 = spec.terminal(state);
+    } catch (err) {
+      throw hooks.onError(err, 'terminal()');
+    }
+    if (typeof term1 !== 'boolean') throw hooks.failSoundness('terminal() must return a boolean');
+    if (doubleCheck) {
+      let term2: unknown;
+      try {
+        term2 = spec.terminal(state);
+      } catch (err) {
+        throw hooks.onError(err, 'terminal()');
+      }
+      if (typeof term2 !== 'boolean') throw hooks.failSoundness('terminal() must return a boolean');
+      if (term1 !== term2) throw hooks.failDeterminism('terminal()');
+    }
+    isTerminal = term1;
+    if (hooks.terminalStats !== undefined) {
+      if (isTerminal) {
+        hooks.terminalStats.sawTrue = true;
+      } else {
+        hooks.terminalStats.sawFalse = true;
+      }
     }
   }
 
@@ -804,10 +934,13 @@ function explore<W>(
 ): ExploreOutcome<W> {
   const actions = listActions(spec, reverseActions);
   const invariantNames = Object.keys(spec.invariants);
+  const invariantLabels = invariantNames.map((name) => `Invariant "${name}"`);
   const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
+  const stepLabels = stepNames.map((name) => `Step invariant "${name}"`);
   const violations = new Map<string, PropertyViolation<W>>();
   const failures: CheckFailure<W>[] = [];
   const actionStats = collectVacuity ? new Map<string, ActionStats>() : undefined;
+  const actionStatsList: ActionStats[] | undefined = collectVacuity ? [] : undefined;
   const terminalStats: TerminalStats | undefined = collectVacuity ? { sawTrue: false, sawFalse: false } : undefined;
   const initPaths = collectVacuity ? new Map<string, readonly PathSegment[]>() : undefined;
   const changedFields = collectVacuity ? new Set<string>() : undefined;
@@ -817,6 +950,7 @@ function explore<W>(
   let extraKeyToId: Map<string, number> | undefined = undefined;
   let keyMismatch = false;
   const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
+  const reachLabels = reachNames.map((name) => `Reachable "${name}" goal()`);
   const hasReachable = reachNames.length > 0;
   const needReachable =
     hasReachable &&
@@ -830,16 +964,18 @@ function explore<W>(
   let truncatedCount = 0;
   let maxShortestSteps = 0;
 
-  if (actionStats !== undefined) {
-    for (const a of actions) {
-      actionStats.set(a.key, {
+  if (actionStats !== undefined && actionStatsList !== undefined) {
+    for (let i = 0; i < actions.length; i += 1) {
+      const stats: ActionStats = {
         fired: false,
         sawTrue: false,
         sawFalse: false,
         sawMultiParams: false,
         sawSelfLoop: false,
         sawBoundPruned: false,
-      });
+      };
+      actionStats.set(actions[i]!.key, stats);
+      actionStatsList.push(stats);
     }
   }
 
@@ -895,6 +1031,32 @@ function explore<W>(
     if (b1 !== b2) return fail('determinism', `${label} is non-deterministic`, nodeId, extraStep, property);
     return b1;
   };
+  const runDetStepBool = (
+    stepInv: StepInvariantSpec<W>,
+    prev: W,
+    stepInfo: TraceStep,
+    next: W,
+    label: string,
+    nodeId: number,
+    property: string,
+  ): boolean => {
+    let b1: unknown;
+    try {
+      b1 = stepInv.holds(prev, stepInfo, next);
+    } catch (err) {
+      return fail(classifyError(err), `${label} threw: ${errorMessage(err)}`, nodeId, stepInfo, property);
+    }
+    if (typeof b1 !== 'boolean') return fail('soundness', `${label} must return a boolean`, nodeId, stepInfo, property);
+    let b2: unknown;
+    try {
+      b2 = stepInv.holds(prev, stepInfo, next);
+    } catch (err) {
+      return fail(classifyError(err), `${label} threw: ${errorMessage(err)}`, nodeId, stepInfo, property);
+    }
+    if (typeof b2 !== 'boolean') return fail('soundness', `${label} must return a boolean`, nodeId, stepInfo, property);
+    if (b1 !== b2) return fail('determinism', `${label} is non-deterministic`, nodeId, stepInfo, property);
+    return b1;
+  };
   const allTargetsBroken = (): boolean => {
     if (stopWhenBroken === undefined || stopWhenBroken.size === 0) return false;
     for (const prop of stopWhenBroken) {
@@ -903,9 +1065,10 @@ function explore<W>(
     return true;
   };
   const checkInvariantsAt = (nodeId: number, state: W): void => {
-    for (const invName of invariantNames) {
+    for (let i = 0; i < invariantNames.length; i += 1) {
+      const invName = invariantNames[i]!;
       const inv = spec.invariants[invName]!;
-      if (!runDetBool(() => inv.holds(state), `Invariant "${invName}"`, nodeId, undefined, invName)) {
+      if (!runDetBool(() => inv.holds(state), invariantLabels[i]!, nodeId, undefined, invName)) {
         recordViolation(violations, failures, invName, 'invariant', inv.claim, () => buildTrace(nodes, nodeId, undefined, faultName));
       }
     }
@@ -956,11 +1119,10 @@ function explore<W>(
     let currentNodeId = 0;
     const evalHooks: EvalHooks = {
       doubleCheck: true,
-      runGuard: (fn, label, extraStep) => runGuard(fn, label, currentNodeId, extraStep),
-      runBool: (fn, label, extraStep) => runDetBool(fn, label, currentNodeId, extraStep),
+      onError: (err, label, extraStep) => fail(classifyError(err), `${label} threw: ${errorMessage(err)}`, currentNodeId, extraStep),
       failDeterminism: (label, extraStep) => fail('determinism', `${label} is non-deterministic`, currentNodeId, extraStep),
-      failSoundness: (message) => fail('soundness', message, currentNodeId),
-      ...(actionStats !== undefined ? { actionStats } : {}),
+      failSoundness: (message, extraStep) => fail('soundness', message, currentNodeId, extraStep),
+      ...(actionStatsList !== undefined ? { actionStats: actionStatsList } : {}),
       ...(terminalStats !== undefined ? { terminalStats } : {}),
     };
 
@@ -978,12 +1140,16 @@ function explore<W>(
       u.key = undefined;
       head += 1;
 
-      const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (t) => {
+      const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (entry, param, nextState, nextKey, isSelfLoop) => {
+        let stepInfo: TraceStep | undefined = entry.staticStep;
         if (spec.steps !== undefined) {
-          for (const stepName of stepNames) {
+          if (stepInfo === undefined) stepInfo = makeStep(entry.kind, entry.name, true, param);
+          for (let s = 0; s < stepNames.length; s += 1) {
+            const stepName = stepNames[s]!;
             const stepInv = spec.steps[stepName]!;
-            if (!runDetBool(() => stepInv.holds(uState, t.stepInfo, t.nextState), `Step invariant "${stepName}"`, u.id, t.stepInfo, stepName)) {
-              recordViolation(violations, failures, stepName, 'step', stepInv.claim, () => buildTrace(nodes, u.id, t.stepInfo, faultName));
+            if (!runDetStepBool(stepInv, uState, stepInfo, nextState, stepLabels[s]!, u.id, stepName)) {
+              const violatedStep = stepInfo;
+              recordViolation(violations, failures, stepName, 'step', stepInv.claim, () => buildTrace(nodes, u.id, violatedStep, faultName));
             }
           }
         }
@@ -992,17 +1158,18 @@ function explore<W>(
           return false;
         }
 
-        let targetId = lookupNodeId(t.nextKey);
+        let targetId = lookupNodeId(nextKey);
         if (targetId === undefined) {
-          targetId = addNode(t.nextState, t.nextKey, u.id, t.stepInfo);
+          if (stepInfo === undefined) stepInfo = makeStep(entry.kind, entry.name, true, param);
+          targetId = addNode(nextState, nextKey, u.id, stepInfo);
         }
 
-        if (!t.isSelfLoop) {
+        if (!isSelfLoop) {
           if (remainingPaths !== undefined && changedFields !== undefined && remainingPaths.length > 0) {
             for (let i = remainingPaths.length - 1; i >= 0; i -= 1) {
-              const entry = remainingPaths[i]!;
-              if (readPathKey(uState, entry.segments) !== readPathKey(t.nextState, entry.segments)) {
-                changedFields.add(entry.pathKey);
+              const pathEntry = remainingPaths[i]!;
+              if (readPathKey(uState, pathEntry.segments) !== readPathKey(nextState, pathEntry.segments)) {
+                changedFields.add(pathEntry.pathKey);
                 const lastIdx = remainingPaths.length - 1;
                 if (i !== lastIdx) {
                   remainingPaths[i] = remainingPaths[lastIdx]!;
@@ -1058,7 +1225,7 @@ function explore<W>(
         for (let r = 0; r < reachNames.length; r += 1) {
           const reachName = reachNames[r]!;
           const reachSpec = spec.reachable![reachName]!;
-          if (runDetBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName)) {
+          if (runDetBool(() => reachSpec.goal(uState), reachLabels[r]!, u.id, undefined, reachName)) {
             reachGoals[r]![u.id] = 1;
           }
         }
@@ -1179,39 +1346,106 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
     throw new TypeError('uses() expects an ES module namespace object (import * as mod from "...")');
   }
   const scopes: HandleScope[] = [];
+  const slots: Record<string, ExportSlot | undefined> = Object.create(null) as Record<string, ExportSlot | undefined>;
+  const activeWrappers: Record<PropertyKey, SwapFn | undefined> = Object.create(null) as Record<PropertyKey, SwapFn | undefined>;
+  let activeScope: HandleScope | undefined = undefined;
+  let activeCalled: Set<string> | null = null;
+
+  const createSlot = (prop: string, targetFn: SwapFn): ExportSlot => {
+    const slot: ExportSlot = {
+      targetFn,
+      activeFn: targetFn,
+      recorded: true,
+      wrapper: function wrapper(a0?: unknown, a1?: unknown, a2?: unknown): unknown {
+        if (!slot.recorded) {
+          slot.recorded = true;
+          activeCalled!.add(prop);
+        }
+        const fn = slot.activeFn;
+        const argc = arguments.length;
+        if (argc === 0) return fn.call(prodModule);
+        if (argc === 1) return fn.call(prodModule, a0);
+        if (argc === 2) return fn.call(prodModule, a0, a1);
+        if (argc === 3) return fn.call(prodModule, a0, a1, a2);
+        return Reflect.apply(fn, prodModule, arguments);
+      },
+    };
+    return slot;
+  };
+
+  const applyScope = (scope: HandleScope | undefined): void => {
+    activeScope = scope;
+    activeCalled = scope?.called ?? null;
+    const overrides = scope?.overrides ?? null;
+    const skipRecord = activeCalled === null;
+    for (const prop in slots) {
+      const slot = slots[prop]!;
+      const overridden = overrides !== null ? overrides.get(prop) : undefined;
+      slot.activeFn = overridden !== undefined ? overridden : slot.targetFn;
+      slot.recorded = skipRecord;
+    }
+  };
+
+  const syncExports = (): void => {
+    const keys = Object.getOwnPropertyNames(prodModule);
+    for (let i = 0; i < keys.length; i += 1) {
+      const prop = keys[i]!;
+      const value: unknown = (prodModule as Record<string, unknown>)[prop];
+      if (typeof value === 'function') {
+        const existing = slots[prop];
+        if (existing === undefined || existing.targetFn !== value) {
+          const slot = createSlot(prop, value as SwapFn);
+          slots[prop] = slot;
+          activeWrappers[prop] = slot.wrapper;
+        }
+      } else if (slots[prop] !== undefined) {
+        delete slots[prop];
+        delete activeWrappers[prop];
+      }
+    }
+  };
+
   const handle: UsesHandle = {
     target: prodModule,
     pushScope: (scope: HandleScope) => {
+      syncExports();
       scopes.push(scope);
+      applyScope(scope);
     },
     popScope: () => {
       scopes.pop();
+      applyScope(scopes.length > 0 ? scopes[scopes.length - 1] : undefined);
     },
   };
-  const wrapperCache = new Map<string, { readonly targetFn: Function; readonly wrapper: SwapFn }>();
+
   const readProp = (prop: PropertyKey): unknown => {
-    const value: unknown = Reflect.get(prodModule, prop, prodModule);
-    if (typeof prop === 'string' && typeof value === 'function') {
-      const cached = wrapperCache.get(prop);
-      if (cached !== undefined && cached.targetFn === value) {
-        return cached.wrapper;
-      }
-      const wrapper: SwapFn = (...args: readonly unknown[]): unknown => {
-        const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
-        if (active?.called !== null && active?.called !== undefined) {
-          active.called.add(prop);
+    const value: unknown = (prodModule as Record<PropertyKey, unknown>)[prop];
+    if (typeof prop === 'string') {
+      if (typeof value === 'function') {
+        const existing = slots[prop];
+        if (existing !== undefined && existing.targetFn === value) {
+          return existing.wrapper;
         }
-        const swapped = active?.overrides?.get(prop);
-        return Reflect.apply(swapped !== undefined ? swapped : value, prodModule, args);
-      };
-      wrapperCache.set(prop, { targetFn: value, wrapper });
-      return wrapper;
+        const slot = createSlot(prop, value as SwapFn);
+        slots[prop] = slot;
+        activeWrappers[prop] = slot.wrapper;
+        return slot.wrapper;
+      }
+      if (slots[prop] !== undefined) {
+        delete slots[prop];
+        delete activeWrappers[prop];
+      }
     }
     return value;
   };
+
   const shadow: Record<string, unknown> = {};
   const proxy = new Proxy(shadow, {
     get(_target, prop): unknown {
+      if (activeScope !== undefined) {
+        const fn = activeWrappers[prop];
+        if (fn !== undefined) return fn;
+      }
       return readProp(prop);
     },
     has(_target, prop): boolean {
@@ -1510,13 +1744,13 @@ function checkReplayReachable<W>(
     }
     if (remaining.size === 0) break;
 
-    evaluateStateTransitions(spec, actions, curr, currKey, hooks, (t) => {
-      if (!seen.has(t.nextKey)) {
+    evaluateStateTransitions(spec, actions, curr, currKey, hooks, (_entry, _param, nextState, nextKey) => {
+      if (!seen.has(nextKey)) {
         if (seen.size >= maxStates) {
           throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
         }
-        seen.add(t.nextKey);
-        queue.push({ state: t.nextState, key: t.nextKey });
+        seen.add(nextKey);
+        queue.push({ state: nextState, key: nextKey });
       }
       return true;
     });
@@ -1663,8 +1897,9 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       const actions = listActions(spec);
       const replayHooks: EvalHooks = {
         doubleCheck: false,
-        runGuard: (fn) => fn(),
-        runBool: (fn, label) => expectBool(fn(), label),
+        onError: (err) => {
+          throw err;
+        },
         failDeterminism: (label) => {
           throw new Error(`${label} is non-deterministic`);
         },
@@ -1679,14 +1914,14 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         const seen = hasReachable ? new Set<string>([currentKey]) : undefined;
         const queue: Array<{ readonly state: W; readonly key: string }> = [];
         let hitMaxStatesOnStart = false;
-        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (t) => {
-          if (seen !== undefined && !seen.has(t.nextKey)) {
+        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (_entry, _param, nextState, nextKey) => {
+          if (seen !== undefined && !seen.has(nextKey)) {
             if (seen.size >= maxStates) {
               hitMaxStatesOnStart = true;
               return false;
             }
-            seen.add(t.nextKey);
-            queue.push({ state: t.nextState, key: t.nextKey });
+            seen.add(nextKey);
+            queue.push({ state: nextState, key: nextKey });
           }
           return true;
         });
