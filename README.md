@@ -129,7 +129,7 @@ npx statewalk check counter.model.ts
 statewalk check [files...] [--write]
 ```
 
-- Requires Node 22.18+ (native TypeScript type stripping) and installs a lightweight `node:module` resolve hook so bundler-style extensionless relative TypeScript imports (`import * as prod from './prod'`) load cleanly with zero runtime dependencies.
+- Requires Node 22.18+ (native TypeScript type stripping) and installs a lightweight `node:module` resolve hook so bundler-style relative TypeScript and JavaScript imports (including dot-segmented filenames like `'./auth.service'`, directory index files like `'.'` or `'./sub/'`, and extensionless JS modules) load cleanly with zero runtime dependencies.
 - Installs a fail-closed ambient clock and RNG guard (`globalThis.Date`, `Date.now`, `Math.random`, `performance.now`, `crypto.randomUUID`, and `crypto.getRandomValues`) around model exploration in Node, rejecting ambient clock or RNG reads (including coarse clocks) and failing closed with exit code `1` if any guarded descriptor is locked.
 - With no file arguments, recursively discovers `**/*.model.ts` (ignoring `node_modules/`, `.git/`, and `dist/`) and fails if any orphan `*.model.lock.json` exists without its matching `*.model.ts`.
 - Uses internal `WeakSet`-branded model discovery (ignoring non-model helper exports and duck-typed objects) and rejects files that export 0 or more than 1 model.
