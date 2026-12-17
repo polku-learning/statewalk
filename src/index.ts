@@ -477,34 +477,25 @@ function validateAndKey(value: unknown, label: string): string {
   return validateAndKeyValue(value, [], label, new Set<object>());
 }
 
-function freezeAndDeduplicateParams(
-  rawParams: readonly unknown[],
-  label: string,
-): { readonly params: readonly unknown[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
+function readArrayElement(arr: readonly unknown[], index: number, label: string): unknown {
+  const desc = Object.getOwnPropertyDescriptor(arr, index);
+  if (desc === undefined) throw new Error(`Sparse array hole at ${label}[${index}]`);
+  if (desc.get !== undefined || desc.set !== undefined) {
+    throw new Error(`Accessor property not allowed at ${label}[${index}]`);
+  }
+  return desc.value;
+}
+
+function paramsContainsKey(rawParams: readonly unknown[], targetKey: string, label: string): boolean {
   const seen = new Set<object>([rawParams]);
-  const path: PathSegment[] = [];
-  const unique: unknown[] = [];
-  const itemKeys = new Set<string>();
-  const len = rawParams.length;
-  let fullKey = '[';
-  for (let i = 0; i < len; i += 1) {
-    const desc = Object.getOwnPropertyDescriptor(rawParams, i);
-    if (desc === undefined) throw new Error(`Sparse array hole at ${label}[${i}]`);
-    if (desc.get !== undefined || desc.set !== undefined) {
-      throw new Error(`Accessor property not allowed at ${label}[${i}]`);
-    }
-    path.push(i);
-    const child = freezeAndKeyValue(desc.value, path, label, seen);
-    path.pop();
-    if (i > 0) fullKey += ',';
-    fullKey += child.key;
-    if (!itemKeys.has(child.key)) {
-      itemKeys.add(child.key);
-      unique.push(child.value);
+  const path: PathSegment[] = [0];
+  for (let i = 0; i < rawParams.length; i += 1) {
+    path[0] = i;
+    if (validateAndKeyValue(readArrayElement(rawParams, i, label), path, label, seen) === targetKey) {
+      return true;
     }
   }
-  seen.delete(rawParams);
-  return { params: unique, key: `${fullKey}]`, itemKeys };
+  return false;
 }
 
 function canonicalKey(value: unknown): string {
@@ -716,24 +707,52 @@ function evaluateStateTransitions<W>(
   outer: for (const entry of actions) {
     const stats = hooks.actionStats?.get(entry.key);
     const hasParams = entry.spec.params !== undefined;
-    let paramList: readonly unknown[] = [undefined];
+    let p1: readonly unknown[] | undefined = undefined;
+    let p2: readonly unknown[] | undefined = undefined;
+    let seen1: Set<object> | undefined = undefined;
+    let seen2: Set<object> | undefined = undefined;
+    let seenParamKeys: Set<string> | undefined = undefined;
+    let paramPath: PathSegment[] | undefined = undefined;
+    const paramsLabel = `Action "${entry.name}" params()`;
+    const paramValueLabel = `${entry.name}.params`;
 
     if (hasParams) {
-      const label = `Action "${entry.name}" params()`;
-      const p1 = hooks.runGuard(() => entry.spec.params!(state), label);
-      if (!Array.isArray(p1)) hooks.failSoundness(`${label} must return an array`);
-      const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`), label);
+      const raw1 = hooks.runGuard(() => entry.spec.params!(state), paramsLabel);
+      if (!Array.isArray(raw1)) hooks.failSoundness(`${paramsLabel} must return an array`);
+      p1 = raw1;
+      seen1 = new Set<object>([raw1]);
+      seenParamKeys = new Set<string>();
+      paramPath = [0];
       if (hooks.doubleCheck) {
-        const p2 = hooks.runGuard(() => entry.spec.params!(state), label);
-        if (!Array.isArray(p2)) hooks.failSoundness(`${label} must return an array`);
-        const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`), label);
-        if (deduped.key !== p2Key) hooks.failDeterminism(label);
+        const raw2 = hooks.runGuard(() => entry.spec.params!(state), paramsLabel);
+        if (!Array.isArray(raw2)) hooks.failSoundness(`${paramsLabel} must return an array`);
+        if (raw1.length !== raw2.length) hooks.failDeterminism(paramsLabel);
+        p2 = raw2;
+        seen2 = new Set<object>([raw2]);
       }
-      if (stats !== undefined && deduped.params.length >= 2) stats.sawMultiParams = true;
-      paramList = deduped.params;
     }
 
-    for (const param of paramList) {
+    const paramCount = p1 !== undefined ? p1.length : 1;
+    for (let i = 0; i < paramCount; i += 1) {
+      let param: unknown = undefined;
+      if (p1 !== undefined) {
+        const streamed = hooks.runGuard(() => {
+          paramPath![0] = i;
+          const child = freezeAndKeyValue(readArrayElement(p1!, i, paramValueLabel), paramPath!, paramValueLabel, seen1!);
+          if (p2 !== undefined) {
+            paramPath![0] = i;
+            const key2 = validateAndKeyValue(readArrayElement(p2, i, paramValueLabel), paramPath!, paramValueLabel, seen2!);
+            if (child.key !== key2) return undefined;
+          }
+          return child;
+        }, paramsLabel);
+        if (streamed === undefined) hooks.failDeterminism(paramsLabel);
+        if (seenParamKeys!.has(streamed.key)) continue;
+        seenParamKeys!.add(streamed.key);
+        if (stats !== undefined && seenParamKeys!.size >= 2) stats.sawMultiParams = true;
+        param = streamed.value;
+      }
+
       if (entry.spec.when !== undefined) {
         const label = `Action "${entry.name}" when()`;
         const enabled = hooks.runBool(() => entry.spec.when!(state, param), label);
@@ -919,11 +938,12 @@ function explore<W>(
     return id;
   };
 
-  const frozenInits: Array<{ readonly value: W; readonly key: string }> = [];
+  const frozenInits: W[] = [];
 
   try {
     if (spec.init.length === 0) fail('soundness', 'Model init must contain at least one state');
 
+    let stoppedEarly = false;
     for (let i = 0; i < spec.init.length; i += 1) {
       const frozenInit = (() => {
         try { return freezeAndKey(spec.init[i]!, `init[${i}]`); }
@@ -932,26 +952,22 @@ function explore<W>(
       if (spec.bound !== undefined && !runDetBool(() => spec.bound!(frozenInit.value), 'bound()')) {
         fail('soundness', `init[${i}] violates bound()`);
       }
+      if (lookupNodeId(frozenInit.key) !== undefined) continue;
+      addNode(frozenInit.value, frozenInit.key, null, null);
       if (initPaths !== undefined) {
         collectLeafPaths(frozenInit.value, [], initPaths);
       }
-      frozenInits.push(frozenInit);
+      frozenInits.push(frozenInit.value);
+      if (allTargetsBroken()) {
+        stoppedEarly = true;
+        break;
+      }
     }
 
     const remainingPaths: Array<{ readonly pathKey: string; readonly segments: readonly PathSegment[] }> | undefined =
       initPaths !== undefined
         ? Array.from(initPaths.entries(), ([pathKey, segments]) => ({ pathKey, segments }))
         : undefined;
-
-    let stoppedEarly = false;
-    for (const frozenInit of frozenInits) {
-      if (lookupNodeId(frozenInit.key) !== undefined) continue;
-      addNode(frozenInit.value, frozenInit.key, null, null);
-      if (allTargetsBroken()) {
-        stoppedEarly = true;
-        break;
-      }
-    }
 
     let currentNodeId = 0;
     const evalHooks: EvalHooks = {
@@ -1140,7 +1156,7 @@ function explore<W>(
     terminalStats,
     initPaths,
     changedFields,
-    frozenInits: frozenInits.map((entry) => entry.value),
+    frozenInits,
   };
 }
 
@@ -1633,8 +1649,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           if (!Array.isArray(rawParams)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: Action "${step.action}" params() must return an array`, failedStep: i };
           }
-          const validParams = freezeAndDeduplicateParams(rawParams, `trace.steps[${i}].params`);
-          if (!validParams.itemKeys.has(paramKey!)) {
+          if (!paramsContainsKey(rawParams, paramKey!, `trace.steps[${i}].params`)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i };
           }
         }

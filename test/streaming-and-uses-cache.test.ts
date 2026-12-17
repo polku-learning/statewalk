@@ -256,3 +256,274 @@ test('fault pass stops immediately on step invariant violation and swap-pop rema
   assert.equal(resWideStuck.verdict, 'invalid_model');
   assert.ok(resWideStuck.failures.some((f) => f.kind === 'vacuity' && f.message.includes('f29')));
 });
+
+test('explore() streams spec.init lazily and bounds bound() and freeze work to O(maxStates)', () => {
+  const sub = uses(oracleSub);
+  const maxStates = 5;
+  const initCount = 2000;
+  const init = Array.from({ length: initCount }, (_, i) => ({ n: i }));
+  let boundCalls = 0;
+
+  const m = model({
+    subjects: { sub },
+    init,
+    bound: (w) => {
+      boundCalls += 1;
+      return w.n >= 0;
+    },
+    actions: {
+      inc: {
+        when: (w) => w.n < initCount,
+        next: (w) => ({ n: sub.inc(w.n, 1) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n >= initCount,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+    maxStates,
+  });
+
+  const origFreeze = Object.freeze;
+  let initFreezes = 0;
+  Object.freeze = (<T>(obj: T): T => {
+    if (typeof obj === 'object' && obj !== null && !Array.isArray(obj) && Object.hasOwn(obj, 'n')) {
+      initFreezes += 1;
+    }
+    return origFreeze(obj);
+  }) as typeof Object.freeze;
+
+  let res: ReturnType<typeof check<{ readonly n: number }>>;
+  try {
+    res = check(m);
+  } finally {
+    Object.freeze = origFreeze;
+  }
+
+  assert.equal(res.verdict, 'invalid_model');
+  assert.ok(res.failures.some((f) => f.kind === 'limit'));
+  assert.equal(res.states, maxStates);
+  assert.ok(boundCalls <= (maxStates + 1) * 2, `expected <= ${(maxStates + 1) * 2} bound() calls, got ${boundCalls}`);
+  assert.ok(initFreezes <= maxStates + 1, `expected <= ${maxStates + 1} init freezes, got ${initFreezes}`);
+});
+
+test('evaluateStateTransitions() streams params() lazily on maxStates while preserving vacuity gate 5 and determinism', () => {
+  const sub = uses(oracleSub);
+  const maxStates = 10;
+  const fanout = 2000;
+  const paramObjs = Array.from({ length: fanout }, (_, i) => ({ d: i + 1 }));
+
+  const mLimit = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      branch: {
+        params: () => paramObjs,
+        when: (w) => w.n === 0,
+        next: (w, p) => ({ n: sub.inc(w.n, (p as { readonly d: number }).d) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n > 0,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+    maxStates,
+  });
+
+  const origFreeze = Object.freeze;
+  let paramFreezes = 0;
+  Object.freeze = (<T>(obj: T): T => {
+    if (typeof obj === 'object' && obj !== null && !Array.isArray(obj) && Object.hasOwn(obj, 'd')) {
+      paramFreezes += 1;
+    }
+    return origFreeze(obj);
+  }) as typeof Object.freeze;
+
+  let resLimit: ReturnType<typeof check<{ readonly n: number }>>;
+  try {
+    resLimit = check(mLimit);
+  } finally {
+    Object.freeze = origFreeze;
+  }
+
+  assert.equal(resLimit.verdict, 'invalid_model');
+  assert.ok(resLimit.failures.some((f) => f.kind === 'limit'));
+  assert.equal(resLimit.states, maxStates);
+  assert.ok(paramFreezes <= maxStates, `expected <= ${maxStates} param freezes, got ${paramFreezes}`);
+
+  const mDupOnly = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      branch: {
+        params: () => [{ d: 1 }, { d: 1 }],
+        when: (w) => w.n === 0,
+        next: (w, p) => ({ n: sub.inc(w.n, (p as { readonly d: number }).d) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n > 0,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const resDupOnly = check(mDupOnly);
+  assert.equal(resDupOnly.verdict, 'invalid_model');
+  assert.ok(resDupOnly.failures.some((f) => f.kind === 'vacuity' && f.message.includes('>= 2 distinct values')));
+
+  let lenFlip = 0;
+  const mLenNonDet = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      branch: {
+        params: () => {
+          lenFlip += 1;
+          return lenFlip % 2 === 1 ? [{ d: 1 }, { d: 2 }] : [{ d: 1 }];
+        },
+        when: (w) => w.n === 0,
+        next: (w, p) => ({ n: sub.inc(w.n, (p as { readonly d: number }).d) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n > 0,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const resLenNonDet = check(mLenNonDet);
+  assert.equal(resLenNonDet.verdict, 'invalid_model');
+  assert.ok(resLenNonDet.failures.some((f) => f.kind === 'determinism'));
+
+  let elemFlip = 0;
+  const mElemNonDet = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      branch: {
+        params: () => {
+          elemFlip += 1;
+          return elemFlip % 2 === 1 ? [{ d: 1 }, { d: 2 }] : [{ d: 1 }, { d: 3 }];
+        },
+        when: (w) => w.n === 0,
+        next: (w, p) => ({ n: sub.inc(w.n, (p as { readonly d: number }).d) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n > 0,
+    faults: {
+      neg: { swap: { 'sub.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const resElemNonDet = check(mElemNonDet);
+  assert.equal(resElemNonDet.verdict, 'invalid_model');
+  assert.ok(resElemNonDet.failures.some((f) => f.kind === 'determinism'));
+});
+
+test('replay() validates step params without freezing rawParams and short-circuits on early matches', () => {
+  const sub = uses(oracleSub);
+  const stepsCount = 5;
+  const rawParams = Array.from({ length: 200 }, (_, i) => ({ d: i + 1 }));
+  const rawParamSet = new WeakSet<object>(rawParams);
+
+  const m = model<{ readonly n: number }>({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        params: (w) => (w.n < stepsCount ? rawParams : []),
+        when: (w) => w.n < stepsCount,
+        next: (w, p) => ({ n: sub.inc(w.n, (p as { readonly d: number }).d) }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n <= 5', holds: (w) => w.n <= stepsCount },
+    },
+    terminal: (w) => w.n >= stepsCount,
+    faults: {
+      overflow: { swap: { 'sub.inc': (n: number) => n + 10 }, breaks: ['bounded'] },
+    },
+  });
+
+  const trace = {
+    init: { n: 0 },
+    steps: Array.from({ length: stepsCount }, () => ({
+      kind: 'action' as const,
+      action: 'step',
+      param: { d: 1 },
+    })),
+  };
+
+  const origFreeze = Object.freeze;
+  const origKeys = Object.keys;
+  let paramObjFreezes = 0;
+  let rawParamKeyScans = 0;
+
+  Object.freeze = (<T>(obj: T): T => {
+    if (typeof obj === 'object' && obj !== null && !Array.isArray(obj) && Object.hasOwn(obj, 'd')) {
+      paramObjFreezes += 1;
+    }
+    return origFreeze(obj);
+  }) as typeof Object.freeze;
+  Object.keys = ((obj: object): string[] => {
+    if (rawParamSet.has(obj)) rawParamKeyScans += 1;
+    return origKeys(obj);
+  }) as typeof Object.keys;
+
+  let rep: ReturnType<typeof replay<{ readonly n: number }>>;
+  try {
+    rep = replay(m, trace);
+  } finally {
+    Object.freeze = origFreeze;
+    Object.keys = origKeys;
+  }
+
+  assert.equal(rep.status, 'ok');
+  assert.equal(paramObjFreezes, stepsCount, `expected ${stepsCount} step.param freezes and 0 rawParams freezes, got ${paramObjFreezes}`);
+  assert.equal(rawParamKeyScans, stepsCount, `expected ${stepsCount} short-circuited rawParams scans, got ${rawParamKeyScans}`);
+
+  const repUnknown = replay(m, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step', param: { d: 999 } }],
+  });
+  assert.equal(repUnknown.status, 'error');
+  assert.equal(repUnknown.failedStep, 0);
+
+  const sparseParams: Array<{ readonly d: number }> = new Array(2);
+  sparseParams[1] = { d: 1 };
+  const mSparse = model<{ readonly n: number }>({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        params: () => sparseParams,
+        when: (w) => w.n === 0,
+        next: (w, p) => ({ n: sub.inc(w.n, (p as { readonly d: number }).d) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 5', holds: (w) => w.n <= 5 } },
+    terminal: (w) => w.n > 0,
+    faults: {},
+  });
+  const repSparse = replay(mSparse, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'step', param: { d: 1 } }],
+  });
+  assert.equal(repSparse.status, 'error');
+  assert.equal(repSparse.failedStep, 0);
+});
