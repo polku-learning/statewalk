@@ -247,12 +247,17 @@ test('Static Workers-safety and AST hygiene checks on src/, test/, dist/index.js
     readonly dependencies?: Record<string, string>;
     readonly devDependencies?: Record<string, string>;
     readonly repository?: { readonly type?: string; readonly url?: string };
+    readonly publishConfig?: { readonly access?: string; readonly provenance?: boolean };
   };
   assert.deepEqual(pkg.dependencies ?? {}, {});
   assert.deepEqual(Object.keys(pkg.devDependencies ?? {}).sort(), ['@types/node', 'typescript']);
   assert.deepEqual(pkg.repository, {
     type: 'git',
     url: 'git+https://github.com/polku-learning/statewalk.git',
+  });
+  assert.deepEqual(pkg.publishConfig, {
+    access: 'public',
+    provenance: true,
   });
   assert.ok((statSync(CLI_PATH).mode & 0o111) !== 0, 'dist/cli.js must be executable');
 
@@ -382,7 +387,9 @@ function lineIndent(line: string): number {
   return match?.[1]?.length ?? 0;
 }
 
-function findWorkflowPolicyViolations(content: string): readonly string[] {
+type WorkflowRole = 'ci' | 'release';
+
+function findWorkflowPolicyViolations(content: string, role: WorkflowRole = 'ci'): readonly string[] {
   const rawLines = content.split(/\r?\n/);
   const lines: string[] = [];
   let blockScalarIndent: number | undefined;
@@ -439,7 +446,10 @@ function findWorkflowPolicyViolations(content: string): readonly string[] {
           hasTopLevelContentsRead = true;
         }
         if (/:\s*write$/.test(entry)) {
-          violations.push(`line ${j + 1}: permissions must not grant write scope (${entry})`);
+          const isAllowedReleaseJobOidc = role === 'release' && !isTopLevel && /^id-token:\s*write$/.test(entry);
+          if (!isAllowedReleaseJobOidc) {
+            violations.push(`line ${j + 1}: permissions must not grant write scope (${entry})`);
+          }
         }
       }
       continue;
@@ -521,11 +531,13 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
   const workflowFiles = readdirSync(workflowsDir)
     .filter((name) => name.endsWith('.yml') || name.endsWith('.yaml'))
     .sort();
-  assert.ok(workflowFiles.length > 0, 'expected at least one workflow file under .github/workflows');
+  assert.ok(workflowFiles.includes('ci.yml'), 'expected .github/workflows/ci.yml');
+  assert.ok(workflowFiles.includes('publish.yml'), 'expected .github/workflows/publish.yml');
 
   for (const file of workflowFiles) {
     const content = readFileSync(join(workflowsDir, file), 'utf8');
-    const violations = findWorkflowPolicyViolations(content);
+    const role: WorkflowRole = file === 'publish.yml' ? 'release' : 'ci';
+    const violations = findWorkflowPolicyViolations(content, role);
     assert.deepEqual(violations, [], `${file} violated workflow policy:\n${violations.join('\n')}`);
   }
 
@@ -539,6 +551,7 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
       '        with:',
       '          persist-credentials: false',
     ].join('\n'),
+    'ci',
   );
   assert.ok(missingPermissions.length > 0);
 
@@ -554,8 +567,95 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
       '        with:',
       '          persist-credentials: false',
     ].join('\n'),
+    'ci',
   );
   assert.ok(writeScope.length > 0);
+
+  const ciJobIdTokenWrite = findWorkflowPolicyViolations(
+    [
+      'permissions:',
+      '  contents: read',
+      'jobs:',
+      '  t:',
+      '    permissions:',
+      '      contents: read',
+      '      id-token: write',
+      '    steps:',
+      '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+      '        with:',
+      '          persist-credentials: false',
+    ].join('\n'),
+    'ci',
+  );
+  assert.ok(ciJobIdTokenWrite.length > 0);
+
+  const releaseValidJobOidc = findWorkflowPolicyViolations(
+    [
+      'permissions:',
+      '  contents: read',
+      'jobs:',
+      '  publish:',
+      '    permissions:',
+      '      contents: read',
+      '      id-token: write',
+      '    steps:',
+      '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+      '        with:',
+      '          persist-credentials: false',
+    ].join('\n'),
+    'release',
+  );
+  assert.deepEqual(releaseValidJobOidc, []);
+
+  const releaseTopLevelIdTokenWrite = findWorkflowPolicyViolations(
+    [
+      'permissions:',
+      '  contents: read',
+      '  id-token: write',
+      'jobs:',
+      '  publish:',
+      '    steps:',
+      '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+      '        with:',
+      '          persist-credentials: false',
+    ].join('\n'),
+    'release',
+  );
+  assert.ok(releaseTopLevelIdTokenWrite.length > 0);
+
+  const releaseJobNonOidcWrite = findWorkflowPolicyViolations(
+    [
+      'permissions:',
+      '  contents: read',
+      'jobs:',
+      '  publish:',
+      '    permissions:',
+      '      contents: write',
+      '      id-token: write',
+      '    steps:',
+      '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+      '        with:',
+      '          persist-credentials: false',
+    ].join('\n'),
+    'release',
+  );
+  assert.ok(releaseJobNonOidcWrite.length > 0);
+
+  const releaseJobInlineWriteAll = findWorkflowPolicyViolations(
+    [
+      'permissions:',
+      '  contents: read',
+      'jobs:',
+      '  publish:',
+      '    permissions: write-all',
+      '    steps:',
+      '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+      '        with:',
+      '          persist-credentials: false',
+    ].join('\n'),
+    'release',
+  );
+  assert.ok(releaseJobInlineWriteAll.length > 0);
 
   const floatingTag = findWorkflowPolicyViolations(
     [
@@ -568,6 +668,7 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
       '        with:',
       '          persist-credentials: false',
     ].join('\n'),
+    'ci',
   );
   assert.ok(floatingTag.length > 0);
 
@@ -580,6 +681,7 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
       '    steps:',
       '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
     ].join('\n'),
+    'ci',
   );
   assert.ok(missingPersistFalse.length > 0);
 });
@@ -940,8 +1042,13 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
       readFileSync(join(consumerDir, 'node_modules', 'statewalk', 'package.json'), 'utf8'),
     ) as {
       readonly repository?: { readonly type?: string; readonly url?: string };
+      readonly publishConfig?: { readonly access?: string; readonly provenance?: boolean };
     };
     assert.equal(installedPkg.repository?.url, 'git+https://github.com/polku-learning/statewalk.git');
+    assert.deepEqual(installedPkg.publishConfig, {
+      access: 'public',
+      provenance: true,
+    });
 
     const prodFile = join(consumerDir, 'prod.ts');
     writeFileSync(

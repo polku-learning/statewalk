@@ -9,6 +9,10 @@
     "type": "git",
     "url": "git+https://github.com/polku-learning/statewalk.git"
   },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "engines": {
     "node": ">=22.18.0"
   },
