@@ -516,6 +516,195 @@ function findWorkflowPolicyViolations(content: string): readonly string[] {
   return violations;
 }
 
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function findDependabotPolicyViolations(content: string): readonly string[] {
+  const rawLines = content.split(/\r?\n/);
+  const lines: string[] = [];
+  let blockScalarIndent: number | undefined;
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    const indent = lineIndent(rawLine);
+    if (blockScalarIndent !== undefined) {
+      if (trimmed === '' || indent > blockScalarIndent) {
+        lines.push('');
+        continue;
+      }
+      blockScalarIndent = undefined;
+    }
+    if (trimmed === '' || trimmed.startsWith('#')) {
+      lines.push('');
+      continue;
+    }
+    const clean = stripYamlComment(rawLine);
+    lines.push(clean);
+    if (/:\s*[|>][-+]?\s*$/.test(clean)) {
+      blockScalarIndent = indent;
+    }
+  }
+
+  const violations: string[] = [];
+  let versionValue: string | undefined;
+  let updatesLineIndex: number | undefined;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === undefined || line === '') continue;
+    if (lineIndent(line) !== 0) continue;
+
+    const versionMatch = /^version:\s*(.*)$/.exec(line);
+    if (versionMatch !== null) {
+      versionValue = unquoteYamlScalar(versionMatch[1] ?? '');
+      continue;
+    }
+
+    if (/^updates:\s*$/.test(line)) {
+      updatesLineIndex = i;
+    }
+  }
+
+  if (versionValue === undefined) {
+    violations.push('missing top-level version: 2');
+  } else if (versionValue !== '2') {
+    violations.push(`top-level version must be 2 (found ${versionValue})`);
+  }
+
+  if (updatesLineIndex === undefined) {
+    violations.push('missing top-level updates block');
+    return violations;
+  }
+
+  let updatesEnd = lines.length;
+  for (let i = updatesLineIndex + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === undefined || line === '') continue;
+    if (lineIndent(line) === 0) {
+      updatesEnd = i;
+      break;
+    }
+  }
+
+  let dashIndent: number | undefined;
+  const itemStarts: number[] = [];
+  for (let i = updatesLineIndex + 1; i < updatesEnd; i++) {
+    const line = lines[i];
+    if (line === undefined || line === '') continue;
+    const indent = lineIndent(line);
+    const dashMatch = /^(\s*)-\s*(.*)$/.exec(line);
+    if (dashMatch !== null && (dashIndent === undefined || indent === dashIndent)) {
+      dashIndent = indent;
+      itemStarts.push(i);
+    }
+  }
+
+  const coveredRootEcosystems = new Set<string>();
+
+  for (let idx = 0; idx < itemStarts.length; idx++) {
+    const start = itemStarts[idx];
+    if (start === undefined) continue;
+    const end = itemStarts[idx + 1] ?? updatesEnd;
+
+    const entryLines: string[] = [];
+    for (let i = start; i < end; i++) {
+      const line = lines[i];
+      if (line === undefined || line === '') continue;
+      if (i === start) {
+        const dashMatch = /^(\s*)-\s*(.*)$/.exec(line);
+        const rest = dashMatch?.[2] ?? '';
+        if (rest !== '') {
+          entryLines.push(`${' '.repeat((dashMatch?.[1]?.length ?? 0) + 2)}${rest}`);
+        }
+        continue;
+      }
+      entryLines.push(line);
+    }
+
+    const firstEntryLine = entryLines[0];
+    if (firstEntryLine === undefined) continue;
+    const entryIndent = lineIndent(firstEntryLine);
+
+    let ecosystem: string | undefined;
+    let directory: string | undefined;
+    let scheduleInterval: string | undefined;
+    let hasValidCooldown = false;
+
+    for (let i = 0; i < entryLines.length; i++) {
+      const line = entryLines[i];
+      if (line === undefined || lineIndent(line) !== entryIndent) continue;
+      const trimmed = line.trim();
+
+      const ecoMatch = /^package-ecosystem:\s*(.+)$/.exec(trimmed);
+      if (ecoMatch !== null) {
+        ecosystem = unquoteYamlScalar(ecoMatch[1] ?? '');
+        continue;
+      }
+
+      const dirMatch = /^directory:\s*(.+)$/.exec(trimmed);
+      if (dirMatch !== null) {
+        directory = unquoteYamlScalar(dirMatch[1] ?? '');
+        continue;
+      }
+
+      if (/^schedule:\s*$/.test(trimmed)) {
+        for (let j = i + 1; j < entryLines.length; j++) {
+          const sub = entryLines[j];
+          if (sub === undefined) continue;
+          if (lineIndent(sub) <= entryIndent) break;
+          const intervalMatch = /^interval:\s*(.+)$/.exec(sub.trim());
+          if (intervalMatch !== null) {
+            scheduleInterval = unquoteYamlScalar(intervalMatch[1] ?? '');
+          }
+        }
+        continue;
+      }
+
+      if (/^cooldown:\s*$/.test(trimmed)) {
+        for (let j = i + 1; j < entryLines.length; j++) {
+          const sub = entryLines[j];
+          if (sub === undefined) continue;
+          if (lineIndent(sub) <= entryIndent) break;
+          const daysMatch = /^(?:default|semver-major|semver-minor|semver-patch)-days:\s*(.+)$/.exec(sub.trim());
+          if (daysMatch !== null && /^[1-9]\d*$/.test(unquoteYamlScalar(daysMatch[1] ?? ''))) {
+            hasValidCooldown = true;
+          }
+        }
+      }
+    }
+
+    const label = ecosystem ?? `updates[${idx}]`;
+    if (
+      scheduleInterval === undefined ||
+      !/^(?:daily|weekly|monthly|quarterly|semiannually|yearly|cron)$/.test(scheduleInterval)
+    ) {
+      violations.push(`${label}: missing or invalid schedule.interval`);
+    }
+    if (!hasValidCooldown) {
+      violations.push(`${label}: missing cooldown with positive day count`);
+    }
+    if (ecosystem !== undefined && directory === '/') {
+      coveredRootEcosystems.add(ecosystem);
+    }
+  }
+
+  for (const requiredEcosystem of ['github-actions', 'npm']) {
+    if (!coveredRootEcosystems.has(requiredEcosystem)) {
+      violations.push(`missing Dependabot update entry for ${requiredEcosystem} at directory "/"`);
+    }
+  }
+
+  return violations;
+}
+
 test('Static workflow security policy: least-privilege permissions, SHA-pinned actions, and persist-credentials: false', () => {
   const workflowsDir = resolve(REPO_ROOT, '.github/workflows');
   const workflowFiles = readdirSync(workflowsDir)
@@ -582,6 +771,159 @@ test('Static workflow security policy: least-privilege permissions, SHA-pinned a
     ].join('\n'),
   );
   assert.ok(missingPersistFalse.length > 0);
+});
+
+test('Static Dependabot policy: version 2, github-actions and npm at /, schedule.interval, and cooldown', () => {
+  const dependabotPath = resolve(REPO_ROOT, '.github/dependabot.yml');
+  assert.ok(existsSync(dependabotPath), 'expected .github/dependabot.yml to exist');
+  const content = readFileSync(dependabotPath, 'utf8');
+  const violations = findDependabotPolicyViolations(content);
+  assert.deepEqual(violations, [], `.github/dependabot.yml violated Dependabot policy:\n${violations.join('\n')}`);
+
+  const missingGithubActions = findDependabotPolicyViolations(
+    [
+      'version: 2',
+      'updates:',
+      '  - package-ecosystem: npm',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+    ].join('\n'),
+  );
+  assert.ok(missingGithubActions.length > 0);
+
+  const missingNpm = findDependabotPolicyViolations(
+    [
+      'version: 2',
+      'updates:',
+      '  - package-ecosystem: github-actions',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+    ].join('\n'),
+  );
+  assert.ok(missingNpm.length > 0);
+
+  const wrongDirectory = findDependabotPolicyViolations(
+    [
+      'version: 2',
+      'updates:',
+      '  - package-ecosystem: github-actions',
+      '    directory: "/sub"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+      '  - package-ecosystem: npm',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+    ].join('\n'),
+  );
+  assert.ok(wrongDirectory.length > 0);
+
+  const missingScheduleInterval = findDependabotPolicyViolations(
+    [
+      'version: 2',
+      'updates:',
+      '  - package-ecosystem: github-actions',
+      '    directory: "/"',
+      '    schedule:',
+      '      day: monday',
+      '    cooldown:',
+      '      default-days: 7',
+      '  - package-ecosystem: npm',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+    ].join('\n'),
+  );
+  assert.ok(missingScheduleInterval.length > 0);
+
+  const missingCooldown = findDependabotPolicyViolations(
+    [
+      'version: 2',
+      'updates:',
+      '  - package-ecosystem: github-actions',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '  - package-ecosystem: npm',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+    ].join('\n'),
+  );
+  assert.ok(missingCooldown.length > 0);
+
+  const zeroCooldown = findDependabotPolicyViolations(
+    [
+      'version: 2',
+      'updates:',
+      '  - package-ecosystem: github-actions',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 0',
+      '  - package-ecosystem: npm',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+    ].join('\n'),
+  );
+  assert.ok(zeroCooldown.length > 0);
+
+  const invalidVersion = findDependabotPolicyViolations(
+    [
+      'version: 1',
+      'updates:',
+      '  - package-ecosystem: github-actions',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+      '  - package-ecosystem: npm',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+    ].join('\n'),
+  );
+  assert.ok(invalidVersion.length > 0);
+
+  const missingVersion = findDependabotPolicyViolations(
+    [
+      'updates:',
+      '  - package-ecosystem: github-actions',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+      '  - package-ecosystem: npm',
+      '    directory: "/"',
+      '    schedule:',
+      '      interval: weekly',
+      '    cooldown:',
+      '      default-days: 7',
+    ].join('\n'),
+  );
+  assert.ok(missingVersion.length > 0);
 });
 
 test('CLI statewalk check & --write end-to-end with extensionless TS imports, lock summary, orphan lockfiles, multi-model rejection, and exit codes', () => {
