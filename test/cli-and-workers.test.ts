@@ -892,6 +892,112 @@ test('CLI statewalk check & --write end-to-end with extensionless TS imports, lo
   }
 });
 
+test('CLI relative specifier resolution matrix covers dot-segmented files, directory barrels, extensionless JS, suffixes, TS-before-JS precedence, and exit 2 failures', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-resolve-matrix-'));
+  try {
+    mkdirSync(join(dir, 'nested'), { recursive: true });
+    mkdirSync(join(dir, 'sub'), { recursive: true });
+    mkdirSync(join(dir, 'v1.0'), { recursive: true });
+    mkdirSync(join(dir, 'dual-dir'), { recursive: true });
+
+    const tsInc = 'export function inc(n: number): number {\n  return n + 1;\n}\n';
+    const jsInc = 'export function inc(n) {\n  return n + 1;\n}\n';
+    const cjsInc = 'exports.inc = function inc(n) {\n  return n + 1;\n};\n';
+    const ctsInc = 'exports.inc = function inc(n: number): number {\n  return n + 1;\n};\n';
+    const jsBadInc = 'export function inc(n) {\n  return n + 100;\n}\n';
+
+    writeFileSync(join(dir, 'prod.ts'), tsInc, 'utf8');
+    writeFileSync(join(dir, 'mod.mts'), tsInc, 'utf8');
+    writeFileSync(join(dir, 'mod.cts'), ctsInc, 'utf8');
+    writeFileSync(join(dir, 'auth.service.ts'), tsInc, 'utf8');
+    writeFileSync(join(dir, 'index.ts'), tsInc, 'utf8');
+    writeFileSync(join(dir, 'sub', 'index.ts'), tsInc, 'utf8');
+    writeFileSync(join(dir, 'v1.0', 'index.ts'), tsInc, 'utf8');
+    writeFileSync(join(dir, 'js-helper.js'), jsInc, 'utf8');
+    writeFileSync(join(dir, 'mjs-helper.mjs'), jsInc, 'utf8');
+    writeFileSync(join(dir, 'cjs-helper.cjs'), cjsInc, 'utf8');
+    writeFileSync(join(dir, 'dual.ts'), tsInc, 'utf8');
+    writeFileSync(join(dir, 'dual.js'), jsBadInc, 'utf8');
+    writeFileSync(join(dir, 'dual-dir', 'index.ts'), tsInc, 'utf8');
+    writeFileSync(join(dir, 'dual-dir', 'index.js'), jsBadInc, 'utf8');
+    writeFileSync(join(dir, 'missing.ts.ts'), tsInc, 'utf8');
+
+    const cases: readonly {
+      readonly name: string;
+      readonly modelRelPath: string;
+      readonly specifier: string;
+      readonly expectedStatus: 0 | 2;
+    }[] = [
+      { name: 'extensionless TS', modelRelPath: 'c1.model.ts', specifier: './prod', expectedStatus: 0 },
+      { name: 'NodeNext .js to .ts', modelRelPath: 'c2.model.ts', specifier: './prod.js', expectedStatus: 0 },
+      { name: 'NodeNext .mjs to .mts', modelRelPath: 'c3.model.ts', specifier: './mod.mjs', expectedStatus: 0 },
+      { name: 'NodeNext .cjs to .cts', modelRelPath: 'c4.model.ts', specifier: './mod.cjs', expectedStatus: 0 },
+      { name: 'dot-segmented TS filename', modelRelPath: 'c5.model.ts', specifier: './auth.service', expectedStatus: 0 },
+      { name: 'dot-segmented TS filename with query', modelRelPath: 'c6.model.ts', specifier: './auth.service?v=1', expectedStatus: 0 },
+      { name: 'dot-segmented TS filename with hash', modelRelPath: 'c7.model.ts', specifier: './auth.service#frag', expectedStatus: 0 },
+      { name: 'NodeNext .js with query', modelRelPath: 'c8.model.ts', specifier: './prod.js?v=1', expectedStatus: 0 },
+      { name: 'bare dot directory barrel', modelRelPath: 'c9.model.ts', specifier: '.', expectedStatus: 0 },
+      { name: 'parent dot-dot directory barrel', modelRelPath: 'nested/c10.model.ts', specifier: '..', expectedStatus: 0 },
+      { name: 'nested directory barrel', modelRelPath: 'c11.model.ts', specifier: './sub', expectedStatus: 0 },
+      { name: 'trailing-slash directory barrel', modelRelPath: 'c12.model.ts', specifier: './sub/', expectedStatus: 0 },
+      { name: 'dotted directory barrel', modelRelPath: 'c13.model.ts', specifier: './v1.0', expectedStatus: 0 },
+      { name: 'dotted directory trailing-slash barrel', modelRelPath: 'c14.model.ts', specifier: './v1.0/', expectedStatus: 0 },
+      { name: 'extensionless .js module', modelRelPath: 'c15.model.ts', specifier: './js-helper', expectedStatus: 0 },
+      { name: 'extensionless .mjs module', modelRelPath: 'c16.model.ts', specifier: './mjs-helper', expectedStatus: 0 },
+      { name: 'extensionless .cjs module', modelRelPath: 'c17.model.ts', specifier: './cjs-helper', expectedStatus: 0 },
+      { name: 'TS-before-JS file precedence', modelRelPath: 'c18.model.ts', specifier: './dual', expectedStatus: 0 },
+      { name: 'TS-before-JS directory index precedence', modelRelPath: 'c19.model.ts', specifier: './dual-dir/', expectedStatus: 0 },
+      { name: 'missing relative module', modelRelPath: 'c20.model.ts', specifier: './missing', expectedStatus: 2 },
+      { name: 'explicit .ts typo', modelRelPath: 'c21.model.ts', specifier: './missing.ts', expectedStatus: 2 },
+      { name: 'uninstalled bare package', modelRelPath: 'c22.model.ts', specifier: 'nonexistent-pkg-statewalk-test', expectedStatus: 2 },
+    ];
+
+    for (const tc of cases) {
+      const modelFile = join(dir, tc.modelRelPath);
+      writeFileSync(
+        modelFile,
+        [
+          `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+          `import * as prodMod from ${JSON.stringify(tc.specifier)};`,
+          'const prod = uses(prodMod);',
+          'export default model({',
+          '  subjects: { counter: prod },',
+          '  init: [{ n: 0 }],',
+          '  actions: {',
+          '    step: {',
+          '      when: (w) => w.n < 2,',
+          '      next: (w) => ({ n: prod.inc(w.n) }),',
+          '    },',
+          '  },',
+          '  invariants: {',
+          '    bounded: { claim: "n never exceeds 2", holds: (w) => w.n <= 2 },',
+          '  },',
+          '  terminal: (w) => w.n === 2,',
+          '  faults: {',
+          '    jump: { swap: { "counter.inc": (n: number) => n + 5 }, breaks: ["bounded"] },',
+          '  },',
+          '});',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      if (tc.expectedStatus === 0) {
+        const writeRes = runCli(['check', modelFile, '--write'], dir);
+        assert.equal(writeRes.status, 0, `${tc.name} (--write): ${writeRes.stderr}`);
+        const checkRes = runCli(['check', modelFile], dir);
+        assert.equal(checkRes.status, 0, `${tc.name} (check): ${checkRes.stderr}`);
+      } else {
+        const failRes = runCli(['check', modelFile], dir);
+        assert.equal(failRes.status, 2, `${tc.name}: expected exit 2, got ${failRes.status}\n${failRes.stderr}`);
+        assert.match(failRes.stderr, /FAIL .*: failed to import/, `${tc.name}: ${failRes.stderr}`);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, repository metadata, strict tsc consumer, and packed CLI', () => {
   const rootTmp = mkdtempSync(join(tmpdir(), 'statewalk-pack-'));
   try {
@@ -1064,6 +1170,68 @@ test('Real npm pack .tgz end-to-end smoke test: clean build, allowlist, reposito
 
     const checkRes = runCmd(binPath, ['check'], consumerDir);
     assert.equal(checkRes.status, 0, checkRes.stderr);
+
+    const resolverDir = join(consumerDir, 'resolver-smoke');
+    mkdirSync(resolverDir, { recursive: true });
+    writeFileSync(
+      join(resolverDir, 'auth.service.ts'),
+      'export function inc(n: number): number {\n  return n + 1;\n}\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(resolverDir, 'index.ts'),
+      'export function bump(n: number): number {\n  return n + 1;\n}\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(resolverDir, 'js-helper.js'),
+      'export function step(n) {\n  return n + 1;\n}\n',
+      'utf8',
+    );
+    const resolverModel = join(resolverDir, 'bundler-imports.model.ts');
+    writeFileSync(
+      resolverModel,
+      [
+        'import { model, uses } from "statewalk";',
+        'import * as authMod from "./auth.service";',
+        'import * as barrelMod from ".";',
+        'import * as jsMod from "./js-helper";',
+        'const auth = uses(authMod);',
+        'const barrel = uses(barrelMod);',
+        'const jsHelper = uses(jsMod);',
+        'export default model({',
+        '  subjects: { auth, barrel, jsHelper },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    viaAuth: {',
+        '      when: (w) => w.n === 0,',
+        '      next: (w) => ({ n: auth.inc(w.n) }),',
+        '    },',
+        '    viaBarrel: {',
+        '      when: (w) => w.n === 1,',
+        '      next: (w) => ({ n: barrel.bump(w.n) }),',
+        '    },',
+        '    viaJs: {',
+        '      when: (w) => w.n === 2,',
+        '      next: (w) => ({ n: jsHelper.step(w.n) }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    bounded: { claim: "n never exceeds 3", holds: (w) => w.n <= 3 },',
+        '  },',
+        '  terminal: (w) => w.n === 3,',
+        '  faults: {',
+        '    jump: { swap: { "auth.inc": (n: number) => n + 5 }, breaks: ["bounded"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const packResolverWrite = runCmd(binPath, ['check', resolverModel, '--write'], consumerDir);
+    assert.equal(packResolverWrite.status, 0, packResolverWrite.stderr);
+    const packResolverCheck = runCmd(binPath, ['check', resolverModel], consumerDir);
+    assert.equal(packResolverCheck.status, 0, packResolverCheck.stderr);
 
     const subPkgDir = join(consumerDir, 'packages', 'sub');
     mkdirSync(subPkgDir, { recursive: true });
