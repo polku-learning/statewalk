@@ -162,12 +162,19 @@ export type FailureKind =
   | 'vacuity'
   | 'fault'
   | 'limit';
-export type CheckFailure<W = JsonValue> = {
-  readonly kind: FailureKind;
-  readonly message: string;
-  readonly property?: string;
-  readonly trace?: Trace<W>;
-};
+export type CheckFailure<W = JsonValue> =
+  | {
+      readonly kind: 'limit';
+      readonly message: string;
+      readonly property?: string;
+      readonly trace: Trace<W>;
+    }
+  | {
+      readonly kind: Exclude<FailureKind, 'limit'>;
+      readonly message: string;
+      readonly property?: string;
+      readonly trace?: Trace<W>;
+    };
 export type FaultReport<W = JsonValue> = {
   readonly broken: readonly string[];
   readonly violations: Readonly<Record<string, PropertyViolation<W>>>;
@@ -869,7 +876,7 @@ function explore<W>(
     keyToId!.set(key, id);
   };
 
-  const fail: (kind: FailureKind, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
+  const fail: (kind: Exclude<FailureKind, 'limit'>, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
     throw new AbortExplore<W>({
       kind,
       message,
@@ -911,7 +918,19 @@ function explore<W>(
     }
   };
   const addNode = (state: W, key: string, parentId: number | null, viaStep: TraceStep | null): number => {
-    if (nodes.length >= maxStates) fail('limit', `State space exceeded maxStates (${maxStates})`);
+    if (nodes.length >= maxStates) {
+      const trace: Trace<W> =
+        parentId !== null
+          ? buildTrace(nodes, parentId, viaStep ?? undefined, faultName)
+          : faultName !== undefined
+            ? { init: state, steps: [], fault: faultName }
+            : { init: state, steps: [] };
+      throw new AbortExplore<W>({
+        kind: 'limit',
+        message: `State space exceeded maxStates (${maxStates})`,
+        trace,
+      });
+    }
     const id = nodes.length;
     nodes.push({ id, state, key, parentId, viaStep });
     recordNodeKey(key, id);
@@ -1431,7 +1450,12 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken, false));
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
-          failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
+          const message = `Fault "${faultName}" failed: ${f.message}`;
+          if (f.kind === 'limit') {
+            failures.push({ kind: 'limit', message, trace: f.trace });
+          } else {
+            failures.push({ kind: f.kind, message, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
+          }
         }
       }
       const broken: string[] = [];
