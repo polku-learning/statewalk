@@ -320,6 +320,16 @@ function formatErrorPath(label: string, path: readonly PathSegment[]): string {
   return out;
 }
 
+function isInlineAsciiString(value: string): boolean {
+  const len = value.length;
+  if (len > 24) return false;
+  for (let i = 0; i < len; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c < 32 || c > 126 || c === 34 || c === 44 || c === 93 || c === 125) return false;
+  }
+  return true;
+}
+
 class StateKeyInterner {
   private readonly stringTokens = new Map<string, string>();
   private readonly shapeTokens = new Map<string, string>();
@@ -327,6 +337,7 @@ class StateKeyInterner {
   private readonly chunkTokens = new Map<string, string>();
 
   encodeString(value: string): string {
+    if (isInlineAsciiString(value)) return `"${value}"`;
     let token = this.stringTokens.get(value);
     if (token === undefined) {
       token = `s${this.stringTokens.size.toString(36)}`;
