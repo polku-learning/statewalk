@@ -697,4 +697,88 @@ test('Canonical key equivalence across -0, __proto__, empty objects, nested arra
   assert.equal(Object.prototype.hasOwnProperty.call(rep.finalState, '__proto__'), true);
 });
 
+test('Structural interning never merges distinct mixed JSON types, arrays vs objects, or non-Latin-1 keys/values', () => {
+  type DiscriminatedJsonState = {
+    readonly variant: JsonValue;
+    readonly meta: Readonly<Record<string, JsonValue>>;
+  };
+
+  const variants: readonly JsonValue[] = [
+    0,
+    '0',
+    false,
+    'false',
+    true,
+    'true',
+    null,
+    'null',
+    [],
+    {},
+    [0],
+    { '0': 0 },
+    ['\u20ac,:', 'a:b'],
+    { '\u20ac,:': 'a:b' },
+    { 'a,b': [1, 2] },
+    { a: 1, b: 2 },
+  ];
+
+  const makeVariantState = (idx: number, reverseMeta: boolean): DiscriminatedJsonState => {
+    const v = variants[idx] ?? 'overflow';
+    const meta: Record<string, JsonValue> = reverseMeta
+      ? { '\u20ac_price': idx === 0 ? -0 : idx, tag: idx % 2 === 0 ? '\u20acEUR' : 'USD' }
+      : { tag: idx % 2 === 0 ? '\u20acEUR' : 'USD', '\u20ac_price': idx };
+    return { variant: v, meta };
+  };
+
+  const makeModel = (): Model<DiscriminatedJsonState> => {
+    const sub = uses(oracleSub);
+    let parity = 0;
+    return model<DiscriminatedJsonState>({
+      subjects: { sub },
+      init: [makeVariantState(0, false)],
+      actions: {
+        nextVariant: {
+          when: (w) => (w.meta['\u20ac_price'] as number) < variants.length - 1,
+          next: (w) => {
+            parity += 1;
+            const nextIdx = sub.inc(w.meta['\u20ac_price'] as number);
+            return makeVariantState(nextIdx, parity % 2 === 1);
+          },
+        },
+        wrap: {
+          when: (w) => (w.meta['\u20ac_price'] as number) === variants.length - 1,
+          next: () => makeVariantState(0, true),
+        },
+      },
+      invariants: {
+        validPrice: {
+          claim: 'price in [0, variants.length)',
+          holds: (w) => {
+            const p = w.meta['\u20ac_price'];
+            return typeof p === 'number' && !Object.is(p, -0) && p >= 0 && p < variants.length;
+          },
+        },
+      },
+      reachable: {
+        canWrap: {
+          claim: 'every variant can reach index 0',
+          goal: (w) => w.meta['\u20ac_price'] === 0 && w.variant === 0,
+        },
+      },
+      faults: {
+        overflow: {
+          swap: { 'sub.inc': (n: number) => n + 100 },
+          breaks: ['validPrice', 'canWrap'],
+        },
+      },
+    });
+  };
+
+  const res = check(makeModel());
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.states, variants.length);
+  assert.equal(res.edges, variants.length);
+  assert.equal(assertAllCounterexamplesRoundTrip('mixed-json-types', makeModel), 3);
+});
+
 

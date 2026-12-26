@@ -148,6 +148,165 @@ test('Live heap per state stays bounded and flat under 24 duplicate multi-edges 
   );
 });
 
+function measureStructuredHeap(config: {
+  readonly states: number;
+  readonly mode: 'check' | 'replay';
+  readonly fieldCount: number;
+  readonly fieldLen: number;
+  readonly unicode: boolean;
+}): {
+  readonly outcome: string;
+  readonly jsonChars: number;
+  readonly liveDeltaBytes: number;
+  readonly liveBytesPerState: number;
+} {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'statewalk-struct-mem-'));
+  try {
+    const subjectPath = join(tmpDir, 'struct-subject.mjs');
+    writeFileSync(
+      subjectPath,
+      [
+        'export function step(id, n) {',
+        '  return (id + 1) % n;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const script = [
+      `import { check, model, replay, uses } from ${JSON.stringify(DIST_INDEX)};`,
+      `import * as structSub from ${JSON.stringify(subjectPath)};`,
+      'const cfg = JSON.parse(process.argv[1]);',
+      'const N = cfg.states;',
+      'const prefix = cfg.unicode ? "\\u20ac" : "a";',
+      'const fields = [];',
+      'for (let i = 0; i < cfg.fieldCount; i += 1) {',
+      '  const pad = "v".repeat(Math.max(0, cfg.fieldLen - 2));',
+      '  fields.push([prefix + "0" + pad, prefix + "1" + pad]);',
+      '}',
+      'const nestedMeta = [',
+      '  { region: prefix + "eu-west-1", tier: "pro", tags: ["alpha", "beta", prefix + "gamma"] },',
+      '  { region: prefix + "us-east-1", tier: "enterprise", tags: ["delta", "epsilon", prefix + "zeta"] },',
+      '];',
+      'function makeState(id) {',
+      '  const parity = id & 1;',
+      '  const obj = { id, meta: nestedMeta[parity] };',
+      '  for (let i = 0; i < cfg.fieldCount; i += 1) {',
+      '    obj["f" + String(i).padStart(2, "0")] = fields[i][parity];',
+      '  }',
+      '  return obj;',
+      '}',
+      'const jsonChars = JSON.stringify(makeState(N - 1)).length;',
+      'let livePeak = 0;',
+      'globalThis.gc();',
+      'globalThis.gc();',
+      'const baseHeap = process.memoryUsage().heapUsed;',
+      'const sub = uses(structSub);',
+      'const m = model({',
+      '  subjects: { sub },',
+      '  init: [makeState(0)],',
+      '  maxStates: N + 10,',
+      '  actions: {',
+      '    advance: {',
+      '      when: (w) => w.id < N - 1,',
+      '      next: (w) => makeState(sub.step(w.id, N)),',
+      '    },',
+      '    wrap: {',
+      '      when: (w) => w.id === N - 1,',
+      '      next: (w) => makeState(sub.step(w.id, N)),',
+      '    },',
+      '  },',
+      '  invariants: {',
+      '    inRange: {',
+      '      claim: "id in [0, N)",',
+      '      holds: (w) => {',
+      '        if (w.id === N - 1) {',
+      '          globalThis.gc();',
+      '          globalThis.gc();',
+      '          const live = process.memoryUsage().heapUsed;',
+      '          if (live > livePeak) livePeak = live;',
+      '        }',
+      '        return w.id >= 0 && w.id < N;',
+      '      },',
+      '    },',
+      '  },',
+      '  ...(cfg.mode === "replay" ? { reachable: { unreachableGoal: { claim: "unreachable", goal: (w) => {',
+      '    if (w.id === N - 1) {',
+      '      globalThis.gc();',
+      '      globalThis.gc();',
+      '      const live = process.memoryUsage().heapUsed;',
+      '      if (live > livePeak) livePeak = live;',
+      '    }',
+      '    return w.id === -1;',
+      '  } } } } : {}),',
+      '  faults: {',
+      '    outOfRange: { swap: { "sub.step": () => N + 5 }, breaks: ["inRange"] },',
+      '  },',
+      '});',
+      'const outcome = cfg.mode === "check" ? check(m).verdict : replay(m, { init: makeState(0), steps: [] }).status;',
+      'const liveDeltaBytes = Math.max(0, livePeak - baseHeap);',
+      'process.stdout.write(JSON.stringify({',
+      '  outcome,',
+      '  jsonChars,',
+      '  liveDeltaBytes,',
+      '  liveBytesPerState: Math.round(liveDeltaBytes / N),',
+      '}));',
+    ].join('\n');
+
+    const raw = execFileSync(execPath, ['--expose-gc', '--input-type=module', '-e', script, JSON.stringify(config)], {
+      encoding: 'utf8',
+    });
+    return JSON.parse(raw) as {
+      readonly outcome: string;
+      readonly jsonChars: number;
+      readonly liveDeltaBytes: number;
+      readonly liveBytesPerState: number;
+    };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+test('Structured 1-2 KB state key retention stays compact and UTF-16 invariant across check() and replay()', () => {
+  const N = 8_000;
+  const check1kAscii = measureStructuredHeap({ states: N, mode: 'check', fieldCount: 16, fieldLen: 52, unicode: false });
+  const check1kUnicode = measureStructuredHeap({ states: N, mode: 'check', fieldCount: 16, fieldLen: 52, unicode: true });
+  const check2kAscii = measureStructuredHeap({ states: N, mode: 'check', fieldCount: 32, fieldLen: 52, unicode: false });
+  const replay2kAscii = measureStructuredHeap({ states: N, mode: 'replay', fieldCount: 32, fieldLen: 52, unicode: false });
+  const replay1kUnicode = measureStructuredHeap({ states: N, mode: 'replay', fieldCount: 16, fieldLen: 52, unicode: true });
+
+  assert.equal(check1kAscii.outcome, 'verified');
+  assert.equal(check1kUnicode.outcome, 'verified');
+  assert.equal(check2kAscii.outcome, 'verified');
+  assert.equal(replay2kAscii.outcome, 'violated');
+  assert.equal(replay1kUnicode.outcome, 'violated');
+
+  assert.ok(check1kAscii.jsonChars >= 1000, `Expected >=1000-char 1KB state, got ${check1kAscii.jsonChars}`);
+  assert.ok(check2kAscii.jsonChars >= 1900, `Expected >=1900-char 2KB state, got ${check2kAscii.jsonChars}`);
+
+  assert.ok(
+    check2kAscii.liveBytesPerState < 600,
+    `Expected compact check() retention (<600 B/state) for 2KB structured states, got ${check2kAscii.liveBytesPerState} B/state`,
+  );
+  assert.ok(
+    replay2kAscii.liveBytesPerState < 600,
+    `Expected compact replay() retention (<600 B/state) for 2KB structured states, got ${replay2kAscii.liveBytesPerState} B/state`,
+  );
+  assert.ok(
+    check1kUnicode.liveBytesPerState < 600,
+    `Expected UTF-16 invariant check() retention (<600 B/state) for U+20AC 1KB states, got ${check1kUnicode.liveBytesPerState} B/state`,
+  );
+  assert.ok(
+    replay1kUnicode.liveBytesPerState < 600,
+    `Expected UTF-16 invariant replay() retention (<600 B/state) for U+20AC 1KB states, got ${replay1kUnicode.liveBytesPerState} B/state`,
+  );
+  assert.ok(
+    Math.abs(check1kUnicode.liveBytesPerState - check1kAscii.liveBytesPerState) < 250,
+    `Expected no V8 UTF-16 doubling on U+20AC states (ascii=${check1kAscii.liveBytesPerState} B/state, unicode=${check1kUnicode.liveBytesPerState} B/state)`,
+  );
+});
+
 test('Multi-init reachable violations, duplicate multi-edges, and action-order mismatch hard-failure precedence remain exact', () => {
   type MultiState = { readonly branch: number; readonly step: number };
 

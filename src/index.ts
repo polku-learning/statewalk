@@ -320,26 +320,98 @@ function formatErrorPath(label: string, path: readonly PathSegment[]): string {
   return out;
 }
 
+class StateKeyInterner {
+  private readonly stringTokens = new Map<string, string>();
+  private readonly shapeTokens = new Map<string, string>();
+  private readonly subtreeTokens = new Map<string, string>();
+  private readonly chunkTokens = new Map<string, string>();
+
+  encodeString(value: string): string {
+    let token = this.stringTokens.get(value);
+    if (token === undefined) {
+      token = `s${this.stringTokens.size.toString(36)}`;
+      this.stringTokens.set(value, token);
+    }
+    return token;
+  }
+
+  private internSubtree(raw: string): string {
+    let token = this.subtreeTokens.get(raw);
+    if (token === undefined) {
+      token = `r${this.subtreeTokens.size.toString(36)}`;
+      this.subtreeTokens.set(raw, token);
+    }
+    return token;
+  }
+
+  private compactChildren(childKeys: readonly string[]): string {
+    const len = childKeys.length;
+    if (len <= 8) return childKeys.join(',');
+    const parts: string[] = [];
+    let i = 0;
+    for (; i + 8 <= len; i += 8) {
+      let chunk = childKeys[i]!;
+      for (let j = 1; j < 8; j += 1) {
+        chunk += `,${childKeys[i + j]!}`;
+      }
+      let token = this.chunkTokens.get(chunk);
+      if (token === undefined) {
+        token = `k${this.chunkTokens.size.toString(36)}`;
+        this.chunkTokens.set(chunk, token);
+      }
+      parts.push(token);
+    }
+    for (; i < len; i += 1) {
+      parts.push(childKeys[i]!);
+    }
+    return parts.join(',');
+  }
+
+  encodeArray(childKeys: readonly string[], internSelf: boolean): string {
+    if (childKeys.length === 0) return 'A';
+    const raw = `[${this.compactChildren(childKeys)}]`;
+    return internSelf ? this.internSubtree(raw) : raw;
+  }
+
+  encodeObject(sortedKeys: readonly string[], sortedChildKeys: readonly string[], internSelf: boolean): string {
+    if (sortedKeys.length === 0) return 'O';
+    let shapeSig = '';
+    for (let i = 0; i < sortedKeys.length; i += 1) {
+      if (i > 0) shapeSig += ',';
+      shapeSig += this.encodeString(sortedKeys[i]!);
+    }
+    let shapeToken = this.shapeTokens.get(shapeSig);
+    if (shapeToken === undefined) {
+      shapeToken = this.shapeTokens.size.toString(36);
+      this.shapeTokens.set(shapeSig, shapeToken);
+    }
+    const raw = `{${shapeToken}:${this.compactChildren(sortedChildKeys)}}`;
+    return internSelf ? this.internSubtree(raw) : raw;
+  }
+}
+
 function freezeAndKeyValue(
   value: unknown,
   path: PathSegment[],
   label: string,
   seen: Set<object>,
+  interner: StateKeyInterner,
+  internRoot = false,
 ): { readonly value: unknown; readonly key: string } {
-  if (value === null) return { value: null, key: 'null' };
-  if (typeof value === 'boolean') return { value, key: value ? 'true' : 'false' };
-  if (typeof value === 'string') return { value, key: JSON.stringify(value) };
+  if (value === null) return { value: null, key: 'n' };
+  if (typeof value === 'boolean') return { value, key: value ? 't' : 'f' };
+  if (typeof value === 'string') return { value, key: interner.encodeString(value) };
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new Error(`Non-finite number at ${formatErrorPath(label, path)}: ${String(value)}`);
     const normalized = Object.is(value, -0) ? 0 : value;
-    return { value: normalized, key: String(normalized) };
+    return { value: normalized, key: `d${String(normalized)}` };
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     seen.add(value);
     const len = value.length;
     const out: unknown[] = new Array(len);
-    let key = '[';
+    const childKeys: string[] = new Array(len);
     for (let i = 0; i < len; i += 1) {
       const desc = Object.getOwnPropertyDescriptor(value, i);
       if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
@@ -347,14 +419,13 @@ function freezeAndKeyValue(
         throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
       }
       path.push(i);
-      const child = freezeAndKeyValue(desc.value, path, label, seen);
+      const child = freezeAndKeyValue(desc.value, path, label, seen, interner);
       path.pop();
       out[i] = child.value;
-      if (i > 0) key += ',';
-      key += child.key;
+      childKeys[i] = child.key;
     }
     seen.delete(value);
-    return { value: Object.freeze(out), key: `${key}]` };
+    return { value: Object.freeze(out), key: interner.encodeArray(childKeys, internRoot || path.length > 0) };
   }
   if (isPlainObject(value)) {
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
@@ -365,7 +436,7 @@ function freezeAndKeyValue(
     const dst: Record<string, unknown> = {};
     if (len === 0) {
       seen.delete(value);
-      return { value: Object.freeze(dst), key: '{}' };
+      return { value: Object.freeze(dst), key: 'O' };
     }
     const childKeys: string[] = new Array(len);
     let isSorted = true;
@@ -378,7 +449,7 @@ function freezeAndKeyValue(
         throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${k}`);
       }
       path.push(k);
-      const child = freezeAndKeyValue(desc.value, path, label, seen);
+      const child = freezeAndKeyValue(desc.value, path, label, seen, interner);
       path.pop();
       if (k === '__proto__') {
         Object.defineProperty(dst, k, {
@@ -393,45 +464,54 @@ function freezeAndKeyValue(
       childKeys[i] = child.key;
     }
     seen.delete(value);
-    let key = '{';
+    const internSelf = internRoot || path.length > 0;
     if (isSorted) {
-      for (let i = 0; i < len; i += 1) {
-        if (i > 0) key += ',';
-        key += `${JSON.stringify(keys[i]!)}:${childKeys[i]!}`;
-      }
-    } else {
-      const order: number[] = new Array(len);
-      for (let i = 0; i < len; i += 1) order[i] = i;
-      order.sort((a, b) => (keys[a]! < keys[b]! ? -1 : keys[a]! > keys[b]! ? 1 : 0));
-      for (let i = 0; i < len; i += 1) {
-        const idx = order[i]!;
-        if (i > 0) key += ',';
-        key += `${JSON.stringify(keys[idx]!)}:${childKeys[idx]!}`;
-      }
+      return { value: Object.freeze(dst), key: interner.encodeObject(keys, childKeys, internSelf) };
     }
-    return { value: Object.freeze(dst), key: `${key}}` };
+    const order: number[] = new Array(len);
+    for (let i = 0; i < len; i += 1) order[i] = i;
+    order.sort((a, b) => (keys[a]! < keys[b]! ? -1 : keys[a]! > keys[b]! ? 1 : 0));
+    const sortedKeys: string[] = new Array(len);
+    const sortedValues: string[] = new Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const idx = order[i]!;
+      sortedKeys[i] = keys[idx]!;
+      sortedValues[i] = childKeys[idx]!;
+    }
+    return { value: Object.freeze(dst), key: interner.encodeObject(sortedKeys, sortedValues, internSelf) };
   }
   throw new Error(`Non-JSON value at ${formatErrorPath(label, path)}: ${Object.prototype.toString.call(value)}`);
 }
 
-function freezeAndKey<T>(value: T, label: string): { readonly value: T; readonly key: string } {
-  const res = freezeAndKeyValue(value, [], label, new Set<object>());
+function freezeAndKey<T>(
+  value: T,
+  label: string,
+  interner: StateKeyInterner,
+  internRoot = false,
+): { readonly value: T; readonly key: string } {
+  const res = freezeAndKeyValue(value, [], label, new Set<object>(), interner, internRoot);
   return { value: res.value as T, key: res.key };
 }
 
-function validateAndKeyValue(value: unknown, path: PathSegment[], label: string, seen: Set<object>): string {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'string') return JSON.stringify(value);
+function validateAndKeyValue(
+  value: unknown,
+  path: PathSegment[],
+  label: string,
+  seen: Set<object>,
+  interner: StateKeyInterner,
+): string {
+  if (value === null) return 'n';
+  if (typeof value === 'boolean') return value ? 't' : 'f';
+  if (typeof value === 'string') return interner.encodeString(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new Error(`Non-finite number at ${formatErrorPath(label, path)}: ${String(value)}`);
-    return Object.is(value, -0) ? '0' : String(value);
+    return `d${Object.is(value, -0) ? '0' : String(value)}`;
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     seen.add(value);
     const len = value.length;
-    let key = '[';
+    const childKeys: string[] = new Array(len);
     for (let i = 0; i < len; i += 1) {
       const desc = Object.getOwnPropertyDescriptor(value, i);
       if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
@@ -439,22 +519,25 @@ function validateAndKeyValue(value: unknown, path: PathSegment[], label: string,
         throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
       }
       path.push(i);
-      const childKey = validateAndKeyValue(desc.value, path, label, seen);
+      childKeys[i] = validateAndKeyValue(desc.value, path, label, seen, interner);
       path.pop();
-      if (i > 0) key += ',';
-      key += childKey;
     }
     seen.delete(value);
-    return `${key}]`;
+    return interner.encodeArray(childKeys, path.length > 0);
   }
   if (isPlainObject(value)) {
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
     seen.add(value);
     const keys = Object.keys(value);
-    if (keys.length > 1) keys.sort();
-    let key = '{';
-    for (let i = 0; i < keys.length; i += 1) {
+    const len = keys.length;
+    if (len === 0) {
+      seen.delete(value);
+      return 'O';
+    }
+    if (len > 1) keys.sort();
+    const childKeys: string[] = new Array(len);
+    for (let i = 0; i < len; i += 1) {
       const k = keys[i]!;
       const desc = Object.getOwnPropertyDescriptor(value, k);
       if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
@@ -462,31 +545,30 @@ function validateAndKeyValue(value: unknown, path: PathSegment[], label: string,
         throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${k}`);
       }
       path.push(k);
-      const childKey = validateAndKeyValue(desc.value, path, label, seen);
+      childKeys[i] = validateAndKeyValue(desc.value, path, label, seen, interner);
       path.pop();
-      if (i > 0) key += ',';
-      key += `${JSON.stringify(k)}:${childKey}`;
     }
     seen.delete(value);
-    return `${key}}`;
+    return interner.encodeObject(keys, childKeys, path.length > 0);
   }
   throw new Error(`Non-JSON value at ${formatErrorPath(label, path)}: ${Object.prototype.toString.call(value)}`);
 }
 
-function validateAndKey(value: unknown, label: string): string {
-  return validateAndKeyValue(value, [], label, new Set<object>());
+function validateAndKey(value: unknown, label: string, interner: StateKeyInterner): string {
+  return validateAndKeyValue(value, [], label, new Set<object>(), interner);
 }
 
 function freezeAndDeduplicateParams(
   rawParams: readonly unknown[],
   label: string,
+  interner: StateKeyInterner,
 ): { readonly params: readonly unknown[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
   const seen = new Set<object>([rawParams]);
   const path: PathSegment[] = [];
   const unique: unknown[] = [];
   const itemKeys = new Set<string>();
   const len = rawParams.length;
-  let fullKey = '[';
+  const childKeys: string[] = new Array(len);
   for (let i = 0; i < len; i += 1) {
     const desc = Object.getOwnPropertyDescriptor(rawParams, i);
     if (desc === undefined) throw new Error(`Sparse array hole at ${label}[${i}]`);
@@ -494,17 +576,16 @@ function freezeAndDeduplicateParams(
       throw new Error(`Accessor property not allowed at ${label}[${i}]`);
     }
     path.push(i);
-    const child = freezeAndKeyValue(desc.value, path, label, seen);
+    const child = freezeAndKeyValue(desc.value, path, label, seen, interner);
     path.pop();
-    if (i > 0) fullKey += ',';
-    fullKey += child.key;
+    childKeys[i] = child.key;
     if (!itemKeys.has(child.key)) {
       itemKeys.add(child.key);
       unique.push(child.value);
     }
   }
   seen.delete(rawParams);
-  return { params: unique, key: `${fullKey}]`, itemKeys };
+  return { params: unique, key: interner.encodeArray(childKeys, false), itemKeys };
 }
 
 function canonicalKey(value: unknown): string {
@@ -707,6 +788,7 @@ function evaluateStateTransitions<W>(
   state: W,
   currKey: string,
   hooks: EvalHooks,
+  interner: StateKeyInterner,
   onTransition: (t: EvaluatedTransition<W>) => boolean,
 ): StateEvaluation {
   let hasNonSelfOut = false;
@@ -722,11 +804,11 @@ function evaluateStateTransitions<W>(
       const label = `Action "${entry.name}" params()`;
       const p1 = hooks.runGuard(() => entry.spec.params!(state), label);
       if (!Array.isArray(p1)) hooks.failSoundness(`${label} must return an array`);
-      const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`), label);
+      const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`, interner), label);
       if (hooks.doubleCheck) {
         const p2 = hooks.runGuard(() => entry.spec.params!(state), label);
         if (!Array.isArray(p2)) hooks.failSoundness(`${label} must return an array`);
-        const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`), label);
+        const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`, interner), label);
         if (deduped.key !== p2Key) hooks.failDeterminism(label);
       }
       if (stats !== undefined && deduped.params.length >= 2) stats.sawMultiParams = true;
@@ -748,10 +830,10 @@ function evaluateStateTransitions<W>(
       const stepInfo = makeStep(entry.kind, entry.name, hasParams, param);
       const nextLabel = `Action "${entry.name}" next()`;
       const n1 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
-      const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`), nextLabel, stepInfo);
+      const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`, interner), nextLabel, stepInfo);
       if (hooks.doubleCheck) {
         const n2 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
-        const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`), nextLabel, stepInfo);
+        const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`, interner), nextLabel, stepInfo);
         if (nextKey !== n2Key) hooks.failDeterminism(nextLabel, stepInfo);
       }
 
@@ -795,6 +877,7 @@ function evaluateStateTransitions<W>(
 function explore<W>(
   spec: ModelSpec<W>,
   maxStates: number,
+  interner: StateKeyInterner,
   faultName?: string,
   reverseActions = false,
   stopWhenBroken?: ReadonlySet<string>,
@@ -926,7 +1009,7 @@ function explore<W>(
 
     for (let i = 0; i < spec.init.length; i += 1) {
       const frozenInit = (() => {
-        try { return freezeAndKey(spec.init[i]!, `init[${i}]`); }
+        try { return freezeAndKey(spec.init[i]!, `init[${i}]`, interner); }
         catch (err) { return fail('soundness', `Invalid init state: ${errorMessage(err)}`); }
       })();
       if (spec.bound !== undefined && !runDetBool(() => spec.bound!(frozenInit.value), 'bound()')) {
@@ -978,7 +1061,7 @@ function explore<W>(
       u.key = undefined;
       head += 1;
 
-      const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (t) => {
+      const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, interner, (t) => {
         if (spec.steps !== undefined) {
           for (const stepName of stepNames) {
             const stepInv = spec.steps[stepName]!;
@@ -1070,7 +1153,17 @@ function explore<W>(
     }
 
     if (!stoppedEarly && hasReachable && !needReachable && !failures.some(isHardFailure)) {
-      return explore(spec, maxStates, faultName, reverseActions, undefined, collectVacuity, referenceKeys, retainKeys);
+      return explore(
+        spec,
+        maxStates,
+        referenceKeys === undefined ? new StateKeyInterner() : interner,
+        faultName,
+        reverseActions,
+        undefined,
+        collectVacuity,
+        referenceKeys,
+        retainKeys,
+      );
     }
 
     if (!stoppedEarly && needReachable) {
@@ -1315,7 +1408,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false, undefined, true, undefined, true));
+  let baseInterner: StateKeyInterner | undefined = new StateKeyInterner();
+  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, baseInterner!, undefined, false, undefined, true, undefined, true));
   failures.push(...base.failures);
 
   const subjectCallsSummary: Record<string, readonly string[]> = {};
@@ -1328,8 +1422,9 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   }
 
   if (!base.failures.some(isHardFailure)) {
-    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, undefined, true, undefined, false, base.keyToId, false));
+    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, baseInterner!, undefined, true, undefined, false, base.keyToId, false));
     base.keyToId = undefined;
+    baseInterner = undefined;
     const revHardFailures = rev.failures.filter(isHardFailure);
     if (revHardFailures.length > 0) {
       failures.push(...revHardFailures);
@@ -1345,6 +1440,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   } else {
     base.keyToId = undefined;
+    baseInterner = undefined;
   }
 
   const hardFail = failures.some(isHardFailure);
@@ -1428,7 +1524,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
 
-      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken, false));
+      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, new StateKeyInterner(), faultName, false, stopWhenBroken, false));
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
           failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
@@ -1492,16 +1588,19 @@ function checkReplayReachable<W>(
   actions: readonly ActionEntry<W>[],
   remaining: Set<string>,
   seen: Set<string>,
-  queue: Array<{ readonly state: W; readonly key: string }>,
+  queue: Array<{ readonly state: W; readonly key: string } | undefined>,
   hooks: EvalHooks,
+  interner: StateKeyInterner,
   violated: Set<string>,
 ): void {
   if (spec.reachable === undefined || remaining.size === 0) return;
 
   let head = 0;
   while (head < queue.length && remaining.size > 0) {
-    const { state: curr, key: currKey } = queue[head]!;
+    const entry = queue[head]!;
+    queue[head] = undefined;
     head += 1;
+    const { state: curr, key: currKey } = entry;
     for (const name of remaining) {
       const reachSpec = spec.reachable[name]!;
       if (expectBool(reachSpec.goal(curr), `Reachable "${name}" goal()`)) {
@@ -1510,7 +1609,7 @@ function checkReplayReachable<W>(
     }
     if (remaining.size === 0) break;
 
-    evaluateStateTransitions(spec, actions, curr, currKey, hooks, (t) => {
+    evaluateStateTransitions(spec, actions, curr, currKey, hooks, interner, (t) => {
       if (!seen.has(t.nextKey)) {
         if (seen.size >= maxStates) {
           throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
@@ -1574,11 +1673,12 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
     const violated = new Set<string>();
     let currentStep: number | undefined = undefined;
 
+    const interner = new StateKeyInterner();
     try {
-      const { value: initState, key: initKey } = freezeAndKey(trace.init, 'trace.init');
+      const { value: initState, key: initKey } = freezeAndKey(trace.init, 'trace.init', interner);
       current = initState;
       let currentKey = initKey;
-      if (!spec.init.some((candidate) => validateAndKey(candidate, 'init') === initKey)) {
+      if (!spec.init.some((candidate) => validateAndKey(candidate, 'init', interner) === initKey)) {
         return { status: 'error', finalState: current, states, violated: [], error: 'trace.init does not match any model init state' };
       }
       if (spec.bound !== undefined && !expectBool(spec.bound(initState), 'bound()')) {
@@ -1622,7 +1722,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         if (actionSpec.params === undefined && step.param !== undefined) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unexpected param for parameterless ${step.kind} "${step.action}"`, failedStep: i };
         }
-        const frozenParam = step.param !== undefined ? freezeAndKey(step.param, `trace.steps[${i}].param`) : undefined;
+        const frozenParam = step.param !== undefined ? freezeAndKey(step.param, `trace.steps[${i}].param`, interner, true) : undefined;
         const param = frozenParam?.value;
         const paramKey = frozenParam?.key;
         if (actionSpec.params !== undefined) {
@@ -1633,7 +1733,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           if (!Array.isArray(rawParams)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: Action "${step.action}" params() must return an array`, failedStep: i };
           }
-          const validParams = freezeAndDeduplicateParams(rawParams, `trace.steps[${i}].params`);
+          const validParams = freezeAndDeduplicateParams(rawParams, `trace.steps[${i}].params`, interner);
           if (!validParams.itemKeys.has(paramKey!)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i };
           }
@@ -1641,7 +1741,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         if (actionSpec.when !== undefined && !expectBool(actionSpec.when(current, param), `Action "${step.action}" when()`)) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i };
         }
-        const { value: next, key: nextKey } = freezeAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`);
+        const { value: next, key: nextKey } = freezeAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`, interner);
         if (spec.bound !== undefined && !expectBool(spec.bound(next), 'bound()')) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i };
         }
@@ -1677,9 +1777,9 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
         const hasReachable = reachNames.length > 0;
         const seen = hasReachable ? new Set<string>([currentKey]) : undefined;
-        const queue: Array<{ readonly state: W; readonly key: string }> = [];
+        const queue: Array<{ readonly state: W; readonly key: string } | undefined> = [];
         let hitMaxStatesOnStart = false;
-        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (t) => {
+        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, interner, (t) => {
           if (seen !== undefined && !seen.has(t.nextKey)) {
             if (seen.size >= maxStates) {
               hitMaxStatesOnStart = true;
@@ -1703,7 +1803,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             if (hitMaxStatesOnStart) {
               throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
             }
-            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated);
+            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, interner, violated);
           }
         }
       } catch (err) {
