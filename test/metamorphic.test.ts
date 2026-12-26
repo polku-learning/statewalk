@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { check, model } from '../dist/index.js';
+import { check, model, replay } from '../dist/index.js';
 import type { ActionSpec, JsonValue, ModelSpec } from '../dist/index.js';
 import {
   buildConfigSecretCacheSpec,
@@ -418,6 +418,91 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         assert.ok(
           mutated.failures.some((f) => f.kind === 'soundness'),
           `${target.name} + "${corruption.name}": must trigger soundness failure`,
+        );
+      }
+    }
+  }
+});
+
+function compressSubtreesToDag(value: JsonValue, pool: Map<string, JsonValue>): { readonly value: JsonValue; readonly key: string } {
+  if (value === null) return { value: null, key: 'null' };
+  if (typeof value === 'boolean') return { value, key: value ? 'true' : 'false' };
+  if (typeof value === 'number') return { value, key: Object.is(value, -0) ? '0' : String(value) };
+  if (typeof value === 'string') return { value, key: JSON.stringify(value) };
+  if (Array.isArray(value)) {
+    const children: JsonValue[] = [];
+    const childKeys: string[] = [];
+    for (const item of value) {
+      const c = compressSubtreesToDag(item, pool);
+      children.push(c.value);
+      childKeys.push(c.key);
+    }
+    const key = `a:[${childKeys.join(',')}]`;
+    const existing = pool.get(key);
+    if (existing !== undefined) return { value: existing, key };
+    pool.set(key, children);
+    return { value: children, key };
+  }
+  const obj = value as Readonly<Record<string, JsonValue>>;
+  const keys = Object.keys(obj);
+  const out: Record<string, JsonValue> = {};
+  const entryMap = new Map<string, string>();
+  for (const k of keys) {
+    const c = compressSubtreesToDag(obj[k]!, pool);
+    out[k] = c.value;
+    entryMap.set(k, c.key);
+  }
+  const sortedKeys = [...keys].sort();
+  const key = `o:{${sortedKeys.map((k) => `${JSON.stringify(k)}:${entryMap.get(k)!}`).join(',')}}`;
+  const existing = pool.get(key);
+  if (existing !== undefined) return { value: existing, key };
+  pool.set(key, out);
+  return { value: out, key };
+}
+
+function dagCompressSpec(spec: ModelSpec<AnyWorld>): ModelSpec<AnyWorld> {
+  const compressWorld = (w: AnyWorld): AnyWorld =>
+    compressSubtreesToDag(w, new Map<string, JsonValue>()).value as AnyWorld;
+  return {
+    ...spec,
+    init: spec.init.map(compressWorld),
+    actions: wrapActions(spec.actions, (next) => compressWorld(next)),
+    ...(spec.environment !== undefined
+      ? { environment: wrapActions(spec.environment, (next) => compressWorld(next)) }
+      : {}),
+  };
+}
+
+test('Metamorphic DAG-compression law preserves verdict, states, edges, and replay results across all 4 reference models', () => {
+  for (const target of REFERENCE_TARGETS) {
+    const cleanModel = model(target.buildClean());
+    const clean = check(cleanModel);
+    assert.equal(clean.verdict, 'verified', `${target.name}: clean baseline must verify`);
+
+    const compressedModel = model(dagCompressSpec(target.buildClean()));
+    const compressed = check(compressedModel);
+    assert.equal(compressed.verdict, clean.verdict, `${target.name}: DAG compression changed verdict`);
+    assert.equal(compressed.states, clean.states, `${target.name}: DAG compression changed state count`);
+    assert.equal(compressed.edges, clean.edges, `${target.name}: DAG compression changed edge count`);
+
+    for (const [faultName, report] of Object.entries(clean.faults)) {
+      for (const [propName, violation] of Object.entries(report.violations)) {
+        const cleanReplay = replay(model(target.buildClean()), violation.trace);
+        const compressedReplay = replay(model(dagCompressSpec(target.buildClean())), violation.trace);
+        assert.equal(
+          compressedReplay.status,
+          cleanReplay.status,
+          `${target.name} fault "${faultName}" [${propName}]: replay status mismatch`,
+        );
+        assert.equal(compressedReplay.status, 'violated');
+        assert.ok(
+          compressedReplay.violated.includes(propName),
+          `${target.name} fault "${faultName}" [${propName}]: replay missing violated property`,
+        );
+        assert.deepEqual(
+          compressedReplay.finalState,
+          cleanReplay.finalState,
+          `${target.name} fault "${faultName}" [${propName}]: replay finalState mismatch`,
         );
       }
     }

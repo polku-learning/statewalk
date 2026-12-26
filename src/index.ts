@@ -247,6 +247,17 @@ type ActionStats = {
 };
 type TerminalStats = { sawTrue: boolean; sawFalse: boolean };
 type PathSegment = string | number;
+type StructuralInterner = {
+  readonly descToId: Map<string, string>;
+  readonly frozenToKey: WeakMap<object, string>;
+  nextId: number;
+};
+type FrozenKeyResult = { readonly value: unknown; readonly key: string };
+type FieldTrackNode = {
+  readonly leaf: boolean;
+  readonly objectChildren: ReadonlyMap<string, FieldTrackNode> | undefined;
+  readonly arrayChildren: ReadonlyMap<number, FieldTrackNode> | undefined;
+};
 type EvaluatedTransition<W> = {
   readonly entry: ActionEntry<W>;
   readonly stepInfo: TraceStep;
@@ -281,8 +292,7 @@ type ExploreOutcome<W> = {
   readonly failures: CheckFailure<W>[];
   readonly actionStats: Map<string, ActionStats> | undefined;
   readonly terminalStats: TerminalStats | undefined;
-  readonly initPaths: Map<string, readonly PathSegment[]> | undefined;
-  readonly changedFields: Set<string> | undefined;
+  readonly fieldTracker: FieldTrackNode | null | undefined;
   readonly frozenInits: readonly W[];
 };
 
@@ -320,12 +330,29 @@ function formatErrorPath(label: string, path: readonly PathSegment[]): string {
   return out;
 }
 
+function createInterner(): StructuralInterner {
+  return { descToId: new Map<string, string>(), frozenToKey: new WeakMap<object, string>(), nextId: 0 };
+}
+
+function internDescriptor(interner: StructuralInterner, desc: string): string {
+  let token = interner.descToId.get(desc);
+  if (token === undefined) {
+    token = `i:${interner.nextId}`;
+    interner.nextId += 1;
+    interner.descToId.set(desc, token);
+  }
+  return token;
+}
+
 function freezeAndKeyValue(
   value: unknown,
   path: PathSegment[],
   label: string,
   seen: Set<object>,
-): { readonly value: unknown; readonly key: string } {
+  memo: Map<object, FrozenKeyResult>,
+  interner: StructuralInterner,
+  recordFrozen: boolean,
+): FrozenKeyResult {
   if (value === null) return { value: null, key: 'null' };
   if (typeof value === 'boolean') return { value, key: value ? 'true' : 'false' };
   if (typeof value === 'string') return { value, key: JSON.stringify(value) };
@@ -335,28 +362,41 @@ function freezeAndKeyValue(
     return { value: normalized, key: String(normalized) };
   }
   if (Array.isArray(value)) {
+    const knownKey = interner.frozenToKey.get(value);
+    if (knownKey !== undefined) return { value, key: knownKey };
+    const cached = memo.get(value);
+    if (cached !== undefined) return cached;
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     seen.add(value);
     const len = value.length;
     const out: unknown[] = new Array(len);
-    let key = '[';
+    let desc = 'a:[';
     for (let i = 0; i < len; i += 1) {
-      const desc = Object.getOwnPropertyDescriptor(value, i);
-      if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
-      if (desc.get !== undefined || desc.set !== undefined) {
+      const propDesc = Object.getOwnPropertyDescriptor(value, i);
+      if (propDesc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
+      if (propDesc.get !== undefined || propDesc.set !== undefined) {
         throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
       }
       path.push(i);
-      const child = freezeAndKeyValue(desc.value, path, label, seen);
+      const child = freezeAndKeyValue(propDesc.value, path, label, seen, memo, interner, recordFrozen);
       path.pop();
       out[i] = child.value;
-      if (i > 0) key += ',';
-      key += child.key;
+      if (i > 0) desc += ',';
+      desc += child.key;
     }
     seen.delete(value);
-    return { value: Object.freeze(out), key: `${key}]` };
+    const frozen = Object.freeze(out);
+    const key = internDescriptor(interner, `${desc}]`);
+    if (recordFrozen) interner.frozenToKey.set(frozen, key);
+    const res: FrozenKeyResult = { value: frozen, key };
+    memo.set(value, res);
+    return res;
   }
   if (isPlainObject(value)) {
+    const knownKey = interner.frozenToKey.get(value);
+    if (knownKey !== undefined) return { value, key: knownKey };
+    const cached = memo.get(value);
+    if (cached !== undefined) return cached;
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
     seen.add(value);
@@ -365,20 +405,25 @@ function freezeAndKeyValue(
     const dst: Record<string, unknown> = {};
     if (len === 0) {
       seen.delete(value);
-      return { value: Object.freeze(dst), key: '{}' };
+      const frozen = Object.freeze(dst);
+      const key = internDescriptor(interner, 'o:{}');
+      if (recordFrozen) interner.frozenToKey.set(frozen, key);
+      const res: FrozenKeyResult = { value: frozen, key };
+      memo.set(value, res);
+      return res;
     }
     const childKeys: string[] = new Array(len);
     let isSorted = true;
     for (let i = 0; i < len; i += 1) {
       const k = keys[i]!;
       if (i > 0 && keys[i - 1]! > k) isSorted = false;
-      const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
-      if (desc.get !== undefined || desc.set !== undefined) {
+      const propDesc = Object.getOwnPropertyDescriptor(value, k);
+      if (propDesc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
+      if (propDesc.get !== undefined || propDesc.set !== undefined) {
         throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${k}`);
       }
       path.push(k);
-      const child = freezeAndKeyValue(desc.value, path, label, seen);
+      const child = freezeAndKeyValue(propDesc.value, path, label, seen, memo, interner, recordFrozen);
       path.pop();
       if (k === '__proto__') {
         Object.defineProperty(dst, k, {
@@ -393,11 +438,11 @@ function freezeAndKeyValue(
       childKeys[i] = child.key;
     }
     seen.delete(value);
-    let key = '{';
+    let desc = 'o:{';
     if (isSorted) {
       for (let i = 0; i < len; i += 1) {
-        if (i > 0) key += ',';
-        key += `${JSON.stringify(keys[i]!)}:${childKeys[i]!}`;
+        if (i > 0) desc += ',';
+        desc += `${JSON.stringify(keys[i]!)}:${childKeys[i]!}`;
       }
     } else {
       const order: number[] = new Array(len);
@@ -405,21 +450,33 @@ function freezeAndKeyValue(
       order.sort((a, b) => (keys[a]! < keys[b]! ? -1 : keys[a]! > keys[b]! ? 1 : 0));
       for (let i = 0; i < len; i += 1) {
         const idx = order[i]!;
-        if (i > 0) key += ',';
-        key += `${JSON.stringify(keys[idx]!)}:${childKeys[idx]!}`;
+        if (i > 0) desc += ',';
+        desc += `${JSON.stringify(keys[idx]!)}:${childKeys[idx]!}`;
       }
     }
-    return { value: Object.freeze(dst), key: `${key}}` };
+    const frozen = Object.freeze(dst);
+    const key = internDescriptor(interner, `${desc}}`);
+    if (recordFrozen) interner.frozenToKey.set(frozen, key);
+    const res: FrozenKeyResult = { value: frozen, key };
+    memo.set(value, res);
+    return res;
   }
   throw new Error(`Non-JSON value at ${formatErrorPath(label, path)}: ${Object.prototype.toString.call(value)}`);
 }
 
-function freezeAndKey<T>(value: T, label: string): { readonly value: T; readonly key: string } {
-  const res = freezeAndKeyValue(value, [], label, new Set<object>());
+function freezeAndKey<T>(value: T, label: string, interner: StructuralInterner): { readonly value: T; readonly key: string } {
+  const res = freezeAndKeyValue(value, [], label, new Set<object>(), new Map<object, FrozenKeyResult>(), interner, true);
   return { value: res.value as T, key: res.key };
 }
 
-function validateAndKeyValue(value: unknown, path: PathSegment[], label: string, seen: Set<object>): string {
+function validateAndKeyValue(
+  value: unknown,
+  path: PathSegment[],
+  label: string,
+  seen: Set<object>,
+  memo: Map<object, string>,
+  interner: StructuralInterner,
+): string {
   if (value === null) return 'null';
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (typeof value === 'string') return JSON.stringify(value);
@@ -428,65 +485,79 @@ function validateAndKeyValue(value: unknown, path: PathSegment[], label: string,
     return Object.is(value, -0) ? '0' : String(value);
   }
   if (Array.isArray(value)) {
+    const knownKey = interner.frozenToKey.get(value);
+    if (knownKey !== undefined) return knownKey;
+    const cached = memo.get(value);
+    if (cached !== undefined) return cached;
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     seen.add(value);
     const len = value.length;
-    let key = '[';
+    let desc = 'a:[';
     for (let i = 0; i < len; i += 1) {
-      const desc = Object.getOwnPropertyDescriptor(value, i);
-      if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
-      if (desc.get !== undefined || desc.set !== undefined) {
+      const propDesc = Object.getOwnPropertyDescriptor(value, i);
+      if (propDesc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
+      if (propDesc.get !== undefined || propDesc.set !== undefined) {
         throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
       }
       path.push(i);
-      const childKey = validateAndKeyValue(desc.value, path, label, seen);
+      const childKey = validateAndKeyValue(propDesc.value, path, label, seen, memo, interner);
       path.pop();
-      if (i > 0) key += ',';
-      key += childKey;
+      if (i > 0) desc += ',';
+      desc += childKey;
     }
     seen.delete(value);
-    return `${key}]`;
+    const key = internDescriptor(interner, `${desc}]`);
+    memo.set(value, key);
+    return key;
   }
   if (isPlainObject(value)) {
+    const knownKey = interner.frozenToKey.get(value);
+    if (knownKey !== undefined) return knownKey;
+    const cached = memo.get(value);
+    if (cached !== undefined) return cached;
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
     seen.add(value);
     const keys = Object.keys(value);
     if (keys.length > 1) keys.sort();
-    let key = '{';
+    let desc = 'o:{';
     for (let i = 0; i < keys.length; i += 1) {
       const k = keys[i]!;
-      const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (desc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
-      if (desc.get !== undefined || desc.set !== undefined) {
+      const propDesc = Object.getOwnPropertyDescriptor(value, k);
+      if (propDesc === undefined) throw new Error(`Missing property descriptor at ${formatErrorPath(label, path)}.${k}`);
+      if (propDesc.get !== undefined || propDesc.set !== undefined) {
         throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}.${k}`);
       }
       path.push(k);
-      const childKey = validateAndKeyValue(desc.value, path, label, seen);
+      const childKey = validateAndKeyValue(propDesc.value, path, label, seen, memo, interner);
       path.pop();
-      if (i > 0) key += ',';
-      key += `${JSON.stringify(k)}:${childKey}`;
+      if (i > 0) desc += ',';
+      desc += `${JSON.stringify(k)}:${childKey}`;
     }
     seen.delete(value);
-    return `${key}}`;
+    const key = internDescriptor(interner, `${desc}}`);
+    memo.set(value, key);
+    return key;
   }
   throw new Error(`Non-JSON value at ${formatErrorPath(label, path)}: ${Object.prototype.toString.call(value)}`);
 }
 
-function validateAndKey(value: unknown, label: string): string {
-  return validateAndKeyValue(value, [], label, new Set<object>());
+function validateAndKey(value: unknown, label: string, interner: StructuralInterner): string {
+  return validateAndKeyValue(value, [], label, new Set<object>(), new Map<object, string>(), interner);
 }
 
 function freezeAndDeduplicateParams(
   rawParams: readonly unknown[],
   label: string,
+  interner: StructuralInterner,
 ): { readonly params: readonly unknown[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
   const seen = new Set<object>([rawParams]);
+  const memo = new Map<object, FrozenKeyResult>();
   const path: PathSegment[] = [];
   const unique: unknown[] = [];
   const itemKeys = new Set<string>();
   const len = rawParams.length;
-  let fullKey = '[';
+  let fullDesc = 'a:[';
   for (let i = 0; i < len; i += 1) {
     const desc = Object.getOwnPropertyDescriptor(rawParams, i);
     if (desc === undefined) throw new Error(`Sparse array hole at ${label}[${i}]`);
@@ -494,50 +565,344 @@ function freezeAndDeduplicateParams(
       throw new Error(`Accessor property not allowed at ${label}[${i}]`);
     }
     path.push(i);
-    const child = freezeAndKeyValue(desc.value, path, label, seen);
+    const child = freezeAndKeyValue(desc.value, path, label, seen, memo, interner, false);
     path.pop();
-    if (i > 0) fullKey += ',';
-    fullKey += child.key;
+    if (i > 0) fullDesc += ',';
+    fullDesc += child.key;
     if (!itemKeys.has(child.key)) {
       itemKeys.add(child.key);
       unique.push(child.value);
     }
   }
   seen.delete(rawParams);
-  return { params: unique, key: `${fullKey}]`, itemKeys };
+  return { params: unique, key: internDescriptor(interner, `${fullDesc}]`), itemKeys };
 }
 
-function canonicalKey(value: unknown): string {
+function frozenValueKey(value: unknown, interner: StructuralInterner): string {
   if (value === null) return 'null';
   if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'number') return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  if (typeof value === 'number') return String(value);
   if (typeof value === 'string') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalKey(item)).join(',')}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
+  return interner.frozenToKey.get(value as object)!;
 }
 
-function collectLeafPaths(value: unknown, segments: readonly PathSegment[], out: Map<string, readonly PathSegment[]>): void {
+const LEAF_TRACK_NODE: FieldTrackNode = Object.freeze({
+  leaf: true,
+  objectChildren: undefined,
+  arrayChildren: undefined,
+});
+
+function buildFieldTrackNode(value: unknown, isRoot: boolean, memo: Map<object, FieldTrackNode | null>): FieldTrackNode | null {
   if (isPlainObject(value)) {
     const keys = Object.keys(value);
     if (keys.length > 0) {
-      for (const key of keys) {
-        collectLeafPaths(value[key], [...segments, key], out);
+      if (!isRoot && memo.has(value)) return memo.get(value)!;
+      const objectChildren = new Map<string, FieldTrackNode>();
+      for (const k of keys) {
+        const child = buildFieldTrackNode(value[k], false, memo);
+        if (child !== null) objectChildren.set(k, child);
       }
-      return;
+      const node: FieldTrackNode | null =
+        objectChildren.size > 0 ? { leaf: false, objectChildren, arrayChildren: undefined } : null;
+      if (!isRoot) memo.set(value, node);
+      return node;
     }
   }
   if (Array.isArray(value) && value.length > 0) {
     if (value.some((item) => isPlainObject(item) || Array.isArray(item))) {
+      if (!isRoot && memo.has(value)) return memo.get(value)!;
+      const arrayChildren = new Map<number, FieldTrackNode>();
       for (let i = 0; i < value.length; i += 1) {
-        collectLeafPaths(value[i], [...segments, i], out);
+        const child = buildFieldTrackNode(value[i], false, memo);
+        if (child !== null) arrayChildren.set(i, child);
       }
-      return;
+      const node: FieldTrackNode | null =
+        arrayChildren.size > 0 ? { leaf: false, objectChildren: undefined, arrayChildren } : null;
+      if (!isRoot) memo.set(value, node);
+      return node;
     }
   }
-  if (segments.length > 0) {
-    const key = JSON.stringify(segments);
-    if (!out.has(key)) out.set(key, segments);
+  return isRoot ? null : LEAF_TRACK_NODE;
+}
+
+function mergeFieldTrackNodes(
+  a: FieldTrackNode,
+  b: FieldTrackNode,
+  memo: Map<FieldTrackNode, Map<FieldTrackNode, FieldTrackNode>>,
+): FieldTrackNode {
+  if (a === b) return a;
+  let byA = memo.get(a);
+  if (byA !== undefined) {
+    const cached = byA.get(b);
+    if (cached !== undefined) return cached;
+  }
+  let objectChildren: Map<string, FieldTrackNode> | undefined;
+  if (a.objectChildren !== undefined || b.objectChildren !== undefined) {
+    objectChildren = new Map<string, FieldTrackNode>();
+    if (a.objectChildren !== undefined) {
+      for (const [k, child] of a.objectChildren.entries()) objectChildren.set(k, child);
+    }
+    if (b.objectChildren !== undefined) {
+      for (const [k, child] of b.objectChildren.entries()) {
+        const existing = objectChildren.get(k);
+        objectChildren.set(k, existing !== undefined ? mergeFieldTrackNodes(existing, child, memo) : child);
+      }
+    }
+  }
+  let arrayChildren: Map<number, FieldTrackNode> | undefined;
+  if (a.arrayChildren !== undefined || b.arrayChildren !== undefined) {
+    arrayChildren = new Map<number, FieldTrackNode>();
+    if (a.arrayChildren !== undefined) {
+      for (const [i, child] of a.arrayChildren.entries()) arrayChildren.set(i, child);
+    }
+    if (b.arrayChildren !== undefined) {
+      for (const [i, child] of b.arrayChildren.entries()) {
+        const existing = arrayChildren.get(i);
+        arrayChildren.set(i, existing !== undefined ? mergeFieldTrackNodes(existing, child, memo) : child);
+      }
+    }
+  }
+  const merged: FieldTrackNode = {
+    leaf: a.leaf || b.leaf,
+    objectChildren,
+    arrayChildren,
+  };
+  if (byA === undefined) {
+    byA = new Map<FieldTrackNode, FieldTrackNode>();
+    memo.set(a, byA);
+  }
+  byA.set(b, merged);
+  return merged;
+}
+
+function buildFieldTracker<W>(frozenInits: readonly W[]): FieldTrackNode | null {
+  const buildMemo = new Map<object, FieldTrackNode | null>();
+  const mergeMemo = new Map<FieldTrackNode, Map<FieldTrackNode, FieldTrackNode>>();
+  let root: FieldTrackNode | null = null;
+  for (const initState of frozenInits) {
+    const nextRoot = buildFieldTrackNode(initState, true, buildMemo);
+    if (nextRoot === null) continue;
+    root = root === null ? nextRoot : mergeFieldTrackNodes(root, nextRoot, mergeMemo);
+  }
+  return root;
+}
+
+function pruneAbsentSide(
+  node: FieldTrackNode,
+  presentVal: unknown,
+  interner: StructuralInterner,
+  memo: Map<FieldTrackNode, Map<string, FieldTrackNode | null>>,
+): FieldTrackNode | null {
+  const presentKey = frozenValueKey(presentVal, interner);
+  let byNode = memo.get(node);
+  if (byNode !== undefined && byNode.has(presentKey)) {
+    return byNode.get(presentKey)!;
+  }
+
+  let nextObjectChildren = node.objectChildren;
+  if (node.objectChildren !== undefined && isPlainObject(presentVal)) {
+    let changed = false;
+    let updated: Map<string, FieldTrackNode> | undefined;
+    for (const [k, child] of node.objectChildren.entries()) {
+      if (Object.prototype.hasOwnProperty.call(presentVal, k)) {
+        const pruned = pruneAbsentSide(child, presentVal[k], interner, memo);
+        if (pruned !== child) {
+          if (!changed) {
+            changed = true;
+            updated = new Map<string, FieldTrackNode>();
+            for (const [pk, pc] of node.objectChildren.entries()) {
+              if (pk === k) break;
+              updated.set(pk, pc);
+            }
+          }
+          if (pruned !== null) updated!.set(k, pruned);
+        } else if (changed) {
+          updated!.set(k, child);
+        }
+      } else if (changed) {
+        updated!.set(k, child);
+      }
+    }
+    if (changed) {
+      nextObjectChildren = updated!.size > 0 ? updated : undefined;
+    }
+  }
+
+  let nextArrayChildren = node.arrayChildren;
+  if (node.arrayChildren !== undefined && Array.isArray(presentVal)) {
+    let changed = false;
+    let updated: Map<number, FieldTrackNode> | undefined;
+    for (const [i, child] of node.arrayChildren.entries()) {
+      if (i < presentVal.length) {
+        const pruned = pruneAbsentSide(child, presentVal[i], interner, memo);
+        if (pruned !== child) {
+          if (!changed) {
+            changed = true;
+            updated = new Map<number, FieldTrackNode>();
+            for (const [pi, pc] of node.arrayChildren.entries()) {
+              if (pi === i) break;
+              updated.set(pi, pc);
+            }
+          }
+          if (pruned !== null) updated!.set(i, pruned);
+        } else if (changed) {
+          updated!.set(i, child);
+        }
+      } else if (changed) {
+        updated!.set(i, child);
+      }
+    }
+    if (changed) {
+      nextArrayChildren = updated!.size > 0 ? updated : undefined;
+    }
+  }
+
+  let res: FieldTrackNode | null;
+  if (!node.leaf && nextObjectChildren === node.objectChildren && nextArrayChildren === node.arrayChildren) {
+    res = node;
+  } else if (nextObjectChildren === undefined && nextArrayChildren === undefined) {
+    res = null;
+  } else {
+    res = { leaf: false, objectChildren: nextObjectChildren, arrayChildren: nextArrayChildren };
+  }
+
+  if (byNode === undefined) {
+    byNode = new Map<string, FieldTrackNode | null>();
+    memo.set(node, byNode);
+  }
+  byNode.set(presentKey, res);
+  return res;
+}
+
+function pruneFieldTracker(
+  node: FieldTrackNode,
+  prev: unknown,
+  next: unknown,
+  interner: StructuralInterner,
+  pairMemo: Map<FieldTrackNode, Map<string, FieldTrackNode | null>>,
+  absentMemo: Map<FieldTrackNode, Map<string, FieldTrackNode | null>>,
+): FieldTrackNode | null {
+  if (prev === next) return node;
+  const prevKey = frozenValueKey(prev, interner);
+  const nextKey = frozenValueKey(next, interner);
+  if (prevKey === nextKey) return node;
+
+  const pairKey = `${prevKey}|${nextKey}`;
+  let byNode = pairMemo.get(node);
+  if (byNode !== undefined && byNode.has(pairKey)) {
+    return byNode.get(pairKey)!;
+  }
+
+  let nextObjectChildren = node.objectChildren;
+  if (node.objectChildren !== undefined) {
+    const prevIsObj = isPlainObject(prev);
+    const nextIsObj = isPlainObject(next);
+    if (prevIsObj || nextIsObj) {
+      let changed = false;
+      let updated: Map<string, FieldTrackNode> | undefined;
+      for (const [k, child] of node.objectChildren.entries()) {
+        const prevHas = prevIsObj && Object.prototype.hasOwnProperty.call(prev, k);
+        const nextHas = nextIsObj && Object.prototype.hasOwnProperty.call(next, k);
+        let pruned: FieldTrackNode | null = child;
+        if (prevHas && nextHas) {
+          pruned = pruneFieldTracker(child, prev[k], next[k], interner, pairMemo, absentMemo);
+        } else if (prevHas) {
+          pruned = pruneAbsentSide(child, prev[k], interner, absentMemo);
+        } else if (nextHas) {
+          pruned = pruneAbsentSide(child, next[k], interner, absentMemo);
+        }
+        if (pruned !== child) {
+          if (!changed) {
+            changed = true;
+            updated = new Map<string, FieldTrackNode>();
+            for (const [pk, pc] of node.objectChildren.entries()) {
+              if (pk === k) break;
+              updated.set(pk, pc);
+            }
+          }
+          if (pruned !== null) updated!.set(k, pruned);
+        } else if (changed) {
+          updated!.set(k, child);
+        }
+      }
+      if (changed) {
+        nextObjectChildren = updated!.size > 0 ? updated : undefined;
+      }
+    }
+  }
+
+  let nextArrayChildren = node.arrayChildren;
+  if (node.arrayChildren !== undefined) {
+    const prevIsArr = Array.isArray(prev);
+    const nextIsArr = Array.isArray(next);
+    if (prevIsArr || nextIsArr) {
+      let changed = false;
+      let updated: Map<number, FieldTrackNode> | undefined;
+      for (const [i, child] of node.arrayChildren.entries()) {
+        const prevHas = prevIsArr && i < prev.length;
+        const nextHas = nextIsArr && i < next.length;
+        let pruned: FieldTrackNode | null = child;
+        if (prevHas && nextHas) {
+          pruned = pruneFieldTracker(child, prev[i], next[i], interner, pairMemo, absentMemo);
+        } else if (prevHas) {
+          pruned = pruneAbsentSide(child, prev[i], interner, absentMemo);
+        } else if (nextHas) {
+          pruned = pruneAbsentSide(child, next[i], interner, absentMemo);
+        }
+        if (pruned !== child) {
+          if (!changed) {
+            changed = true;
+            updated = new Map<number, FieldTrackNode>();
+            for (const [pi, pc] of node.arrayChildren.entries()) {
+              if (pi === i) break;
+              updated.set(pi, pc);
+            }
+          }
+          if (pruned !== null) updated!.set(i, pruned);
+        } else if (changed) {
+          updated!.set(i, child);
+        }
+      }
+      if (changed) {
+        nextArrayChildren = updated!.size > 0 ? updated : undefined;
+      }
+    }
+  }
+
+  let res: FieldTrackNode | null;
+  if (!node.leaf && nextObjectChildren === node.objectChildren && nextArrayChildren === node.arrayChildren) {
+    res = node;
+  } else if (nextObjectChildren === undefined && nextArrayChildren === undefined) {
+    res = null;
+  } else {
+    res = { leaf: false, objectChildren: nextObjectChildren, arrayChildren: nextArrayChildren };
+  }
+
+  if (byNode === undefined) {
+    byNode = new Map<string, FieldTrackNode | null>();
+    pairMemo.set(node, byNode);
+  }
+  byNode.set(pairKey, res);
+  return res;
+}
+
+function collectTrackedPaths(node: FieldTrackNode, segments: PathSegment[], out: Array<readonly PathSegment[]>): void {
+  if (node.leaf && segments.length > 0) {
+    out.push([...segments]);
+  }
+  if (node.objectChildren !== undefined) {
+    for (const [k, child] of node.objectChildren.entries()) {
+      segments.push(k);
+      collectTrackedPaths(child, segments, out);
+      segments.pop();
+    }
+  }
+  if (node.arrayChildren !== undefined) {
+    for (const [i, child] of node.arrayChildren.entries()) {
+      segments.push(i);
+      collectTrackedPaths(child, segments, out);
+      segments.pop();
+    }
   }
 }
 
@@ -553,7 +918,26 @@ function formatPath(segments: readonly PathSegment[]): string {
   return out;
 }
 
-function readPathKey(state: unknown, segments: readonly PathSegment[]): string {
+function formatCanonicalJson(value: unknown, memo: Map<object, string>): string {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  if (typeof value === 'string') return JSON.stringify(value);
+  const obj = value as object;
+  const cached = memo.get(obj);
+  if (cached !== undefined) return cached;
+  let out: string;
+  if (Array.isArray(value)) {
+    out = `[${value.map((item) => formatCanonicalJson(item, memo)).join(',')}]`;
+  } else {
+    const rec = value as Record<string, unknown>;
+    out = `{${Object.keys(rec).sort().map((k) => `${JSON.stringify(k)}:${formatCanonicalJson(rec[k], memo)}`).join(',')}}`;
+  }
+  memo.set(obj, out);
+  return out;
+}
+
+function readPathCanonicalJson(state: unknown, segments: readonly PathSegment[]): string {
   let cursor: unknown = state;
   for (const seg of segments) {
     if (typeof seg === 'number') {
@@ -564,7 +948,7 @@ function readPathKey(state: unknown, segments: readonly PathSegment[]): string {
       cursor = cursor[seg];
     }
   }
-  return canonicalKey(cursor);
+  return formatCanonicalJson(cursor, new Map<object, string>());
 }
 
 function classifyError(err: unknown): 'purity' | 'determinism' | 'soundness' {
@@ -707,6 +1091,7 @@ function evaluateStateTransitions<W>(
   state: W,
   currKey: string,
   hooks: EvalHooks,
+  interner: StructuralInterner,
   onTransition: (t: EvaluatedTransition<W>) => boolean,
 ): StateEvaluation {
   let hasNonSelfOut = false;
@@ -722,11 +1107,11 @@ function evaluateStateTransitions<W>(
       const label = `Action "${entry.name}" params()`;
       const p1 = hooks.runGuard(() => entry.spec.params!(state), label);
       if (!Array.isArray(p1)) hooks.failSoundness(`${label} must return an array`);
-      const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`), label);
+      const deduped = hooks.runGuard(() => freezeAndDeduplicateParams(p1, `${entry.name}.params`, interner), label);
       if (hooks.doubleCheck) {
         const p2 = hooks.runGuard(() => entry.spec.params!(state), label);
         if (!Array.isArray(p2)) hooks.failSoundness(`${label} must return an array`);
-        const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`), label);
+        const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`, interner), label);
         if (deduped.key !== p2Key) hooks.failDeterminism(label);
       }
       if (stats !== undefined && deduped.params.length >= 2) stats.sawMultiParams = true;
@@ -748,10 +1133,10 @@ function evaluateStateTransitions<W>(
       const stepInfo = makeStep(entry.kind, entry.name, hasParams, param);
       const nextLabel = `Action "${entry.name}" next()`;
       const n1 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
-      const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`), nextLabel, stepInfo);
+      const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`, interner), nextLabel, stepInfo);
       if (hooks.doubleCheck) {
         const n2 = hooks.runGuard(() => entry.spec.next(state, param), nextLabel, stepInfo);
-        const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`), nextLabel, stepInfo);
+        const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`, interner), nextLabel, stepInfo);
         if (nextKey !== n2Key) hooks.failDeterminism(nextLabel, stepInfo);
       }
 
@@ -795,6 +1180,7 @@ function evaluateStateTransitions<W>(
 function explore<W>(
   spec: ModelSpec<W>,
   maxStates: number,
+  interner: StructuralInterner,
   faultName?: string,
   reverseActions = false,
   stopWhenBroken?: ReadonlySet<string>,
@@ -809,8 +1195,7 @@ function explore<W>(
   const failures: CheckFailure<W>[] = [];
   const actionStats = collectVacuity ? new Map<string, ActionStats>() : undefined;
   const terminalStats: TerminalStats | undefined = collectVacuity ? { sawTrue: false, sawFalse: false } : undefined;
-  const initPaths = collectVacuity ? new Map<string, readonly PathSegment[]>() : undefined;
-  const changedFields = collectVacuity ? new Set<string>() : undefined;
+  let fieldTracker: FieldTrackNode | null | undefined = undefined;
   const nodes: GraphNode<W>[] = [];
   const keyToId = referenceKeys === undefined ? new Map<string, number>() : undefined;
   const refToRevId = referenceKeys !== undefined ? new Int32Array(referenceKeys.size).fill(-1) : undefined;
@@ -926,22 +1311,18 @@ function explore<W>(
 
     for (let i = 0; i < spec.init.length; i += 1) {
       const frozenInit = (() => {
-        try { return freezeAndKey(spec.init[i]!, `init[${i}]`); }
+        try { return freezeAndKey(spec.init[i]!, `init[${i}]`, interner); }
         catch (err) { return fail('soundness', `Invalid init state: ${errorMessage(err)}`); }
       })();
       if (spec.bound !== undefined && !runDetBool(() => spec.bound!(frozenInit.value), 'bound()')) {
         fail('soundness', `init[${i}] violates bound()`);
       }
-      if (initPaths !== undefined) {
-        collectLeafPaths(frozenInit.value, [], initPaths);
-      }
       frozenInits.push(frozenInit);
     }
 
-    const remainingPaths: Array<{ readonly pathKey: string; readonly segments: readonly PathSegment[] }> | undefined =
-      initPaths !== undefined
-        ? Array.from(initPaths.entries(), ([pathKey, segments]) => ({ pathKey, segments }))
-        : undefined;
+    if (collectVacuity) {
+      fieldTracker = buildFieldTracker(frozenInits.map((entry) => entry.value));
+    }
 
     let stoppedEarly = false;
     for (const frozenInit of frozenInits) {
@@ -978,7 +1359,7 @@ function explore<W>(
       u.key = undefined;
       head += 1;
 
-      const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (t) => {
+      const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, interner, (t) => {
         if (spec.steps !== undefined) {
           for (const stepName of stepNames) {
             const stepInv = spec.steps[stepName]!;
@@ -998,18 +1379,15 @@ function explore<W>(
         }
 
         if (!t.isSelfLoop) {
-          if (remainingPaths !== undefined && changedFields !== undefined && remainingPaths.length > 0) {
-            for (let i = remainingPaths.length - 1; i >= 0; i -= 1) {
-              const entry = remainingPaths[i]!;
-              if (readPathKey(uState, entry.segments) !== readPathKey(t.nextState, entry.segments)) {
-                changedFields.add(entry.pathKey);
-                const lastIdx = remainingPaths.length - 1;
-                if (i !== lastIdx) {
-                  remainingPaths[i] = remainingPaths[lastIdx]!;
-                }
-                remainingPaths.pop();
-              }
-            }
+          if (fieldTracker !== undefined && fieldTracker !== null) {
+            fieldTracker = pruneFieldTracker(
+              fieldTracker,
+              uState,
+              t.nextState,
+              interner,
+              new Map<FieldTrackNode, Map<string, FieldTrackNode | null>>(),
+              new Map<FieldTrackNode, Map<string, FieldTrackNode | null>>(),
+            );
           }
           if (inEdges !== undefined) {
             let inList = inEdges[targetId];
@@ -1070,7 +1448,7 @@ function explore<W>(
     }
 
     if (!stoppedEarly && hasReachable && !needReachable && !failures.some(isHardFailure)) {
-      return explore(spec, maxStates, faultName, reverseActions, undefined, collectVacuity, referenceKeys, retainKeys);
+      return explore(spec, maxStates, interner, faultName, reverseActions, undefined, collectVacuity, referenceKeys, retainKeys);
     }
 
     if (!stoppedEarly && needReachable) {
@@ -1138,8 +1516,7 @@ function explore<W>(
     failures,
     actionStats,
     terminalStats,
-    initPaths,
-    changedFields,
+    fieldTracker,
     frozenInits: frozenInits.map((entry) => entry.value),
   };
 }
@@ -1154,7 +1531,7 @@ function unfiredReasonSuffix(stats: ActionStats): string {
 function formatStuckValues<W>(frozenInits: readonly W[], segments: readonly PathSegment[]): string {
   const values = new Set<string>();
   for (const initState of frozenInits) {
-    const value = readPathKey(initState, segments);
+    const value = readPathCanonicalJson(initState, segments);
     if (value !== '<absent>') values.add(value);
   }
   if (values.size === 0) return '<absent>';
@@ -1315,7 +1692,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false, undefined, true, undefined, true));
+  const interner = createInterner();
+  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, interner, undefined, false, undefined, true, undefined, true));
   failures.push(...base.failures);
 
   const subjectCallsSummary: Record<string, readonly string[]> = {};
@@ -1328,7 +1706,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   }
 
   if (!base.failures.some(isHardFailure)) {
-    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, undefined, true, undefined, false, base.keyToId, false));
+    const rev = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, interner, undefined, true, undefined, false, base.keyToId, false));
     base.keyToId = undefined;
     const revHardFailures = rev.failures.filter(isHardFailure);
     if (revHardFailures.length > 0) {
@@ -1369,8 +1747,10 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       if (!base.terminalStats!.sawTrue) failures.push({ kind: 'vacuity', message: 'terminal() was never true in any reachable state' });
       if (!base.terminalStats!.sawFalse) failures.push({ kind: 'vacuity', message: 'terminal() was never false in any reachable state' });
     }
-    for (const [pathKey, segments] of base.initPaths!.entries()) {
-      if (!base.changedFields!.has(pathKey)) {
+    if (base.fieldTracker !== undefined && base.fieldTracker !== null) {
+      const stuckPaths: Array<readonly PathSegment[]> = [];
+      collectTrackedPaths(base.fieldTracker, [], stuckPaths);
+      for (const segments of stuckPaths) {
         const stuck = formatStuckValues(base.frozenInits, segments);
         failures.push({
           kind: 'vacuity',
@@ -1428,7 +1808,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
 
-      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken, false));
+      const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, createInterner(), faultName, false, stopWhenBroken, false));
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
           failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
@@ -1494,6 +1874,7 @@ function checkReplayReachable<W>(
   seen: Set<string>,
   queue: Array<{ readonly state: W; readonly key: string }>,
   hooks: EvalHooks,
+  interner: StructuralInterner,
   violated: Set<string>,
 ): void {
   if (spec.reachable === undefined || remaining.size === 0) return;
@@ -1510,7 +1891,7 @@ function checkReplayReachable<W>(
     }
     if (remaining.size === 0) break;
 
-    evaluateStateTransitions(spec, actions, curr, currKey, hooks, (t) => {
+    evaluateStateTransitions(spec, actions, curr, currKey, hooks, interner, (t) => {
       if (!seen.has(t.nextKey)) {
         if (seen.size >= maxStates) {
           throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
@@ -1569,16 +1950,17 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
   }
 
   return withSubjectScopes(replayScopes, () => {
+    const interner = createInterner();
     let current: W = trace.init;
     const states: W[] = [];
     const violated = new Set<string>();
     let currentStep: number | undefined = undefined;
 
     try {
-      const { value: initState, key: initKey } = freezeAndKey(trace.init, 'trace.init');
+      const { value: initState, key: initKey } = freezeAndKey(trace.init, 'trace.init', interner);
       current = initState;
       let currentKey = initKey;
-      if (!spec.init.some((candidate) => validateAndKey(candidate, 'init') === initKey)) {
+      if (!spec.init.some((candidate) => validateAndKey(candidate, 'init', interner) === initKey)) {
         return { status: 'error', finalState: current, states, violated: [], error: 'trace.init does not match any model init state' };
       }
       if (spec.bound !== undefined && !expectBool(spec.bound(initState), 'bound()')) {
@@ -1622,7 +2004,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         if (actionSpec.params === undefined && step.param !== undefined) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unexpected param for parameterless ${step.kind} "${step.action}"`, failedStep: i };
         }
-        const frozenParam = step.param !== undefined ? freezeAndKey(step.param, `trace.steps[${i}].param`) : undefined;
+        const frozenParam = step.param !== undefined ? freezeAndKey(step.param, `trace.steps[${i}].param`, interner) : undefined;
         const param = frozenParam?.value;
         const paramKey = frozenParam?.key;
         if (actionSpec.params !== undefined) {
@@ -1633,7 +2015,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           if (!Array.isArray(rawParams)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: Action "${step.action}" params() must return an array`, failedStep: i };
           }
-          const validParams = freezeAndDeduplicateParams(rawParams, `trace.steps[${i}].params`);
+          const validParams = freezeAndDeduplicateParams(rawParams, `trace.steps[${i}].params`, interner);
           if (!validParams.itemKeys.has(paramKey!)) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i };
           }
@@ -1641,7 +2023,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         if (actionSpec.when !== undefined && !expectBool(actionSpec.when(current, param), `Action "${step.action}" when()`)) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i };
         }
-        const { value: next, key: nextKey } = freezeAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`);
+        const { value: next, key: nextKey } = freezeAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`, interner);
         if (spec.bound !== undefined && !expectBool(spec.bound(next), 'bound()')) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i };
         }
@@ -1679,7 +2061,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         const seen = hasReachable ? new Set<string>([currentKey]) : undefined;
         const queue: Array<{ readonly state: W; readonly key: string }> = [];
         let hitMaxStatesOnStart = false;
-        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, (t) => {
+        const evalRes = evaluateStateTransitions(spec, actions, current, currentKey, replayHooks, interner, (t) => {
           if (seen !== undefined && !seen.has(t.nextKey)) {
             if (seen.size >= maxStates) {
               hitMaxStatesOnStart = true;
@@ -1703,7 +2085,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             if (hitMaxStatesOnStart) {
               throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
             }
-            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated);
+            checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, interner, violated);
           }
         }
       } catch (err) {

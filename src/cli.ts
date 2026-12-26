@@ -351,14 +351,42 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function canonicalKey(value: unknown): string {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'number') return Object.is(value, -0) ? '0' : JSON.stringify(value);
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalKey(item)).join(',')}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
+function jsonStructurallyEqual(a: unknown, b: unknown, memo: Map<object, Map<object, boolean>>): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) return false;
+  let byA = memo.get(a);
+  if (byA !== undefined) {
+    const cached = byA.get(b);
+    if (cached !== undefined) return cached;
+  }
+  const cache = (result: boolean): boolean => {
+    if (byA === undefined) {
+      byA = new Map<object, boolean>();
+      memo.set(a, byA);
+    }
+    byA.set(b, result);
+    return result;
+  };
+  const aArr = Array.isArray(a);
+  const bArr = Array.isArray(b);
+  if (aArr !== bArr) return cache(false);
+  if (aArr && bArr) {
+    if (a.length !== b.length) return cache(false);
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonStructurallyEqual(a[i], b[i], memo)) return cache(false);
+    }
+    return cache(true);
+  }
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj);
+  const bKeys = Object.keys(bObj);
+  if (aKeys.length !== bKeys.length) return cache(false);
+  for (const k of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bObj, k)) return cache(false);
+    if (!jsonStructurallyEqual(aObj[k], bObj[k], memo)) return cache(false);
+  }
+  return cache(true);
 }
 
 const SAFE_DIFF_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -376,6 +404,7 @@ function collectObjectDiffs(
   next: Record<string, unknown>,
   prefix: string,
   changes: string[],
+  memo: Map<object, Map<object, boolean>>,
 ): void {
   for (const key of Object.keys(prev)) {
     const path = joinDiffPath(prefix, key);
@@ -384,11 +413,11 @@ function collectObjectDiffs(
     } else {
       const prevVal = prev[key];
       const nextVal = next[key];
-      if (canonicalKey(prevVal) === canonicalKey(nextVal)) {
+      if (jsonStructurallyEqual(prevVal, nextVal, memo)) {
         continue;
       }
       if (isPlainObject(prevVal) && isPlainObject(nextVal)) {
-        collectObjectDiffs(prevVal, nextVal, path, changes);
+        collectObjectDiffs(prevVal, nextVal, path, changes, memo);
       } else {
         changes.push(`${path}: ${JSON.stringify(prevVal)} -> ${JSON.stringify(nextVal)}`);
       }
@@ -402,15 +431,16 @@ function collectObjectDiffs(
 }
 
 function formatStateDiff(prev: unknown, next: unknown): string {
+  const memo = new Map<object, Map<object, boolean>>();
   if (isPlainObject(prev) && isPlainObject(next)) {
-    if (canonicalKey(prev) === canonicalKey(next)) {
+    if (jsonStructurallyEqual(prev, next, memo)) {
       return '(no state change)';
     }
     const changes: string[] = [];
-    collectObjectDiffs(prev, next, '', changes);
+    collectObjectDiffs(prev, next, '', changes, memo);
     return changes.length === 0 ? '(no state change)' : changes.join(', ');
   }
-  return canonicalKey(prev) === canonicalKey(next) ? '(no state change)' : JSON.stringify(next);
+  return jsonStructurallyEqual(prev, next, memo) ? '(no state change)' : JSON.stringify(next);
 }
 
 function modelWithoutReachable(m: Model<JsonValue>): Model<JsonValue> {
