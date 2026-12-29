@@ -1902,3 +1902,184 @@ test('Packed dist/index.d.ts enforces all 9 strict tsc --noEmit generic model co
     rmSync(consumerDir, { recursive: true, force: true });
   }
 });
+
+test('CLI lockfile preserves __proto__ and Object.prototype property names across subjects, invariants, steps, reachable, faults, and broken properties', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-cli-proto-'));
+  try {
+    writeFileSync(
+      join(dir, 'prod.ts'),
+      ['export function inc(n: number): number {', '  return n + 1;', '}', ''].join('\n'),
+      'utf8',
+    );
+
+    const invModelFile = join(dir, 'proto-inv.model.ts');
+    const invLockFile = join(dir, 'proto-inv.model.lock.json');
+    writeFileSync(
+      invModelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: {',
+        '    toString: prod,',
+        '    ["__proto__"]: prod,',
+        '    hasOwnProperty: prod,',
+        '    constructor: prod,',
+        '  },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    toString: { claim: "n < 3", holds: (w) => w.n < 3 },',
+        '    ["__proto__"]: { claim: "n <= 2", holds: (w) => w.n <= 2 },',
+        '    hasOwnProperty: { claim: "n <= 4", holds: (w) => w.n <= 4 },',
+        '    constructor: { claim: "n !== 5", holds: (w) => w.n !== 5 },',
+        '  },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    toString: { swap: { "toString.inc": (n: number) => n + 5 }, breaks: ["__proto__"] },',
+        '    ["__proto__"]: {',
+        '      swap: { "__proto__.inc": (n: number) => n + 5 },',
+        '      breaks: ["toString", "__proto__", "hasOwnProperty", "constructor"],',
+        '    },',
+        '    hasOwnProperty: { swap: { "hasOwnProperty.inc": (n: number) => n + 5 }, breaks: ["__proto__"] },',
+        '    constructor: { swap: { "constructor.inc": (n: number) => n + 5 }, breaks: ["__proto__"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const stepModelFile = join(dir, 'proto-step.model.ts');
+    const stepLockFile = join(dir, 'proto-step.model.lock.json');
+    writeFileSync(
+      stepModelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { ["__proto__"]: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 },',
+        '  },',
+        '  steps: {',
+        '    ["__proto__"]: { claim: "delta <= 1", holds: (prev, _step, next) => next.n - prev.n <= 1 },',
+        '  },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    ["__proto__"]: { swap: { "__proto__.inc": (n: number) => n + 5 }, breaks: ["bounded", "__proto__"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const reachModelFile = join(dir, 'proto-reachable.model.ts');
+    const reachLockFile = join(dir, 'proto-reachable.model.lock.json');
+    writeFileSync(
+      reachModelFile,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod";',
+        'const prod = uses(prodMod);',
+        'export default model({',
+        '  subjects: { ["__proto__"]: prod },',
+        '  init: [{ n: 0 }],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => w.n < 2,',
+        '      next: (w) => ({ n: prod.inc(w.n) }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    bounded: { claim: "n <= 2", holds: (w) => w.n <= 2 },',
+        '  },',
+        '  reachable: {',
+        '    ["__proto__"]: { claim: "reaches 2", goal: (w) => w.n === 2 },',
+        '  },',
+        '  terminal: (w) => w.n === 2,',
+        '  faults: {',
+        '    ["__proto__"]: { swap: { "__proto__.inc": (n: number) => n + 5 }, breaks: ["bounded", "__proto__"] },',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const writeRes = runCli(['check', '--write'], dir);
+    assert.equal(writeRes.status, 0, writeRes.stderr);
+
+    const checkRes = runCli(['check'], dir);
+    assert.equal(checkRes.status, 0, checkRes.stderr);
+
+    const expectedOrder = ['__proto__', 'constructor', 'hasOwnProperty', 'toString'];
+
+    const invRaw = readFileSync(invLockFile, 'utf8');
+    assert.equal(invRaw.includes('"__proto__": [\n      "inc"\n    ]'), true, invRaw);
+    assert.equal(invRaw.includes('"__proto__": "n <= 2"'), true, invRaw);
+    assert.equal(invRaw.includes('"__proto__": 1'), true, invRaw);
+    const invParsed = JSON.parse(invRaw) as {
+      readonly subjects: Record<string, readonly string[]>;
+      readonly invariants: Record<string, string>;
+      readonly faults: Record<string, Record<string, number>>;
+    };
+    assert.deepEqual(Object.keys(invParsed.subjects), expectedOrder);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(invParsed.subjects, '__proto__')?.value, ['inc']);
+    assert.deepEqual(Object.keys(invParsed.invariants), expectedOrder);
+    assert.equal(Object.getOwnPropertyDescriptor(invParsed.invariants, '__proto__')?.value, 'n <= 2');
+    assert.deepEqual(Object.keys(invParsed.faults), expectedOrder);
+    const protoFault = Object.getOwnPropertyDescriptor(invParsed.faults, '__proto__')?.value as Record<string, number>;
+    assert.deepEqual(Object.keys(protoFault), expectedOrder);
+    assert.equal(Object.getOwnPropertyDescriptor(protoFault, '__proto__')?.value, 1);
+
+    const stepRaw = readFileSync(stepLockFile, 'utf8');
+    assert.equal(stepRaw.includes('"steps": {\n    "__proto__": "delta <= 1"\n  }'), true, stepRaw);
+    const stepParsed = JSON.parse(stepRaw) as {
+      readonly subjects: Record<string, readonly string[]>;
+      readonly steps?: Record<string, string>;
+      readonly faults: Record<string, Record<string, number>>;
+    };
+    assert.deepEqual(Object.keys(stepParsed.subjects), ['__proto__']);
+    assert.ok(stepParsed.steps !== undefined);
+    assert.deepEqual(Object.keys(stepParsed.steps), ['__proto__']);
+    assert.equal(Object.getOwnPropertyDescriptor(stepParsed.steps, '__proto__')?.value, 'delta <= 1');
+    assert.deepEqual(Object.keys(stepParsed.faults), ['__proto__']);
+    const stepProtoFault = Object.getOwnPropertyDescriptor(stepParsed.faults, '__proto__')?.value as Record<string, number>;
+    assert.deepEqual(Object.keys(stepProtoFault), ['__proto__', 'bounded']);
+    assert.equal(Object.getOwnPropertyDescriptor(stepProtoFault, '__proto__')?.value, 1);
+
+    const reachRaw = readFileSync(reachLockFile, 'utf8');
+    assert.equal(reachRaw.includes('"reachable": {\n    "__proto__": "reaches 2"\n  }'), true, reachRaw);
+    const reachParsed = JSON.parse(reachRaw) as {
+      readonly subjects: Record<string, readonly string[]>;
+      readonly reachable?: Record<string, string>;
+      readonly faults: Record<string, Record<string, number>>;
+    };
+    assert.deepEqual(Object.keys(reachParsed.subjects), ['__proto__']);
+    assert.ok(reachParsed.reachable !== undefined);
+    assert.deepEqual(Object.keys(reachParsed.reachable), ['__proto__']);
+    assert.equal(Object.getOwnPropertyDescriptor(reachParsed.reachable, '__proto__')?.value, 'reaches 2');
+    assert.deepEqual(Object.keys(reachParsed.faults), ['__proto__']);
+    const reachProtoFault = Object.getOwnPropertyDescriptor(reachParsed.faults, '__proto__')?.value as Record<string, number>;
+    assert.deepEqual(Object.keys(reachProtoFault), ['__proto__', 'bounded']);
+    assert.equal(Object.getOwnPropertyDescriptor(reachProtoFault, '__proto__')?.value, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
