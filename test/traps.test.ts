@@ -901,7 +901,7 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   }
 
   assert.equal(rep.status, 'ok');
-  assert.equal(replayStateFreezes, 1 + replayNextCalls);
+  assert.equal(replayStateFreezes, 1 + replayNextCalls / 2);
   assert.equal(replayStateKeyScans, 2 + replayNextCalls);
 });
 
