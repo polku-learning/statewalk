@@ -51,12 +51,17 @@ const REFERENCE_TARGETS: readonly ReferenceTarget[] = [
 function wrapActions(
   actions: Readonly<Record<string, ActionSpec<AnyWorld>>>,
   mapNext: (next: AnyWorld, prev: AnyWorld) => AnyWorld,
+  gateWhen?: (prev: AnyWorld) => boolean,
 ): Record<string, ActionSpec<AnyWorld>> {
   const out: Record<string, ActionSpec<AnyWorld>> = {};
   for (const [k, a] of Object.entries(actions)) {
+    const wrappedWhen =
+      gateWhen !== undefined
+        ? (w: AnyWorld, p: unknown): boolean => gateWhen(w) && (a.when === undefined || a.when(w, p))
+        : a.when;
     out[k] = {
       ...(a.params !== undefined ? { params: a.params } : {}),
-      ...(a.when !== undefined ? { when: a.when } : {}),
+      ...(wrappedWhen !== undefined ? { when: wrappedWhen } : {}),
       next: (w, p) => mapNext(a.next(w, p), w),
     };
   }
@@ -202,6 +207,90 @@ const CORRUPTIONS: readonly Corruption[] = [
     expectedVerdicts: ['invalid_model'],
   },
   {
+    name: 'when-disabled dummy param',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params === undefined)!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            params: () => ['real', 'dummy'],
+            when: (w, p) => p === 'real' && (targetAction.when !== undefined ? targetAction.when(w, undefined) : true),
+            next: (w) => targetAction.next(w, undefined),
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'coupled gate-2 dummy param',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params === undefined)!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            params: (w) =>
+              (targetAction.when !== undefined ? targetAction.when(w, undefined) : true)
+                ? [1, 2, 999]
+                : [999],
+            when: (_w, p) => p !== 999,
+            next: (w) => targetAction.next(w, undefined),
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'self-loop-only dummy param',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params === undefined)!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            params: () => ['real', 'selfLoopDummy'],
+            ...(targetAction.when !== undefined ? { when: (w) => targetAction.when!(w, undefined) } : {}),
+            next: (w, p) => (p === 'selfLoopDummy' ? w : targetAction.next(w, undefined)),
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'bound-pruned dummy param',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params === undefined)!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        bound: (w) => !('__pruned' in w) && (base.bound !== undefined ? base.bound(w) : true),
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            params: () => ['real', 'boundDummy'],
+            ...(targetAction.when !== undefined ? { when: (w) => targetAction.when!(w, undefined) } : {}),
+            next: (w, p) => (p === 'boundDummy' ? { ...w, __pruned: true } : targetAction.next(w, undefined)),
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
     name: 'shared mutable order-dependent state',
     apply: (t) => {
       const base = t.buildClean();
@@ -249,6 +338,29 @@ const CORRUPTIONS: readonly Corruption[] = [
         },
         ...(base.environment !== undefined
           ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, escaped: prev['escaped']! })) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'bound-pruned terminal outgoing edge',
+    apply: (t) => {
+      const base = t.buildClean();
+      const gateProbe = (w: AnyWorld): boolean => w['probe'] === 1;
+      return {
+        ...base,
+        init: base.init.map((w) => ({ ...w, probe: 0 })),
+        bound: (w) => (base.bound === undefined || base.bound(w)) && (w['probe'] as number) <= 1,
+        actions: {
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, probe: prev['probe']! }), gateProbe),
+          bumpProbe: {
+            when: (w) => w['probe'] === 0 || (base.terminal !== undefined ? base.terminal(w) : false),
+            next: (w) => ({ ...w, probe: (w['probe'] as number) + 1 }),
+          },
+        },
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, probe: prev['probe']! }), gateProbe) }
           : {}),
       };
     },
@@ -412,6 +524,26 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         );
       }
       if (
+        corruption.name === 'when-disabled dummy param' ||
+        corruption.name === 'self-loop-only dummy param' ||
+        corruption.name === 'bound-pruned dummy param'
+      ) {
+        assert.ok(
+          mutated.failures.some(
+            (f) => f.kind === 'vacuity' && f.message.includes('fewer than 2 distinct parameter values'),
+          ),
+          `${target.name} + "${corruption.name}": must trigger Gate 5 vacuity failure`,
+        );
+      }
+      if (corruption.name === 'coupled gate-2 dummy param') {
+        assert.ok(
+          mutated.failures.some(
+            (f) => f.kind === 'vacuity' && f.message.includes('when() was never false for any firing parameter'),
+          ),
+          `${target.name} + "${corruption.name}": must trigger Gate 2 vacuity failure`,
+        );
+      }
+      if (
         corruption.name === 'getter smuggling in next' ||
         corruption.name === 'second-call getter smuggling in next'
       ) {
@@ -420,6 +552,40 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
           `${target.name} + "${corruption.name}": must trigger soundness failure`,
         );
       }
+      if (corruption.name === 'bound-pruned terminal outgoing edge') {
+        assert.ok(
+          mutated.failures.some(
+            (f) => f.kind === 'soundness' && f.message === 'Terminal state has outgoing non-self-loop transitions',
+          ),
+          `${target.name} + "${corruption.name}": must trigger terminal outgoing soundness failure`,
+        );
+      }
     }
   }
+});
+
+test('State-partitioned parameters across phases satisfy Gate 2 and Gate 5', () => {
+  const clean = buildCoverageGrantSpec();
+  const res = check(
+    model({
+      ...clean,
+      actions: {
+        ...clean.actions,
+        toggleFreeze: {
+          params: () => ['freeze', 'unfreeze'] as const,
+          when: (w, op) => (op === 'freeze' ? !w.frozen && w.remaining > 0 : w.frozen),
+          next: (w, op) => ({ ...w, frozen: op === 'freeze' }),
+        },
+        freeze: {
+          when: (w) => !w.frozen && w.remaining > 0,
+          next: (w) => ({ ...w, frozen: true }),
+        },
+        unfreeze: {
+          when: (w) => w.frozen,
+          next: (w) => ({ ...w, frozen: false }),
+        },
+      },
+    }),
+  );
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
 });

@@ -101,7 +101,7 @@ function hashDirectorySha256(rootDir: string): Record<string, string> {
 
 function buildAndPackIsolated(buildDir: string): IsolatedBuildResult {
   mkdirSync(buildDir, { recursive: true });
-  for (const file of ['package.json', 'tsconfig.json', 'README.md', 'LICENSE'] as const) {
+  for (const file of ['package.json', 'tsconfig.json', 'tsconfig.lib.json', 'README.md', 'LICENSE'] as const) {
     copyFileSync(resolve(REPO_ROOT, file), join(buildDir, file));
   }
   cpSync(resolve(REPO_ROOT, 'src'), join(buildDir, 'src'), { recursive: true });
