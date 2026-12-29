@@ -250,7 +250,10 @@ type ActionStats = {
   fired: boolean;
   sawTrue: boolean;
   sawFalse: boolean;
-  sawMultiParams: boolean;
+  sawMultiFiredParams: boolean;
+  sawFalseOnFiredParam: boolean;
+  firedParamKeys: Set<string>;
+  sawFalseParamKeys: Set<string>;
   sawSelfLoop: boolean;
   sawBoundPruned: boolean;
 };
@@ -519,10 +522,11 @@ function freezeAndDeduplicateParams(
   rawParams: readonly unknown[],
   label: string,
   frozenKeys: WeakMap<object, string>,
-): { readonly params: readonly unknown[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
+): { readonly params: readonly unknown[]; readonly paramKeys: readonly string[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
   const seen = new Set<object>([rawParams]);
   const path: PathSegment[] = [];
   const unique: unknown[] = [];
+  const paramKeys: string[] = [];
   const itemKeys = new Set<string>();
   const len = rawParams.length;
   let fullKey = '[';
@@ -540,10 +544,11 @@ function freezeAndDeduplicateParams(
     if (!itemKeys.has(child.key)) {
       itemKeys.add(child.key);
       unique.push(child.value);
+      paramKeys.push(child.key);
     }
   }
   seen.delete(rawParams);
-  return { params: unique, key: `${fullKey}]`, itemKeys };
+  return { params: unique, paramKeys, key: `${fullKey}]`, itemKeys };
 }
 
 function canonicalKey(value: unknown, frozenKeys?: WeakMap<object, string>): string {
@@ -596,18 +601,48 @@ function formatPath(segments: readonly PathSegment[]): string {
   return out;
 }
 
-function readPathKey(state: unknown, segments: readonly PathSegment[], frozenKeys?: WeakMap<object, string>): string {
+const ABSENT = Symbol('absent');
+
+function readPathValue(state: unknown, segments: readonly PathSegment[]): unknown {
   let cursor: unknown = state;
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
     if (typeof seg === 'number') {
-      if (!Array.isArray(cursor) || seg < 0 || seg >= cursor.length) return '<absent>';
+      if (!Array.isArray(cursor) || seg < 0 || seg >= cursor.length) return ABSENT;
       cursor = cursor[seg];
     } else {
-      if (!isPlainObject(cursor) || !Object.prototype.hasOwnProperty.call(cursor, seg)) return '<absent>';
+      if (!isPlainObject(cursor) || !Object.hasOwn(cursor, seg)) return ABSENT;
       cursor = cursor[seg];
     }
   }
-  return canonicalKey(cursor, frozenKeys);
+  return cursor;
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === ABSENT || b === ABSENT) return false;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aIsArr = Array.isArray(a);
+  if (aIsArr !== Array.isArray(b)) return false;
+  if (aIsArr) {
+    const arrA = a as readonly unknown[];
+    const arrB = b as readonly unknown[];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i += 1) {
+      if (!valuesEqual(arrA[i], arrB[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]!;
+    if (!Object.hasOwn(objB, k) || !valuesEqual(objA[k], objB[k])) return false;
+  }
+  return true;
 }
 
 function classifyError(err: unknown): 'purity' | 'determinism' | 'soundness' {
@@ -769,6 +804,7 @@ function evaluateStateTransitions<W>(
     const stats = hooks.actionStats?.get(entry.key);
     const hasParams = entry.spec.params !== undefined;
     let paramList: readonly unknown[] = [undefined];
+    let paramKeys: readonly string[] | undefined = undefined;
 
     if (hasParams) {
       const label = `Action "${entry.name}" params()`;
@@ -781,18 +817,31 @@ function evaluateStateTransitions<W>(
         const p2Key = hooks.runGuard(() => validateAndKey(p2, `${entry.name}.params`, hooks.frozenKeys), label);
         if (deduped.key !== p2Key) hooks.failDeterminism(label);
       }
-      if (stats !== undefined && deduped.params.length >= 2) stats.sawMultiParams = true;
       paramList = deduped.params;
+      paramKeys = deduped.paramKeys;
     }
 
-    for (const param of paramList) {
+    for (let pi = 0; pi < paramList.length; pi += 1) {
+      const param = paramList[pi];
+      const paramKey = paramKeys !== undefined ? paramKeys[pi]! : undefined;
       if (entry.spec.when !== undefined) {
         const label = `Action "${entry.name}" when()`;
         const enabled = hooks.runBool(() => entry.spec.when!(state, param), label);
         if (enabled) {
           if (stats !== undefined) stats.sawTrue = true;
         } else {
-          if (stats !== undefined) stats.sawFalse = true;
+          if (stats !== undefined) {
+            stats.sawFalse = true;
+            if (paramKey !== undefined && !stats.sawFalseOnFiredParam) {
+              if (stats.firedParamKeys.has(paramKey)) {
+                stats.sawFalseOnFiredParam = true;
+                stats.sawFalseParamKeys.clear();
+                if (stats.sawMultiFiredParams) stats.firedParamKeys.clear();
+              } else {
+                stats.sawFalseParamKeys.add(paramKey);
+              }
+            }
+          }
           continue;
         }
       }
@@ -819,7 +868,26 @@ function evaluateStateTransitions<W>(
         if (stats !== undefined) stats.sawSelfLoop = true;
       } else {
         hasNonSelfOut = true;
-        if (stats !== undefined) stats.fired = true;
+        if (stats !== undefined) {
+          stats.fired = true;
+          if (paramKey !== undefined) {
+            const needFalseCheck = entry.spec.when !== undefined && !stats.sawFalseOnFiredParam;
+            if (!stats.sawMultiFiredParams || needFalseCheck) {
+              stats.firedParamKeys.add(paramKey);
+              if (!stats.sawMultiFiredParams && stats.firedParamKeys.size >= 2) {
+                stats.sawMultiFiredParams = true;
+              }
+              if (needFalseCheck && stats.sawFalseParamKeys.has(paramKey)) {
+                stats.sawFalseOnFiredParam = true;
+                stats.sawFalseParamKeys.clear();
+              }
+              if (stats.sawMultiFiredParams && (entry.spec.when === undefined || stats.sawFalseOnFiredParam)) {
+                stats.firedParamKeys.clear();
+                stats.sawFalseParamKeys.clear();
+              }
+            }
+          }
+        }
       }
       if (!onTransition({ entry, stepInfo, nextState: fn1, nextKey, isSelfLoop })) {
         stoppedEarly = true;
@@ -890,7 +958,10 @@ function explore<W>(
         fired: false,
         sawTrue: false,
         sawFalse: false,
-        sawMultiParams: false,
+        sawMultiFiredParams: false,
+        sawFalseOnFiredParam: false,
+        firedParamKeys: new Set<string>(),
+        sawFalseParamKeys: new Set<string>(),
         sawSelfLoop: false,
         sawBoundPruned: false,
       });
@@ -994,10 +1065,44 @@ function explore<W>(
       frozenInits.push(frozenInit);
     }
 
-    const remainingPaths: Array<{ readonly pathKey: string; readonly segments: readonly PathSegment[] }> | undefined =
-      initPaths !== undefined
-        ? Array.from(initPaths.entries(), ([pathKey, segments]) => ({ pathKey, segments }))
-        : undefined;
+    const remainingUniformPaths: Array<{
+      readonly pathKey: string;
+      readonly segments: readonly PathSegment[];
+      readonly initValue: unknown;
+    }> | undefined = initPaths !== undefined ? [] : undefined;
+    const remainingMultiInitPaths: Array<{
+      readonly pathKey: string;
+      readonly segments: readonly PathSegment[];
+    }> | undefined = initPaths !== undefined ? [] : undefined;
+
+    if (initPaths !== undefined && remainingUniformPaths !== undefined && remainingMultiInitPaths !== undefined) {
+      const firstInit = frozenInits[0]!.value;
+      if (frozenInits.length === 1) {
+        for (const [pathKey, segments] of initPaths) {
+          remainingUniformPaths.push({
+            pathKey,
+            segments,
+            initValue: readPathValue(firstInit, segments),
+          });
+        }
+      } else {
+        for (const [pathKey, segments] of initPaths) {
+          const firstValue = readPathValue(firstInit, segments);
+          let isUniform = true;
+          for (let i = 1; i < frozenInits.length; i += 1) {
+            if (!valuesEqual(firstValue, readPathValue(frozenInits[i]!.value, segments))) {
+              isUniform = false;
+              break;
+            }
+          }
+          if (isUniform) {
+            remainingUniformPaths.push({ pathKey, segments, initValue: firstValue });
+          } else {
+            remainingMultiInitPaths.push({ pathKey, segments });
+          }
+        }
+      }
+    }
 
     let stoppedEarly = false;
     for (const frozenInit of frozenInits) {
@@ -1035,6 +1140,11 @@ function explore<W>(
       u.key = undefined;
       head += 1;
 
+      const uMultiValues: unknown[] | undefined =
+        remainingMultiInitPaths !== undefined && remainingMultiInitPaths.length > 0
+          ? remainingMultiInitPaths.map((entry) => readPathValue(uState, entry.segments))
+          : undefined;
+
       const evalRes = evaluateStateTransitions(spec, actions, uState, currKey, evalHooks, (t) => {
         if (spec.steps !== undefined) {
           for (const stepName of stepNames) {
@@ -1052,19 +1162,39 @@ function explore<W>(
         let targetId = lookupNodeId(t.nextKey);
         if (targetId === undefined) {
           targetId = addNode(t.nextState, t.nextKey, u.id, t.stepInfo);
+          if (remainingUniformPaths !== undefined && changedFields !== undefined && remainingUniformPaths.length > 0) {
+            for (let i = remainingUniformPaths.length - 1; i >= 0; i -= 1) {
+              const entry = remainingUniformPaths[i]!;
+              if (!valuesEqual(readPathValue(t.nextState, entry.segments), entry.initValue)) {
+                changedFields.add(entry.pathKey);
+                const lastIdx = remainingUniformPaths.length - 1;
+                if (i !== lastIdx) {
+                  remainingUniformPaths[i] = remainingUniformPaths[lastIdx]!;
+                }
+                remainingUniformPaths.pop();
+              }
+            }
+          }
         }
 
         if (!t.isSelfLoop) {
-          if (remainingPaths !== undefined && changedFields !== undefined && remainingPaths.length > 0) {
-            for (let i = remainingPaths.length - 1; i >= 0; i -= 1) {
-              const entry = remainingPaths[i]!;
-              if (readPathKey(uState, entry.segments, frozenKeys) !== readPathKey(t.nextState, entry.segments, frozenKeys)) {
+          if (
+            remainingMultiInitPaths !== undefined &&
+            uMultiValues !== undefined &&
+            changedFields !== undefined &&
+            remainingMultiInitPaths.length > 0
+          ) {
+            for (let i = remainingMultiInitPaths.length - 1; i >= 0; i -= 1) {
+              const entry = remainingMultiInitPaths[i]!;
+              if (!valuesEqual(uMultiValues[i], readPathValue(t.nextState, entry.segments))) {
                 changedFields.add(entry.pathKey);
-                const lastIdx = remainingPaths.length - 1;
+                const lastIdx = remainingMultiInitPaths.length - 1;
                 if (i !== lastIdx) {
-                  remainingPaths[i] = remainingPaths[lastIdx]!;
+                  remainingMultiInitPaths[i] = remainingMultiInitPaths[lastIdx]!;
+                  uMultiValues[i] = uMultiValues[lastIdx];
                 }
-                remainingPaths.pop();
+                remainingMultiInitPaths.pop();
+                uMultiValues.pop();
               }
             }
           }
@@ -1211,8 +1341,8 @@ function unfiredReasonSuffix(stats: ActionStats): string {
 function formatStuckValues<W>(frozenInits: readonly W[], segments: readonly PathSegment[]): string {
   const values = new Set<string>();
   for (const initState of frozenInits) {
-    const value = readPathKey(initState, segments);
-    if (value !== '<absent>') values.add(value);
+    const value = readPathValue(initState, segments);
+    if (value !== ABSENT) values.add(canonicalKey(value));
   }
   if (values.size === 0) return '<absent>';
   return Array.from(values).sort().join(', ');
@@ -1415,10 +1545,20 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       }
       if (entry.spec.when !== undefined) {
         if (!stats.sawTrue) failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" when() was never true` });
-        if (!stats.sawFalse) failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" when() was never false` });
+        if (!stats.sawFalse) {
+          failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" when() was never false` });
+        } else if (entry.spec.params !== undefined && !stats.sawFalseOnFiredParam) {
+          failures.push({
+            kind: 'vacuity',
+            message: `${entry.kind} "${entry.name}" when() was never false for any firing parameter`,
+          });
+        }
       }
-      if (entry.spec.params !== undefined && !stats.sawMultiParams) {
-        failures.push({ kind: 'vacuity', message: `${entry.kind} "${entry.name}" params() never returned >= 2 distinct values` });
+      if (entry.spec.params !== undefined && !stats.sawMultiFiredParams) {
+        failures.push({
+          kind: 'vacuity',
+          message: `${entry.kind} "${entry.name}" params() fired fewer than 2 distinct parameter values on non-self-loop in-bound transitions`,
+        });
       }
     }
     if (spec.terminal !== undefined) {
