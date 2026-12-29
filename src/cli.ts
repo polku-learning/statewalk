@@ -368,14 +368,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function canonicalKey(value: unknown): string {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'number') return Object.is(value, -0) ? '0' : JSON.stringify(value);
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalKey(item)).join(',')}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aIsArray = Array.isArray(a);
+  const bIsArray = Array.isArray(b);
+  if (aIsArray || bIsArray) {
+    if (!aIsArray || !bIsArray || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!jsonValuesEqual(a[key], b[key])) return false;
+  }
+  return true;
 }
 
 const SAFE_DIFF_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -394,6 +407,7 @@ function collectObjectDiffs(
   prefix: string,
   changes: string[],
 ): void {
+  if (prev === next) return;
   for (const key of Object.keys(prev)) {
     const path = joinDiffPath(prefix, key);
     if (!Object.prototype.hasOwnProperty.call(next, key)) {
@@ -401,12 +415,12 @@ function collectObjectDiffs(
     } else {
       const prevVal = prev[key];
       const nextVal = next[key];
-      if (canonicalKey(prevVal) === canonicalKey(nextVal)) {
+      if (prevVal === nextVal) {
         continue;
       }
       if (isPlainObject(prevVal) && isPlainObject(nextVal)) {
         collectObjectDiffs(prevVal, nextVal, path, changes);
-      } else {
+      } else if (!jsonValuesEqual(prevVal, nextVal)) {
         changes.push(`${path}: ${JSON.stringify(prevVal)} -> ${JSON.stringify(nextVal)}`);
       }
     }
@@ -419,15 +433,13 @@ function collectObjectDiffs(
 }
 
 function formatStateDiff(prev: unknown, next: unknown): string {
+  if (prev === next) return '(no state change)';
   if (isPlainObject(prev) && isPlainObject(next)) {
-    if (canonicalKey(prev) === canonicalKey(next)) {
-      return '(no state change)';
-    }
     const changes: string[] = [];
     collectObjectDiffs(prev, next, '', changes);
     return changes.length === 0 ? '(no state change)' : changes.join(', ');
   }
-  return canonicalKey(prev) === canonicalKey(next) ? '(no state change)' : JSON.stringify(next);
+  return jsonValuesEqual(prev, next) ? '(no state change)' : JSON.stringify(next);
 }
 
 function modelWithoutReachable(m: Model<JsonValue>): Model<JsonValue> {

@@ -3,8 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { execPath } from 'node:process';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { check, model, replay, uses } from '../dist/index.js';
 import * as counterProd from './fixtures/counter-prod.ts';
 import { buildConfigSecretCache, buildQueueOnceAck } from './fixtures/reference-models.ts';
@@ -952,6 +954,211 @@ test('CLI formatTrace skips reachability BFS while preserving post-step terminal
     assert.equal(postErrRes.status, 1);
     assert.ok(postErrRes.stderr.includes('  1. [action] step -> n: 0 -> 1'), postErrRes.stderr);
     assert.ok(postErrRes.stderr.includes('  error: post-step terminal error with reachable'), postErrRes.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI diff scales linearly on deeply nested models and preserves edge-case parity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'statewalk-single-pass-diff-'));
+  try {
+    writeFileSync(
+      join(dir, 'prod.ts'),
+      [
+        'export function inc(n: number): number {',
+        '  return n + 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const makeNestedModel = (depth: number, width: number, steps: number): string =>
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod.ts";',
+        'const prod = uses(prodMod);',
+        `const DEPTH = ${depth};`,
+        `const WIDTH = ${width};`,
+        `const STEPS = ${steps};`,
+        'function buildTree(d: number, leaf: number): Record<string, unknown> {',
+        '  const node: Record<string, unknown> = {};',
+        '  for (let i = 0; i < WIDTH; i += 1) {',
+        '    node[`p${i}`] = `v_${d}_${i}`;',
+        '  }',
+        '  if (d === 0) {',
+        '    node.leaf = leaf;',
+        '  } else {',
+        '    node.child = buildTree(d - 1, leaf);',
+        '  }',
+        '  return node;',
+        '}',
+        'function getLeaf(node: Record<string, unknown>, d: number): number {',
+        '  let cur: Record<string, unknown> = node;',
+        '  for (let i = d; i > 0; i -= 1) {',
+        '    cur = cur.child as Record<string, unknown>;',
+        '  }',
+        '  return cur.leaf as number;',
+        '}',
+        'function bumpTree(node: Record<string, unknown>, d: number, nextLeaf: number): Record<string, unknown> {',
+        '  if (d === 0) return { ...node, leaf: nextLeaf };',
+        '  return { ...node, child: bumpTree(node.child as Record<string, unknown>, d - 1, nextLeaf) };',
+        '}',
+        'export default model<Record<string, unknown>>({',
+        '  subjects: { counter: prod },',
+        '  init: [buildTree(DEPTH, 0)],',
+        '  actions: {',
+        '    step: {',
+        '      when: (w) => getLeaf(w, DEPTH) < STEPS,',
+        '      next: (w) => bumpTree(w, DEPTH, prod.inc(getLeaf(w, DEPTH))),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    belowMax: { claim: "leaf < steps", holds: (w) => getLeaf(w, DEPTH) < STEPS },',
+        '  },',
+        '  terminal: (w) => getLeaf(w, DEPTH) === STEPS,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n');
+
+    const shallowPath = join(dir, 'nested-d5.model.ts');
+    const deepPath = join(dir, 'nested-d50.model.ts');
+    writeFileSync(shallowPath, makeNestedModel(5, 10, 100), 'utf8');
+    writeFileSync(deepPath, makeNestedModel(50, 10, 100), 'utf8');
+
+    const deepMod = (await import(pathToFileURL(deepPath).href)) as { readonly default: Parameters<typeof check>[0] };
+    const checkStart = performance.now();
+    const deepCheck = check(deepMod.default);
+    const checkMs = performance.now() - checkStart;
+    assert.equal(deepCheck.verdict, 'counterexample');
+
+    const shallowCliStart = performance.now();
+    const shallowCli = runCli(['check', shallowPath], dir);
+    const shallowCliMs = performance.now() - shallowCliStart;
+    assert.equal(shallowCli.status, 1);
+
+    const deepCliStart = performance.now();
+    const deepCli = runCli(['check', deepPath], dir);
+    const deepCliMs = performance.now() - deepCliStart;
+    assert.equal(deepCli.status, 1);
+
+    const deepLeafPath = `${'child.'.repeat(50)}leaf`;
+    assert.ok(deepCli.stderr.includes(`  1. [action] step -> ${deepLeafPath}: 0 -> 1\n`), deepCli.stderr);
+    assert.ok(deepCli.stderr.includes(`  100. [action] step -> ${deepLeafPath}: 99 -> 100\n`), deepCli.stderr);
+    const extraCliMs = Math.max(0, deepCliMs - shallowCliMs);
+    assert.ok(
+      extraCliMs < checkMs * 3,
+      `Expected linear CLI diff scaling (extraCliMs=${extraCliMs.toFixed(1)}ms < 3 * checkMs=${(checkMs * 3).toFixed(1)}ms; deepCliMs=${deepCliMs.toFixed(1)}ms, shallowCliMs=${shallowCliMs.toFixed(1)}ms)`,
+    );
+
+    const edgeCaseModel = join(dir, 'edge-cases.model.ts');
+    writeFileSync(
+      edgeCaseModel,
+      [
+        `import { model, uses } from ${JSON.stringify(DIST_INDEX_URL)};`,
+        'import * as prodMod from "./prod.ts";',
+        'const prod = uses(prodMod);',
+        'function withOwnProto(val: number): Record<string, unknown> {',
+        '  const obj: Record<string, unknown> = {};',
+        '  Object.defineProperty(obj, "__proto__", { value: val, enumerable: true, configurable: true, writable: true });',
+        '  return obj;',
+        '}',
+        'function nullProtoObj(entries: Record<string, unknown>): Record<string, unknown> {',
+        '  return Object.assign(Object.create(null) as Record<string, unknown>, entries);',
+        '}',
+        'export default model<Record<string, unknown>>({',
+        '  subjects: { counter: prod },',
+        '  init: [{',
+        '    phase: 0,',
+        '    zero: 0,',
+        '    arr: [{ a: 1, b: 2 }, 0, nullProtoObj({ k: 1 })],',
+        '    protoBox: {},',
+        '    protoArr: [withOwnProto(1)],',
+        '    np: nullProtoObj({ k: 1 }),',
+        '    opt: { keep: 1, drop: 2 },',
+        '  }],',
+        '  actions: {',
+        '    negZeroAndReorder: {',
+        '      when: (w) => w.phase === 0,',
+        '      next: (w) => ({',
+        '        phase: prod.inc(w.phase as number),',
+        '        zero: -0,',
+        '        arr: [{ b: 2, a: 1 }, -0, { k: 1 }],',
+        '        protoBox: w.protoBox,',
+        '        protoArr: [withOwnProto(1)],',
+        '        np: { k: 1 },',
+        '        opt: w.opt,',
+        '      }),',
+        '    },',
+        '    addProtoAndUpdateNullProto: {',
+        '      when: (w) => w.phase === 1,',
+        '      next: (w) => ({',
+        '        phase: prod.inc(w.phase as number),',
+        '        zero: 0,',
+        '        arr: [{ b: 2, a: 3 }, 0, { k: 1 }],',
+        '        protoBox: withOwnProto(1),',
+        '        protoArr: [{}],',
+        '        np: nullProtoObj({ k: 2 }),',
+        '        opt: { keep: 1 },',
+        '      }),',
+        '    },',
+        '    mutateProtoAndAddMissing: {',
+        '      when: (w) => w.phase === 2,',
+        '      next: (w) => ({',
+        '        phase: prod.inc(w.phase as number),',
+        '        zero: 0,',
+        '        arr: [{ a: 3 }],',
+        '        protoBox: withOwnProto(2),',
+        '        protoArr: [{}],',
+        '        np: nullProtoObj({ k: 2 }),',
+        '        opt: { keep: 1, added: 9 },',
+        '      }),',
+        '    },',
+        '    removeProto: {',
+        '      when: (w) => w.phase === 3,',
+        '      next: (w) => ({',
+        '        phase: prod.inc(w.phase as number),',
+        '        zero: 0,',
+        '        arr: [{ a: 3 }],',
+        '        protoBox: {},',
+        '        protoArr: [{}],',
+        '        np: nullProtoObj({ k: 2 }),',
+        '        opt: { keep: 1, added: 9 },',
+        '      }),',
+        '    },',
+        '  },',
+        '  invariants: {',
+        '    lt4: { claim: "phase < 4", holds: (w) => (w.phase as number) < 4 },',
+        '  },',
+        '  terminal: (w) => w.phase === 4,',
+        '  faults: {},',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const edgeRes = runCli(['check', edgeCaseModel], dir);
+    assert.equal(edgeRes.status, 1);
+    assert.ok(edgeRes.stderr.includes('  1. [action] negZeroAndReorder -> phase: 0 -> 1\n'), edgeRes.stderr);
+    assert.ok(
+      edgeRes.stderr.includes(
+        '  2. [action] addProtoAndUpdateNullProto -> phase: 1 -> 2, arr: [{"b":2,"a":1},0,{"k":1}] -> [{"b":2,"a":3},0,{"k":1}], +protoBox.__proto__: 1, protoArr: [{"__proto__":1}] -> [{}], np.k: 1 -> 2, -opt.drop\n',
+      ),
+      edgeRes.stderr,
+    );
+    assert.ok(
+      edgeRes.stderr.includes(
+        '  3. [action] mutateProtoAndAddMissing -> phase: 2 -> 3, arr: [{"b":2,"a":3},0,{"k":1}] -> [{"a":3}], protoBox.__proto__: 1 -> 2, +opt.added: 9\n',
+      ),
+      edgeRes.stderr,
+    );
+    assert.ok(
+      edgeRes.stderr.includes(
+        '  4. [action] removeProto -> phase: 3 -> 4, -protoBox.__proto__\n',
+      ),
+      edgeRes.stderr,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
