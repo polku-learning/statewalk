@@ -854,11 +854,13 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
 
   assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
   assert.equal(res.states, 3);
-  assert.equal(nextCalls % 2, 0);
-  assert.equal(paramsCalls % 2, 0);
+  assert.equal((nextCalls - res.edges) % 2, 0);
+  assert.equal((paramsCalls - res.states) % 2, 0);
   const expectedExploreCount = 3;
-  assert.equal(stateFreezes, expectedExploreCount + nextCalls / 2);
-  assert.equal(paramFreezes, (paramsCalls / 2) * 3);
+  const totalNextEvaluations = res.edges + (nextCalls - res.edges) / 2;
+  const totalParamsEvaluations = res.states + (paramsCalls - res.states) / 2;
+  assert.equal(stateFreezes, expectedExploreCount + totalNextEvaluations);
+  assert.equal(paramFreezes, totalParamsEvaluations * 3);
   assert.equal(stateKeyScans, expectedExploreCount + 1 + nextCalls);
   assert.equal(paramKeyScans, paramsCalls * 3);
 
