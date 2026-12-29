@@ -154,6 +154,31 @@ function compareCodePoints(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const CANDIDATE_EXTENSIONS = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'] as const;
+
+function buildRelativeCandidates(specifier: string): readonly string[] {
+  const suffixIndex = specifier.search(/[?#]/);
+  const basePath = suffixIndex === -1 ? specifier : specifier.slice(0, suffixIndex);
+  const suffix = suffixIndex === -1 ? '' : specifier.slice(suffixIndex);
+  if (basePath !== '.' && basePath !== '..' && !basePath.startsWith('./') && !basePath.startsWith('../')) {
+    return [];
+  }
+  if (basePath === '.' || basePath === '..' || basePath.endsWith('/')) {
+    const dirBase = basePath.replace(/\/+$/, '');
+    return CANDIDATE_EXTENSIONS.map((ext) => `${dirBase}/index${ext}${suffix}`);
+  }
+  if (basePath.endsWith('.js')) return [`${basePath.slice(0, -3)}.ts${suffix}`];
+  if (basePath.endsWith('.mjs')) return [`${basePath.slice(0, -4)}.mts${suffix}`];
+  if (basePath.endsWith('.cjs')) return [`${basePath.slice(0, -4)}.cts${suffix}`];
+  if (basePath.endsWith('.ts') || basePath.endsWith('.mts') || basePath.endsWith('.cts')) {
+    return [];
+  }
+  return [
+    ...CANDIDATE_EXTENSIONS.map((ext) => `${basePath}${ext}${suffix}`),
+    ...CANDIDATE_EXTENSIONS.map((ext) => `${basePath}/index${ext}${suffix}`),
+  ];
+}
+
 function installTsResolveHooks(): void {
   const selfIndexUrl = new URL('./index.js', import.meta.url).href;
   registerHooks({
@@ -164,17 +189,7 @@ function installTsResolveHooks(): void {
       try {
         return nextResolve(specifier, context);
       } catch (err) {
-        const isRelative = specifier.startsWith('./') || specifier.startsWith('../');
-        if (!isRelative) throw err;
-        const candidates: string[] = [];
-        if (specifier.endsWith('.js')) {
-          candidates.push(`${specifier.slice(0, -3)}.ts`);
-        } else if (specifier.endsWith('.mjs')) {
-          candidates.push(`${specifier.slice(0, -4)}.mts`);
-        } else if (extname(specifier) === '') {
-          candidates.push(`${specifier}.ts`, `${specifier}/index.ts`, `${specifier}.mts`);
-        }
-        for (const candidate of candidates) {
+        for (const candidate of buildRelativeCandidates(specifier)) {
           try {
             return nextResolve(candidate, context);
           } catch {
