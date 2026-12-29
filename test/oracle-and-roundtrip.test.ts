@@ -18,7 +18,7 @@ function naiveOracle<W>(spec: ModelSpec<W>): OracleResult {
     ...Object.entries(spec.actions).map(([name, a]) => ({ name, kind: 'action' as const, a })),
     ...Object.entries(spec.environment ?? {}).map(([name, a]) => ({ name, kind: 'environment' as const, a })),
   ];
-  const nodes: Array<{ state: W; depth: number; inEdges: number[] }> = [];
+  const nodes: Array<{ state: W; depth: number; inEdges: number[]; truncated: boolean }> = [];
   const seen = new Map<string, number>();
   const violations = new Map<string, OracleViolation>();
   let truncated = 0;
@@ -30,7 +30,7 @@ function naiveOracle<W>(spec: ModelSpec<W>): OracleResult {
     const existing = seen.get(k);
     if (existing !== undefined) return existing;
     const id = nodes.length;
-    nodes.push({ state, depth, inEdges: [] });
+    nodes.push({ state, depth, inEdges: [], truncated: false });
     seen.set(k, id);
     for (const [name, inv] of Object.entries(spec.invariants)) {
       if (!inv.holds(state)) record({ property: name, kind: 'invariant', minLen: depth });
@@ -63,29 +63,45 @@ function naiveOracle<W>(spec: ModelSpec<W>): OracleResult {
         }
       }
     }
+    u.truncated = nodeTruncated;
     if (nodeTruncated) truncated += 1;
     if (!hasOut && !nodeTruncated && !(spec.terminal && spec.terminal(u.state))) {
       record({ property: 'deadlock', kind: 'deadlock', minLen: u.depth });
     }
   }
   for (const [rName, rSpec] of Object.entries(spec.reachable ?? {})) {
-    const good = new Set<number>();
+    const status = new Uint8Array(nodes.length);
     const q: number[] = [];
     for (let i = 0; i < nodes.length; i += 1) {
       if (rSpec.goal(nodes[i]!.state)) {
-        good.add(i);
+        status[i] = 1;
         q.push(i);
       }
     }
     for (let h = 0; h < q.length; h += 1) {
       for (const prev of nodes[q[h]!]!.inEdges) {
-        if (!good.has(prev)) {
-          good.add(prev);
+        if (status[prev] === 0) {
+          status[prev] = 1;
           q.push(prev);
         }
       }
     }
-    const badIdx = nodes.findIndex((_, idx) => !good.has(idx));
+    const tq: number[] = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      if (nodes[i]!.truncated && status[i] === 0) {
+        status[i] = 2;
+        tq.push(i);
+      }
+    }
+    for (let h = 0; h < tq.length; h += 1) {
+      for (const prev of nodes[tq[h]!]!.inEdges) {
+        if (status[prev] === 0) {
+          status[prev] = 2;
+          tq.push(prev);
+        }
+      }
+    }
+    const badIdx = nodes.findIndex((_, idx) => status[idx] === 0);
     if (badIdx !== -1) record({ property: rName, kind: 'reachable', minLen: nodes[badIdx]!.depth });
   }
   const verdict = violations.size > 0 ? 'counterexample' : truncated > 0 ? 'verified_within_bound' : 'verified';
@@ -239,7 +255,7 @@ function makeOracleSuite(): readonly OracleCase[] {
       },
     },
     {
-      name: 'bound truncation with stuck branch fails reachable',
+      name: 'bound truncation with goal beyond bound yields verified_within_bound',
       build: () => {
         const sub = uses(oracleSub);
         return {
@@ -248,6 +264,34 @@ function makeOracleSuite(): readonly OracleCase[] {
           actions: {
             finish: { when: (w) => w.s === 0, next: () => ({ s: -1 }) },
             climb: { when: (w) => w.s >= 0, next: (w) => ({ s: sub.inc(w.s) }) },
+          },
+          bound: (w) => w.s <= 3,
+          invariants: { ok: { claim: 's >= -1 and s <= 3', holds: (w) => w.s >= -1 && w.s <= 3 } },
+          reachable: { goal: { claim: 'can reach -1', goal: (w) => w.s === -1 } },
+          terminal: (w) => w.s === -1,
+          faults: {
+            underflow: { swap: { 'sub.inc': () => -2 }, breaks: ['ok'] },
+            closedCycle: {
+              swap: { 'sub.inc': (n: number) => (n === 0 ? 1 : n === 1 ? 2 : 1) },
+              breaks: ['goal'],
+            },
+          },
+        };
+      },
+    },
+    {
+      name: 'bound truncation with closed trap branch fails reachable',
+      build: () => {
+        const sub = uses(oracleSub);
+        return {
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            finish: { when: (w) => w.s === 0, next: () => ({ s: -1 }) },
+            climb: { when: (w) => w.s >= 0, next: (w) => ({ s: sub.inc(w.s) }) },
+            enterTrap: { when: (w) => w.s === 0, next: () => ({ s: -2 }) },
+            trapA: { when: (w) => w.s === -2, next: () => ({ s: -3 }) },
+            trapB: { when: (w) => w.s === -3, next: () => ({ s: -2 }) },
           },
           bound: (w) => w.s <= 3,
           invariants: { ok: { claim: 's <= 3', holds: (w) => w.s <= 3 } },
@@ -458,6 +502,200 @@ test('Exhaustive 3-state all-edge-subsets (64 non-terminal + 15 terminal graphs)
       assert.deepEqual(replayed.states[replayed.states.length - 1], replayed.finalState, `${tag} [${v.property}]: states[last]`);
     }
   }
+});
+
+test('Exhaustive 3-state bounded all-edge-subsets (64 edge masks x 7 bound masks) agree with Floyd-Warshall oracle in check() and replay()', () => {
+  const directedEdges: readonly [number, number][] = [
+    [0, 1],
+    [0, 2],
+    [1, 0],
+    [1, 2],
+    [2, 0],
+    [2, 1],
+  ];
+
+  for (let edgeMask = 0; edgeMask < 64; edgeMask += 1) {
+    const adj: boolean[][] = [
+      [false, false, false],
+      [false, false, false],
+      [false, false, false],
+    ];
+    for (let bit = 0; bit < directedEdges.length; bit += 1) {
+      if ((edgeMask & (1 << bit)) !== 0) {
+        const [u, v] = directedEdges[bit]!;
+        adj[u]![v] = true;
+      }
+    }
+
+    const reach: boolean[][] = [
+      [true, adj[0]![1]!, adj[0]![2]!],
+      [adj[1]![0]!, true, adj[1]![2]!],
+      [adj[2]![0]!, adj[2]![1]!, true],
+    ];
+    for (let k = 0; k < 3; k += 1) {
+      for (let i = 0; i < 3; i += 1) {
+        for (let j = 0; j < 3; j += 1) {
+          if (reach[i]![k] && reach[k]![j]) reach[i]![j] = true;
+        }
+      }
+    }
+
+    const reachableStates = [0, 1, 2].filter((v) => reach[0]![v]);
+
+    for (let boundMask = 1; boundMask < 8; boundMask += 1) {
+      const isTrunc = (u: number): boolean => (boundMask & (1 << u)) !== 0;
+      const expectedTruncCount = reachableStates.filter((u) => isTrunc(u)).length;
+      const expectedDeadlock = reachableStates.some((u) => !isTrunc(u) && ![0, 1, 2].some((v) => adj[u]![v]));
+      const expectedReach2Violation = reachableStates.some(
+        (u) => !reach[u]![2] && ![0, 1, 2].some((v) => reach[u]![v] && isTrunc(v)),
+      );
+
+      const makeBoundedGraphModel = (): Model<S> => {
+        const sub = uses(oracleSub);
+        return model<S>({
+          subjects: { sub },
+          init: [{ s: 0 }],
+          actions: {
+            move: {
+              params: (w) => [
+                ...[0, 1, 2].filter((v) => adj[w.s]![v]),
+                ...(isTrunc(w.s) ? [3] : []),
+              ],
+              next: (_w, dst: number) => ({ s: sub.identity(dst) }),
+            },
+          },
+          bound: (w) => w.s <= 2,
+          invariants: { inBounds: { claim: 's in 0..2', holds: (w) => w.s >= 0 && w.s <= 2 } },
+          reachable: { canReach2: { claim: 'can always reach 2', goal: (w) => w.s === 2 } },
+          faults: {},
+        });
+      };
+
+      const res = check(makeBoundedGraphModel());
+      const tag = `edgeMask=${edgeMask},boundMask=${boundMask}`;
+      assert.equal(res.states, reachableStates.length, `${tag}: state count mismatch`);
+      assert.equal(res.truncatedByBound, expectedTruncCount, `${tag}: truncatedByBound mismatch`);
+      const violSet = new Set(res.violations.map((v) => v.property));
+      assert.equal(violSet.has('deadlock'), expectedDeadlock, `${tag}: deadlock mismatch`);
+      assert.equal(violSet.has('canReach2'), expectedReach2Violation, `${tag}: reachable mismatch`);
+
+      for (const v of res.violations) {
+        const replayed = replay(makeBoundedGraphModel(), v.trace);
+        assert.equal(replayed.status, 'violated', `${tag} [${v.property}]: replay status`);
+        assert.ok(replayed.violated.includes(v.property), `${tag} [${v.property}]: replay violated`);
+      }
+
+      for (const u of reachableStates) {
+        const steps =
+          u === 0
+            ? []
+            : u === 1
+              ? adj[0]![1]
+                ? [{ kind: 'action' as const, action: 'move', param: 1 }]
+                : [
+                    { kind: 'action' as const, action: 'move', param: 2 },
+                    { kind: 'action' as const, action: 'move', param: 1 },
+                  ]
+              : adj[0]![2]
+                ? [{ kind: 'action' as const, action: 'move', param: 2 }]
+                : [
+                    { kind: 'action' as const, action: 'move', param: 1 },
+                    { kind: 'action' as const, action: 'move', param: 2 },
+                  ];
+        const replayed = replay(makeBoundedGraphModel(), { init: { s: 0 }, steps });
+        const nodeDeadlock = !isTrunc(u) && ![0, 1, 2].some((v) => adj[u]![v]);
+        const nodeReachViolated = !reach[u]![2] && ![0, 1, 2].some((v) => reach[u]![v] && isTrunc(v));
+        if (nodeDeadlock || nodeReachViolated) {
+          assert.equal(replayed.status, 'violated', `${tag} state=${u}: expected violated`);
+          assert.equal(replayed.violated.includes('deadlock'), nodeDeadlock, `${tag} state=${u}: deadlock replay mismatch`);
+          assert.equal(replayed.violated.includes('canReach2'), nodeReachViolated, `${tag} state=${u}: reachable replay mismatch`);
+        } else {
+          assert.equal(replayed.status, 'ok', `${tag} state=${u}: expected ok, got ${JSON.stringify(replayed)}`);
+        }
+      }
+    }
+  }
+});
+
+test('Bounded reachable models preserve zero-goal detail only when node 0 stays violated and reject bound-only Gate 6 faults', () => {
+  const makeTruncatedNoGoalWithTrap = (): Model<S> => {
+    const sub = uses(oracleSub);
+    return model<S>({
+      subjects: { sub },
+      init: [{ s: 0 }],
+      actions: {
+        climb: { when: (w) => w.s >= 0, next: (w) => ({ s: sub.inc(w.s) }) },
+        enterTrap: { when: (w) => w.s === 0, next: () => ({ s: -1 }) },
+        spinA: { when: (w) => w.s === -1, next: () => ({ s: -2 }) },
+        spinB: { when: (w) => w.s === -2, next: () => ({ s: -1 }) },
+      },
+      bound: (w) => w.s <= 2,
+      invariants: { ok: { claim: 's <= 2', holds: (w) => w.s <= 2 } },
+      reachable: { goal: { claim: 'can reach 99', goal: (w) => w.s === 99 } },
+      faults: {},
+    });
+  };
+
+  const trapRes = check(makeTruncatedNoGoalWithTrap());
+  assert.equal(trapRes.verdict, 'counterexample');
+  const trapFailure = trapRes.failures.find((f) => f.kind === 'reachable' && f.property === 'goal');
+  assert.ok(trapFailure !== undefined);
+  assert.equal(trapFailure.message.includes('(no explored state satisfied goal())'), false);
+  assert.equal(trapFailure.trace?.steps.length, 1);
+
+  const okReplay = replay(makeTruncatedNoGoalWithTrap(), {
+    init: { s: 0 },
+    steps: [{ kind: 'action', action: 'climb' }],
+  });
+  assert.equal(okReplay.status, 'ok');
+
+  const closedZeroGoalRes = check(
+    model<S>({
+      subjects: { sub: uses(oracleSub) },
+      init: [{ s: 0 }, { s: 10 }],
+      actions: {
+        spin0: { when: (w) => w.s === 0, next: () => ({ s: 1 }) },
+        spin1: { when: (w) => w.s === 1, next: () => ({ s: 0 }) },
+        climb10: { when: (w) => w.s >= 10, next: (w) => ({ s: w.s + 1 }) },
+      },
+      bound: (w) => w.s <= 11,
+      invariants: { ok: { claim: 's <= 11', holds: (w) => w.s <= 11 } },
+      reachable: { goal: { claim: 'can reach 99', goal: (w) => w.s === 99 } },
+      faults: {},
+    }),
+  );
+  assert.equal(closedZeroGoalRes.verdict, 'counterexample');
+  const zeroNodeFailure = closedZeroGoalRes.failures.find((f) => f.kind === 'reachable' && f.property === 'goal');
+  assert.ok(zeroNodeFailure !== undefined);
+  assert.equal(zeroNodeFailure.message.includes('(no explored state satisfied goal())'), true);
+  assert.equal(zeroNodeFailure.trace?.steps.length, 0);
+
+  const subGate6 = uses(oracleSub);
+  const gate6Res = check(
+    model<S>({
+      subjects: { sub: subGate6 },
+      init: [{ s: 0 }],
+      actions: {
+        finish: { when: (w) => w.s === 0, next: () => ({ s: -1 }) },
+        climb: { when: (w) => w.s >= 0, next: (w) => ({ s: subGate6.inc(w.s) }) },
+      },
+      bound: (w) => w.s <= 3,
+      invariants: { ok: { claim: 's >= -1 and s <= 3', holds: (w) => w.s >= -1 && w.s <= 3 } },
+      reachable: { goal: { claim: 'can reach -1', goal: (w) => w.s === -1 } },
+      terminal: (w) => w.s === -1,
+      faults: {
+        underflow: { swap: { 'sub.inc': () => -2 }, breaks: ['ok'] },
+        boundOnly: { swap: { 'sub.inc': () => 10 }, breaks: ['goal'] },
+      },
+    }),
+  );
+  assert.equal(gate6Res.verdict, 'invalid_model');
+  assert.ok(
+    gate6Res.failures.some(
+      (f) => f.kind === 'fault' && f.property === 'goal' && f.message.includes('did not break expected property "goal"'),
+    ),
+    `Expected Gate 6 to reject bound-only fault, got ${JSON.stringify(gate6Res.failures)}`,
+  );
 });
 
 test('Unbounded fault terminates early once expected properties break and round-trips through fresh replay', () => {
