@@ -2720,6 +2720,37 @@ test('Packed dist/index.d.ts enforces all strict tsc --noEmit generic model cont
       ].join('\n'),
       false,
     );
+
+    runTscProbe(
+      'probe-10-limit-failure-trace-narrowing',
+      [
+        'import { check, model, replay, uses } from "statewalk";',
+        'import type { Trace } from "statewalk";',
+        'import * as prodMod from "./prod.js";',
+        'type World = { readonly n: number };',
+        'const prod = uses(prodMod);',
+        'const init: readonly World[] = [{ n: 0 }];',
+        'const m = model({',
+        '  subjects: { counter: prod },',
+        '  init,',
+        '  maxStates: 2,',
+        '  actions: { step: { next: (w) => ({ n: prod.add(w.n, 1) }) } },',
+        '  invariants: { ok: { claim: "n >= 0", holds: (w) => w.n >= 0 } },',
+        '  faults: {},',
+        '});',
+        'const res = check(m);',
+        'export const limitTraces: Trace<World>[] = [];',
+        'for (const f of res.failures) {',
+        '  if (f.kind === "limit") {',
+        '    const narrowed: Trace<World> = f.trace;',
+        '    replay(m, narrowed);',
+        '    limitTraces.push(narrowed);',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      true,
+    );
   } finally {
     rmSync(packDir, { recursive: true, force: true });
     rmSync(consumerDir, { recursive: true, force: true });
