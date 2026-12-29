@@ -883,6 +883,10 @@ function evaluateStateTransitions<W>(
   return { hasNonSelfOut, truncatedByBound, isTerminal, isDeadlock, stoppedEarly: false };
 }
 
+const REACH_VIOLATED = 0;
+const REACH_HOLDS = 1;
+const REACH_UNKNOWN_TRUNCATED = 2;
+
 function explore<W>(
   spec: ModelSpec<W>,
   maxStates: number,
@@ -918,8 +922,9 @@ function explore<W>(
       reachNames.some((name) => stopWhenBroken.has(name)));
   const deferReachable = hasReachable && !needReachable;
   const inEdges: (number[] | undefined)[] | undefined = hasReachable ? [] : undefined;
-  let reachCapacity = needReachable ? Math.min(maxStates, 64) : 0;
+  let reachCapacity = hasReachable ? Math.min(maxStates, 64) : 0;
   const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
+  let reachTruncated = new Uint8Array(reachCapacity);
   let totalEdges = 0;
   let truncatedCount = 0;
   let maxShortestSteps = 0;
@@ -1206,7 +1211,7 @@ function explore<W>(
         }
       }
 
-      if (needReachable) {
+      if (hasReachable) {
         if (u.id >= reachCapacity) {
           reachCapacity = Math.min(maxStates, reachCapacity * 2);
           for (let r = 0; r < reachGoals.length; r += 1) {
@@ -1214,12 +1219,20 @@ function explore<W>(
             nextBuf.set(reachGoals[r]!);
             reachGoals[r] = nextBuf;
           }
+          const nextTruncated = new Uint8Array(reachCapacity);
+          nextTruncated.set(reachTruncated);
+          reachTruncated = nextTruncated;
         }
-        for (let r = 0; r < reachNames.length; r += 1) {
-          const reachName = reachNames[r]!;
-          const reachSpec = spec.reachable![reachName]!;
-          if (checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName)) {
-            reachGoals[r]![u.id] = 1;
+        if (evalRes.truncatedByBound) {
+          reachTruncated[u.id] = 1;
+        }
+        if (needReachable) {
+          for (let r = 0; r < reachNames.length; r += 1) {
+            const reachName = reachNames[r]!;
+            const reachSpec = spec.reachable![reachName]!;
+            if (checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName)) {
+              reachGoals[r]![u.id] = REACH_HOLDS;
+            }
           }
         }
       }
@@ -1241,7 +1254,7 @@ function explore<W>(
           const reachName = reachNames[r]!;
           const reachSpec = spec.reachable![reachName]!;
           if (checkBool(() => reachSpec.goal(nodeState), `Reachable "${reachName}" goal()`, node.id, undefined, reachName)) {
-            reachGoals[r]![node.id] = 1;
+            reachGoals[r]![node.id] = REACH_HOLDS;
           }
         }
         if (node.parentId !== null) {
@@ -1255,26 +1268,15 @@ function explore<W>(
       for (let r = 0; r < reachNames.length; r += 1) {
         const reachName = reachNames[r]!;
         const reachSpec = spec.reachable![reachName]!;
-        const canReach = reachGoals[r]!;
+        const reachState = reachGoals[r]!;
         const revQueue: number[] = [];
 
         for (let i = 0; i < nodes.length; i += 1) {
-          if (canReach[i] === 1) {
+          if (reachState[i] === REACH_HOLDS) {
             revQueue.push(i);
           }
         }
-        if (revQueue.length === 0) {
-          recordViolation(
-            violations,
-            failures,
-            reachName,
-            'reachable',
-            reachSpec.claim,
-            () => buildTrace(nodes, 0, undefined, faultName),
-            `"${reachName}" violated: ${reachSpec.claim} (no explored state satisfied goal())`,
-          );
-          continue;
-        }
+        const hadGoal = revQueue.length > 0;
         let rHead = 0;
         while (rHead < revQueue.length) {
           const curr = revQueue[rHead]!;
@@ -1282,16 +1284,49 @@ function explore<W>(
           const prevs = inEdges![curr];
           if (prevs !== undefined) {
             for (const prev of prevs) {
-              if (canReach[prev] === 0) {
-                canReach[prev] = 1;
+              if (reachState[prev] === REACH_VIOLATED) {
+                reachState[prev] = REACH_HOLDS;
                 revQueue.push(prev);
               }
             }
           }
         }
+
+        if (truncatedCount > 0) {
+          const truncQueue: number[] = [];
+          for (let i = 0; i < nodes.length; i += 1) {
+            if (reachTruncated[i] === 1 && reachState[i] === REACH_VIOLATED) {
+              reachState[i] = REACH_UNKNOWN_TRUNCATED;
+              truncQueue.push(i);
+            }
+          }
+          let tHead = 0;
+          while (tHead < truncQueue.length) {
+            const curr = truncQueue[tHead]!;
+            tHead += 1;
+            const prevs = inEdges![curr];
+            if (prevs !== undefined) {
+              for (const prev of prevs) {
+                if (reachState[prev] === REACH_VIOLATED) {
+                  reachState[prev] = REACH_UNKNOWN_TRUNCATED;
+                  truncQueue.push(prev);
+                }
+              }
+            }
+          }
+        }
+
         for (let i = 0; i < nodes.length; i += 1) {
-          if (canReach[i] === 0) {
-            recordViolation(violations, failures, reachName, 'reachable', reachSpec.claim, () => buildTrace(nodes, i, undefined, faultName));
+          if (reachState[i] === REACH_VIOLATED) {
+            recordViolation(
+              violations,
+              failures,
+              reachName,
+              'reachable',
+              reachSpec.claim,
+              () => buildTrace(nodes, i, undefined, faultName),
+              !hadGoal && i === 0 ? `"${reachName}" violated: ${reachSpec.claim} (no explored state satisfied goal())` : undefined,
+            );
             break;
           }
         }
@@ -1697,6 +1732,7 @@ function checkReplayReachable<W>(
 ): void {
   if (spec.reachable === undefined || remaining.size === 0) return;
 
+  let truncated = false;
   let head = 0;
   while (head < queue.length && remaining.size > 0) {
     const { state: curr, key: currKey } = queue[head]!;
@@ -1709,7 +1745,7 @@ function checkReplayReachable<W>(
     }
     if (remaining.size === 0) break;
 
-    evaluateStateTransitions(spec, actions, curr, currKey, hooks, (t) => {
+    const evalRes = evaluateStateTransitions(spec, actions, curr, currKey, hooks, (t) => {
       if (!seen.has(t.nextKey)) {
         if (seen.size >= maxStates) {
           throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
@@ -1719,10 +1755,16 @@ function checkReplayReachable<W>(
       }
       return true;
     });
+    if (evalRes.truncatedByBound) {
+      truncated = true;
+      break;
+    }
   }
 
-  for (const name of remaining) {
-    violated.add(name);
+  if (!truncated) {
+    for (const name of remaining) {
+      violated.add(name);
+    }
   }
 }
 
@@ -1912,7 +1954,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
               remaining.delete(name);
             }
           }
-          if (remaining.size > 0) {
+          if (remaining.size > 0 && !evalRes.truncatedByBound) {
             if (hitMaxStatesOnStart) {
               throw new Error(`Reachable check exceeded maxStates (${maxStates})`);
             }
