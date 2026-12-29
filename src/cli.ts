@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { extname, relative, resolve } from 'node:path';
 import { argv, cwd, exit, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { isModel } from './brand.js';
+import { brandModel, isModel } from './brand.js';
 import { check, replay } from './index.js';
 import type { CheckResult, JsonValue, Model, Trace } from './index.js';
 
@@ -154,6 +154,31 @@ function compareCodePoints(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const CANDIDATE_EXTENSIONS = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'] as const;
+
+function buildRelativeCandidates(specifier: string): readonly string[] {
+  const suffixIndex = specifier.search(/[?#]/);
+  const basePath = suffixIndex === -1 ? specifier : specifier.slice(0, suffixIndex);
+  const suffix = suffixIndex === -1 ? '' : specifier.slice(suffixIndex);
+  if (basePath !== '.' && basePath !== '..' && !basePath.startsWith('./') && !basePath.startsWith('../')) {
+    return [];
+  }
+  if (basePath === '.' || basePath === '..' || basePath.endsWith('/')) {
+    const dirBase = basePath.replace(/\/+$/, '');
+    return CANDIDATE_EXTENSIONS.map((ext) => `${dirBase}/index${ext}${suffix}`);
+  }
+  if (basePath.endsWith('.js')) return [`${basePath.slice(0, -3)}.ts${suffix}`];
+  if (basePath.endsWith('.mjs')) return [`${basePath.slice(0, -4)}.mts${suffix}`];
+  if (basePath.endsWith('.cjs')) return [`${basePath.slice(0, -4)}.cts${suffix}`];
+  if (basePath.endsWith('.ts') || basePath.endsWith('.mts') || basePath.endsWith('.cts')) {
+    return [];
+  }
+  return [
+    ...CANDIDATE_EXTENSIONS.map((ext) => `${basePath}${ext}${suffix}`),
+    ...CANDIDATE_EXTENSIONS.map((ext) => `${basePath}/index${ext}${suffix}`),
+  ];
+}
+
 function installTsResolveHooks(): void {
   const selfIndexUrl = new URL('./index.js', import.meta.url).href;
   registerHooks({
@@ -164,17 +189,7 @@ function installTsResolveHooks(): void {
       try {
         return nextResolve(specifier, context);
       } catch (err) {
-        const isRelative = specifier.startsWith('./') || specifier.startsWith('../');
-        if (!isRelative) throw err;
-        const candidates: string[] = [];
-        if (specifier.endsWith('.js')) {
-          candidates.push(`${specifier.slice(0, -3)}.ts`);
-        } else if (specifier.endsWith('.mjs')) {
-          candidates.push(`${specifier.slice(0, -4)}.mts`);
-        } else if (extname(specifier) === '') {
-          candidates.push(`${specifier}.ts`, `${specifier}/index.ts`, `${specifier}.mts`);
-        }
-        for (const candidate of candidates) {
+        for (const candidate of buildRelativeCandidates(specifier)) {
           try {
             return nextResolve(candidate, context);
           } catch {
@@ -207,9 +222,9 @@ function discoverFiles(dir: string, models: string[], locks: string[]): void {
   }
 }
 
-function sortedRecord(entries: readonly [string, string][]): Record<string, string> {
+function sortedRecord<V>(entries: readonly (readonly [string, V])[]): Record<string, V> {
   const sorted = [...entries].sort((a, b) => compareCodePoints(a[0], b[0]));
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, V>;
   for (const [k, v] of sorted) {
     out[k] = v;
   }
@@ -221,33 +236,35 @@ function buildLock(
   result: Extract<CheckResult<JsonValue>, { readonly verdict: 'verified' | 'verified_within_bound' }>,
 ): LockSummary {
   const spec = m.spec;
-  const subjects: Record<string, readonly string[]> = {};
-  for (const subjectName of Object.keys(result.subjects).sort()) {
-    subjects[subjectName] = [...(result.subjects[subjectName] ?? [])].sort();
-  }
+  const subjects = sortedRecord(
+    Object.keys(result.subjects).map(
+      (subjectName) => [subjectName, [...(result.subjects[subjectName] ?? [])].sort()] as const,
+    ),
+  );
   const actions = Object.keys(spec.actions).sort();
   const environment = spec.environment !== undefined ? Object.keys(spec.environment).sort() : [];
   const invariants = sortedRecord(
-    Object.keys(spec.invariants).map((k) => [k, spec.invariants[k]!.claim]),
+    Object.keys(spec.invariants).map((k) => [k, spec.invariants[k]!.claim] as const),
   );
   const steps = sortedRecord(
-    spec.steps !== undefined ? Object.keys(spec.steps).map((k) => [k, spec.steps![k]!.claim]) : [],
+    spec.steps !== undefined ? Object.keys(spec.steps).map((k) => [k, spec.steps![k]!.claim] as const) : [],
   );
   const reachable = sortedRecord(
-    spec.reachable !== undefined ? Object.keys(spec.reachable).map((k) => [k, spec.reachable![k]!.claim]) : [],
+    spec.reachable !== undefined ? Object.keys(spec.reachable).map((k) => [k, spec.reachable![k]!.claim] as const) : [],
   );
-  const faults: Record<string, Readonly<Record<string, number>>> = {};
-  for (const faultName of Object.keys(spec.faults).sort()) {
-    const report = result.faults[faultName];
-    const brokenSteps: Record<string, number> = {};
-    for (const prop of [...(report?.broken ?? [])].sort()) {
-      const violation = report?.violations[prop];
-      if (violation !== undefined) {
-        brokenSteps[prop] = violation.trace.steps.length;
+  const faults = sortedRecord(
+    Object.keys(spec.faults).map((faultName) => {
+      const report = result.faults[faultName];
+      const brokenEntries: Array<readonly [string, number]> = [];
+      for (const prop of report?.broken ?? []) {
+        const violation = report?.violations[prop];
+        if (violation !== undefined) {
+          brokenEntries.push([prop, violation.trace.steps.length]);
+        }
       }
-    }
-    faults[faultName] = brokenSteps;
-  }
+      return [faultName, sortedRecord(brokenEntries)] as const;
+    }),
+  );
   return {
     verdict: result.verdict,
     subjects,
@@ -351,14 +368,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function canonicalKey(value: unknown): string {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'number') return Object.is(value, -0) ? '0' : JSON.stringify(value);
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalKey(item)).join(',')}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aIsArray = Array.isArray(a);
+  const bIsArray = Array.isArray(b);
+  if (aIsArray || bIsArray) {
+    if (!aIsArray || !bIsArray || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!jsonValuesEqual(a[key], b[key])) return false;
+  }
+  return true;
 }
 
 const SAFE_DIFF_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -377,6 +407,7 @@ function collectObjectDiffs(
   prefix: string,
   changes: string[],
 ): void {
+  if (prev === next) return;
   for (const key of Object.keys(prev)) {
     const path = joinDiffPath(prefix, key);
     if (!Object.prototype.hasOwnProperty.call(next, key)) {
@@ -384,12 +415,12 @@ function collectObjectDiffs(
     } else {
       const prevVal = prev[key];
       const nextVal = next[key];
-      if (canonicalKey(prevVal) === canonicalKey(nextVal)) {
+      if (prevVal === nextVal) {
         continue;
       }
       if (isPlainObject(prevVal) && isPlainObject(nextVal)) {
         collectObjectDiffs(prevVal, nextVal, path, changes);
-      } else {
+      } else if (!jsonValuesEqual(prevVal, nextVal)) {
         changes.push(`${path}: ${JSON.stringify(prevVal)} -> ${JSON.stringify(nextVal)}`);
       }
     }
@@ -402,21 +433,19 @@ function collectObjectDiffs(
 }
 
 function formatStateDiff(prev: unknown, next: unknown): string {
+  if (prev === next) return '(no state change)';
   if (isPlainObject(prev) && isPlainObject(next)) {
-    if (canonicalKey(prev) === canonicalKey(next)) {
-      return '(no state change)';
-    }
     const changes: string[] = [];
     collectObjectDiffs(prev, next, '', changes);
     return changes.length === 0 ? '(no state change)' : changes.join(', ');
   }
-  return canonicalKey(prev) === canonicalKey(next) ? '(no state change)' : JSON.stringify(next);
+  return jsonValuesEqual(prev, next) ? '(no state change)' : JSON.stringify(next);
 }
 
 function modelWithoutReachable(m: Model<JsonValue>): Model<JsonValue> {
   if (m.spec.reachable === undefined) return m;
   const { reachable: _ignored, ...specWithoutReachable } = m.spec;
-  return { spec: specWithoutReachable };
+  return brandModel({ spec: specWithoutReachable });
 }
 
 function formatTrace(m: Model<JsonValue>, trace: Trace): string {
