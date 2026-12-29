@@ -200,7 +200,7 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     actions: {
       step: {
         params: () => [-0, 1],
-        when: (w) => w.n < 1,
+        when: (w) => w.n < 2,
         next: (w, delta: number) =>
           Object.is(delta, -0)
             ? { n: 99, arr: [99], nested: { v: 99 } }
@@ -211,11 +211,11 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     },
     invariants: {
       noNegZero: {
-        claim: 'no -0 values and n <= 1',
-        holds: (w) => !Object.is(w.n, -0) && !Object.is(w.arr[0], -0) && !Object.is(w.nested.v, -0) && w.n <= 1,
+        claim: 'no -0 values and n <= 2',
+        holds: (w) => !Object.is(w.n, -0) && !Object.is(w.arr[0], -0) && !Object.is(w.nested.v, -0) && w.n <= 2,
       },
     },
-    terminal: (w) => w.n === 1,
+    terminal: (w) => w.n === 2,
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['noNegZero'] } },
   });
 
@@ -854,11 +854,13 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
 
   assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
   assert.equal(res.states, 3);
-  assert.equal(nextCalls % 2, 0);
-  assert.equal(paramsCalls % 2, 0);
+  assert.equal((nextCalls - res.edges) % 2, 0);
+  assert.equal((paramsCalls - res.states) % 2, 0);
   const expectedExploreCount = 3;
-  assert.equal(stateFreezes, expectedExploreCount + nextCalls / 2);
-  assert.equal(paramFreezes, (paramsCalls / 2) * 3);
+  const totalNextEvaluations = res.edges + (nextCalls - res.edges) / 2;
+  const totalParamsEvaluations = res.states + (paramsCalls - res.states) / 2;
+  assert.equal(stateFreezes, expectedExploreCount + totalNextEvaluations);
+  assert.equal(paramFreezes, totalParamsEvaluations * 3);
   assert.equal(stateKeyScans, expectedExploreCount + 1 + nextCalls);
   assert.equal(paramKeyScans, paramsCalls * 3);
 
@@ -901,7 +903,7 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   }
 
   assert.equal(rep.status, 'ok');
-  assert.equal(replayStateFreezes, 1 + replayNextCalls);
+  assert.equal(replayStateFreezes, 1 + replayNextCalls / 2);
   assert.equal(replayStateKeyScans, 2 + replayNextCalls);
 });
 
@@ -940,6 +942,115 @@ test('Terminal state with bound-pruned outgoing non-self-loop transition fails s
     ),
     JSON.stringify(res.failures, null, 2),
   );
+});
+
+test('Baseline hard failures suppress subject zero-call vacuity and fault checks while preserving subjects summary', () => {
+  const prod = uses(counterProd);
+
+  const mSoundness = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: Number.NaN }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+
+  const mPurity = model<{ readonly items: number[] }>({
+    subjects: { counter: prod },
+    init: [{ items: [] }],
+    actions: {
+      push: {
+        when: (w) => w.items.length < 1,
+        next: (w) => {
+          w.items.push(1);
+          return { items: [prod.inc(0)] };
+        },
+      },
+    },
+    invariants: { small: { claim: 'length <= 1', holds: (w) => w.items.length <= 1 } },
+    terminal: (w) => w.items.length === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['small'] } },
+  });
+
+  let whenCalls = 0;
+  const mDeterminism = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => {
+          whenCalls += 1;
+          return whenCalls % 2 === 1 && w.n < 1;
+        },
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+
+  const mLimit = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }, { n: 1 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    maxStates: 1,
+  });
+
+  const hardCases = [
+    { kind: 'soundness' as const, res: check(mSoundness) },
+    { kind: 'purity' as const, res: check(mPurity) },
+    { kind: 'determinism' as const, res: check(mDeterminism) },
+    { kind: 'limit' as const, res: check(mLimit) },
+  ];
+
+  for (const c of hardCases) {
+    assert.equal(c.res.verdict, 'invalid_model', `${c.kind}: expected invalid_model`);
+    assert.ok(c.res.failures.some((f) => f.kind === c.kind), `${c.kind}: expected ${c.kind} failure`);
+    assert.equal(
+      c.res.failures.some((f) => f.kind === 'vacuity'),
+      false,
+      `${c.kind}: unexpected vacuity failure: ${JSON.stringify(c.res.failures)}`,
+    );
+    assert.equal(
+      c.res.failures.some((f) => f.kind === 'fault'),
+      false,
+      `${c.kind}: unexpected fault failure: ${JSON.stringify(c.res.failures)}`,
+    );
+    assert.deepEqual({ ...c.res.subjects }, { counter: [] }, `${c.kind}: expected subjects summary with empty array`);
+  }
+
+  const mUnusedSubject = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w) => w.n < 1,
+        next: (w) => ({ n: w.n + 1 }),
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 1', holds: (w) => w.n <= 1 } },
+    terminal: (w) => w.n === 1,
+    faults: {},
+  });
+  const rUnused = check(mUnusedSubject);
+  assert.equal(rUnused.verdict, 'invalid_model');
+  assert.ok(rUnused.failures.some((f) => f.kind === 'vacuity' && f.message.includes('Subject "counter"')));
+  assert.deepEqual({ ...rUnused.subjects }, { counter: [] });
 });
 
 

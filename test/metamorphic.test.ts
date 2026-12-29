@@ -207,6 +207,90 @@ const CORRUPTIONS: readonly Corruption[] = [
     expectedVerdicts: ['invalid_model'],
   },
   {
+    name: 'when-disabled dummy param',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params === undefined)!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            params: () => ['real', 'dummy'],
+            when: (w, p) => p === 'real' && (targetAction.when !== undefined ? targetAction.when(w, undefined) : true),
+            next: (w) => targetAction.next(w, undefined),
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'coupled gate-2 dummy param',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params === undefined)!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            params: (w) =>
+              (targetAction.when !== undefined ? targetAction.when(w, undefined) : true)
+                ? [1, 2, 999]
+                : [999],
+            when: (_w, p) => p !== 999,
+            next: (w) => targetAction.next(w, undefined),
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'self-loop-only dummy param',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params === undefined)!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            params: () => ['real', 'selfLoopDummy'],
+            ...(targetAction.when !== undefined ? { when: (w) => targetAction.when!(w, undefined) } : {}),
+            next: (w, p) => (p === 'selfLoopDummy' ? w : targetAction.next(w, undefined)),
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
+    name: 'bound-pruned dummy param',
+    apply: (t) => {
+      const base = t.buildClean();
+      const targetKey = Object.keys(base.actions).find((k) => base.actions[k]!.params === undefined)!;
+      const targetAction = base.actions[targetKey]!;
+      return {
+        ...base,
+        bound: (w) => !('__pruned' in w) && (base.bound !== undefined ? base.bound(w) : true),
+        actions: {
+          ...base.actions,
+          [targetKey]: {
+            params: () => ['real', 'boundDummy'],
+            ...(targetAction.when !== undefined ? { when: (w) => targetAction.when!(w, undefined) } : {}),
+            next: (w, p) => (p === 'boundDummy' ? { ...w, __pruned: true } : targetAction.next(w, undefined)),
+          },
+        },
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
     name: 'shared mutable order-dependent state',
     apply: (t) => {
       const base = t.buildClean();
@@ -440,6 +524,26 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         );
       }
       if (
+        corruption.name === 'when-disabled dummy param' ||
+        corruption.name === 'self-loop-only dummy param' ||
+        corruption.name === 'bound-pruned dummy param'
+      ) {
+        assert.ok(
+          mutated.failures.some(
+            (f) => f.kind === 'vacuity' && f.message.includes('fewer than 2 distinct parameter values'),
+          ),
+          `${target.name} + "${corruption.name}": must trigger Gate 5 vacuity failure`,
+        );
+      }
+      if (corruption.name === 'coupled gate-2 dummy param') {
+        assert.ok(
+          mutated.failures.some(
+            (f) => f.kind === 'vacuity' && f.message.includes('when() was never false for any firing parameter'),
+          ),
+          `${target.name} + "${corruption.name}": must trigger Gate 2 vacuity failure`,
+        );
+      }
+      if (
         corruption.name === 'getter smuggling in next' ||
         corruption.name === 'second-call getter smuggling in next'
       ) {
@@ -456,6 +560,116 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
           `${target.name} + "${corruption.name}": must trigger terminal outgoing soundness failure`,
         );
       }
+      const hasBaselineHardFailure = mutated.failures.some(
+        (f) =>
+          (f.kind === 'soundness' || f.kind === 'purity' || f.kind === 'determinism' || f.kind === 'limit') &&
+          !f.message.startsWith('Fault "'),
+      );
+      if (hasBaselineHardFailure) {
+        assert.equal(
+          mutated.failures.some((f) => f.kind === 'vacuity'),
+          false,
+          `${target.name} + "${corruption.name}": baseline hard failure must not emit vacuity failures: ${JSON.stringify(mutated.failures)}`,
+        );
+        assert.equal(
+          mutated.failures.some((f) => f.kind === 'fault'),
+          false,
+          `${target.name} + "${corruption.name}": baseline hard failure must not emit fault failures: ${JSON.stringify(mutated.failures)}`,
+        );
+      }
     }
   }
+});
+
+test('State-partitioned parameters across phases satisfy Gate 2 and Gate 5', () => {
+  const clean = buildCoverageGrantSpec();
+  const res = check(
+    model({
+      ...clean,
+      actions: {
+        ...clean.actions,
+        toggleFreeze: {
+          params: () => ['freeze', 'unfreeze'] as const,
+          when: (w, op) => (op === 'freeze' ? !w.frozen && w.remaining > 0 : w.frozen),
+          next: (w, op) => ({ ...w, frozen: op === 'freeze' }),
+        },
+        freeze: {
+          when: (w) => !w.frozen && w.remaining > 0,
+          next: (w) => ({ ...w, frozen: true }),
+        },
+        unfreeze: {
+          when: (w) => w.frozen,
+          next: (w) => ({ ...w, frozen: false }),
+        },
+      },
+    }),
+  );
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+});
+
+test('Metamorphic Gate 6 law rejects bound-pruning faults that only push reachable properties into bound() truncation', () => {
+  const grantBase = buildCoverageGrantSpec();
+  const grantBoundFault = check(
+    model({
+      ...grantBase,
+      bound: (w) => w.remaining <= 2,
+      faults: {
+        ...grantBase.faults,
+        boundPruneOnly: {
+          swap: { 'grant.applyGrant': () => 99 },
+          breaks: ['canExhaust'],
+        },
+      },
+    }),
+  );
+  assert.equal(grantBoundFault.verdict, 'invalid_model');
+  assert.ok(
+    grantBoundFault.failures.some(
+      (f) =>
+        f.kind === 'fault' &&
+        f.property === 'canExhaust' &&
+        f.message.includes('Fault "boundPruneOnly" did not break expected property "canExhaust"'),
+    ),
+    `Expected Gate 6 fault failure for CoverageGrant boundPruneOnly, got ${JSON.stringify(grantBoundFault.failures)}`,
+  );
+
+  const outboxBase = buildOutboxSpec();
+  const outboxBoundFault = check(
+    model({
+      ...outboxBase,
+      actions: {
+        ...outboxBase.actions,
+        claimOutbox: {
+          when: (w) => w.outboxPhase === 'pending',
+          next: (w) => ({
+            ...w,
+            outboxPhase: 'publishing' as const,
+            attempts: w.attempts + 1,
+          }),
+        },
+      },
+      bound: (w) => w.attempts <= 2,
+      faults: {
+        ...outboxBase.faults,
+        boundPruneOnly: {
+          swap: {
+            'outbox.onRelayOutcome'() {
+              return [{ type: 'requeue' as const }];
+            },
+          },
+          breaks: ['canFinish'],
+        },
+      },
+    }),
+  );
+  assert.equal(outboxBoundFault.verdict, 'invalid_model');
+  assert.ok(
+    outboxBoundFault.failures.some(
+      (f) =>
+        f.kind === 'fault' &&
+        f.property === 'canFinish' &&
+        f.message.includes('Fault "boundPruneOnly" did not break expected property "canFinish"'),
+    ),
+    `Expected Gate 6 fault failure for Outbox boundPruneOnly, got ${JSON.stringify(outboxBoundFault.failures)}`,
+  );
 });

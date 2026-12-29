@@ -374,3 +374,181 @@ test('stopWhenBroken guards reachable goal() during early-stopping faults while 
   );
   assert.ok(fallbackRes.faults['wrongTarget']?.violations['canReset'] !== undefined);
 });
+
+test('Reversed pass single-evaluates all callbacks while base and fault passes keep doubleCheck', () => {
+  const sub = uses(oracleSub);
+  const counts = {
+    params: 0,
+    when: 0,
+    next: 0,
+    bound: 0,
+    terminal: 0,
+    inv: 0,
+    step: 0,
+    goal: 0,
+  };
+
+  const m = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    bound: (w) => {
+      counts.bound += 1;
+      return w.n <= 2;
+    },
+    actions: {
+      advance: {
+        params: () => {
+          counts.params += 1;
+          return [1, 2];
+        },
+        when: (w, p) => {
+          counts.when += 1;
+          return w.n + p <= 2;
+        },
+        next: (w, p) => {
+          counts.next += 1;
+          return { n: sub.inc(w.n) + p - 1 };
+        },
+      },
+    },
+    terminal: (w) => {
+      counts.terminal += 1;
+      return w.n === 2;
+    },
+    invariants: {
+      bounded: {
+        claim: 'n <= 2',
+        holds: (w) => {
+          counts.inv += 1;
+          return w.n <= 2;
+        },
+      },
+    },
+    steps: {
+      mono: {
+        claim: 'n increases',
+        holds: (prev, _step, next) => {
+          counts.step += 1;
+          return next.n > prev.n;
+        },
+      },
+    },
+    reachable: {
+      reach2: {
+        claim: 'can reach 2',
+        goal: (w) => {
+          counts.goal += 1;
+          return w.n === 2;
+        },
+      },
+    },
+    faults: {},
+  });
+
+  const res = check(m);
+  assert.equal(res.verdict, 'invalid_model');
+  assert.equal(res.states, 3);
+  assert.equal(res.edges, 3);
+  assert.equal(counts.params, 3 * 3);
+  assert.equal(counts.when, 6 * 3);
+  assert.equal(counts.next, 3 * 3);
+  assert.equal(counts.bound, 4 * 3);
+  assert.equal(counts.terminal, 3 * 3);
+  assert.equal(counts.inv, 3 * 3);
+  assert.equal(counts.step, 3 * 3);
+  assert.equal(counts.goal, 3 * 3);
+
+  const subFlaky = uses(oracleSub);
+  let flip = false;
+  const mFlakyFault = model({
+    subjects: { sub: subFlaky },
+    init: [{ n: 0 }],
+    actions: {
+      advance: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: subFlaky.inc(w.n) }),
+      },
+      reset: {
+        when: (w) => w.n === 2,
+        next: () => ({ n: 0 }),
+      },
+    },
+    invariants: {
+      safe: { claim: 'n <= 2', holds: (w) => w.n <= 2 },
+    },
+    faults: {
+      flaky: {
+        swap: {
+          'sub.inc': (n: number) => {
+            flip = !flip;
+            return flip ? n + 5 : n + 6;
+          },
+        },
+        breaks: ['safe'],
+      },
+    },
+  });
+
+  const flakyRes = check(mFlakyFault);
+  assert.equal(flakyRes.verdict, 'invalid_model');
+  assert.ok(
+    flakyRes.failures.some((f) => f.kind === 'determinism' && f.message.includes('Fault "flaky"')),
+    JSON.stringify(flakyRes.failures, null, 2),
+  );
+});
+
+test('Weak non-reachable fault on reachable model runs single BFS without restarting explore()', () => {
+  const sub = uses(oracleSub);
+  let inFault = false;
+  let faultNextCalls = 0;
+
+  const m = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      advance: {
+        when: (w) => w.n < 4,
+        next: (w) => {
+          const n = sub.inc(w.n);
+          if (inFault) faultNextCalls += 1;
+          return { n };
+        },
+      },
+      reset: {
+        when: (w) => w.n === 4,
+        next: () => {
+          if (inFault) faultNextCalls += 1;
+          return { n: 0 };
+        },
+      },
+    },
+    invariants: {
+      safe: { claim: 'n <= 4', holds: (w) => w.n <= 4 },
+    },
+    reachable: {
+      canReset: { claim: 'can always reach 0', goal: (w) => w.n === 0 },
+    },
+    faults: {
+      weakTarget: {
+        swap: {
+          'sub.inc': (n: number) => {
+            inFault = true;
+            return n < 2 ? n + 1 : n;
+          },
+        },
+        breaks: ['safe'],
+      },
+    },
+  });
+
+  const res = check(m);
+  assert.equal(res.verdict, 'invalid_model');
+  assert.ok(
+    res.failures.some(
+      (f) => f.kind === 'fault' && f.message.includes('did not break expected property "safe" (actually broke: canReset, deadlock)'),
+    ),
+    JSON.stringify(res.failures, null, 2),
+  );
+  assert.ok(res.faults['weakTarget']?.violations['canReset'] !== undefined);
+  assert.equal(faultNextCalls, 6);
+});
