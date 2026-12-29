@@ -51,12 +51,17 @@ const REFERENCE_TARGETS: readonly ReferenceTarget[] = [
 function wrapActions(
   actions: Readonly<Record<string, ActionSpec<AnyWorld>>>,
   mapNext: (next: AnyWorld, prev: AnyWorld) => AnyWorld,
+  gateWhen?: (prev: AnyWorld) => boolean,
 ): Record<string, ActionSpec<AnyWorld>> {
   const out: Record<string, ActionSpec<AnyWorld>> = {};
   for (const [k, a] of Object.entries(actions)) {
+    const wrappedWhen =
+      gateWhen !== undefined
+        ? (w: AnyWorld, p: unknown): boolean => gateWhen(w) && (a.when === undefined || a.when(w, p))
+        : a.when;
     out[k] = {
       ...(a.params !== undefined ? { params: a.params } : {}),
-      ...(a.when !== undefined ? { when: a.when } : {}),
+      ...(wrappedWhen !== undefined ? { when: wrappedWhen } : {}),
       next: (w, p) => mapNext(a.next(w, p), w),
     };
   }
@@ -255,6 +260,29 @@ const CORRUPTIONS: readonly Corruption[] = [
     expectedVerdicts: ['invalid_model'],
   },
   {
+    name: 'bound-pruned terminal outgoing edge',
+    apply: (t) => {
+      const base = t.buildClean();
+      const gateProbe = (w: AnyWorld): boolean => w['probe'] === 1;
+      return {
+        ...base,
+        init: base.init.map((w) => ({ ...w, probe: 0 })),
+        bound: (w) => (base.bound === undefined || base.bound(w)) && (w['probe'] as number) <= 1,
+        actions: {
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, probe: prev['probe']! }), gateProbe),
+          bumpProbe: {
+            when: (w) => w['probe'] === 0 || (base.terminal !== undefined ? base.terminal(w) : false),
+            next: (w) => ({ ...w, probe: (w['probe'] as number) + 1 }),
+          },
+        },
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, probe: prev['probe']! }), gateProbe) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
+  {
     name: 'observable Math.random() nondeterminism in next',
     apply: (t) => {
       const base = t.buildClean();
@@ -418,6 +446,14 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
         assert.ok(
           mutated.failures.some((f) => f.kind === 'soundness'),
           `${target.name} + "${corruption.name}": must trigger soundness failure`,
+        );
+      }
+      if (corruption.name === 'bound-pruned terminal outgoing edge') {
+        assert.ok(
+          mutated.failures.some(
+            (f) => f.kind === 'soundness' && f.message === 'Terminal state has outgoing non-self-loop transitions',
+          ),
+          `${target.name} + "${corruption.name}": must trigger terminal outgoing soundness failure`,
         );
       }
     }

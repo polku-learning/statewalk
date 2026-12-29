@@ -1,6 +1,7 @@
 import { brandModel } from './brand.js';
 
 declare const usesBrand: unique symbol;
+declare const modelBrand: unique symbol;
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
@@ -66,7 +67,11 @@ type TypedActionSpec<W, P, IsWide extends boolean = false> = {
   readonly params?: (w: W) => readonly P[];
   readonly when?: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => boolean;
   readonly next: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => W;
-};
+} & ([unknown] extends [NoInfer<P>]
+  ? unknown
+  : NoInfer<P> extends JsonCompatible<NoInfer<P>>
+    ? unknown
+    : { readonly params?: (w: W) => readonly JsonCompatible<NoInfer<P>>[] });
 
 export type InvariantSpec<W> = {
   readonly claim: string;
@@ -139,7 +144,10 @@ type TypedModelSpec<
   readonly maxStates?: number;
 };
 
-export type Model<W = JsonValue> = { readonly spec: ModelSpec<W> };
+export type Model<W = JsonValue> = {
+  readonly spec: ModelSpec<W>;
+  readonly [modelBrand]: true;
+};
 export type Trace<W = JsonValue> = {
   readonly init: W;
   readonly steps: readonly TraceStep[];
@@ -177,6 +185,7 @@ export type FaultReport<W = JsonValue> = {
 type CheckResultBase<W> = {
   readonly states: number;
   readonly edges: number;
+  readonly maxShortestSteps: number;
   readonly subjects: Readonly<Record<string, readonly string[]>>;
   readonly faults: Readonly<Record<string, FaultReport<W>>>;
 };
@@ -273,6 +282,7 @@ type EvalHooks = {
 type ExploreOutcome<W> = {
   readonly states: number;
   readonly edges: number;
+  readonly maxShortestSteps: number;
   readonly truncatedByBound: number;
   keyToId: ReadonlyMap<string, number> | undefined;
   readonly keyMismatch: boolean;
@@ -763,13 +773,14 @@ function evaluateStateTransitions<W>(
         if (nextKey !== n2Key) hooks.failDeterminism(nextLabel, stepInfo);
       }
 
+      const isSelfLoop = nextKey === currKey;
       if (spec.bound !== undefined && !hooks.runBool(() => spec.bound!(fn1), 'bound()', stepInfo)) {
+        if (!isSelfLoop) hasNonSelfOut = true;
         truncatedByBound = true;
         if (stats !== undefined) stats.sawBoundPruned = true;
         continue;
       }
 
-      const isSelfLoop = nextKey === currKey;
       if (isSelfLoop) {
         if (stats !== undefined) stats.sawSelfLoop = true;
       } else {
@@ -836,6 +847,7 @@ function explore<W>(
   const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
   let totalEdges = 0;
   let truncatedCount = 0;
+  let maxShortestSteps = 0;
 
   if (actionStats !== undefined) {
     for (const a of actions) {
@@ -974,7 +986,12 @@ function explore<W>(
     };
 
     let head = 0;
+    let nextDepthStart = nodes.length;
     while (!stoppedEarly && head < nodes.length) {
+      if (head === nextDepthStart) {
+        maxShortestSteps += 1;
+        nextDepthStart = nodes.length;
+      }
       const u = nodes[head]!;
       currentNodeId = u.id;
       const uState = u.state!;
@@ -1134,6 +1151,7 @@ function explore<W>(
   return {
     states: nodes.length,
     edges: totalEdges,
+    maxShortestSteps,
     truncatedByBound: truncatedCount,
     keyToId: retainKeys ? keyToId : undefined,
     keyMismatch,
@@ -1253,8 +1271,7 @@ export function model<
     (NoInfer<W> extends JsonCompatible<NoInfer<W>> ? unknown : { readonly init: readonly JsonCompatible<NoInfer<W>>[] }),
 ): Model<W> {
   const m = Object.freeze({ spec: spec as unknown as ModelSpec<W> });
-  brandModel(m);
-  return m;
+  return brandModel(m);
 }
 
 export function check<W>(m: Model<W>): CheckResult<W> {
@@ -1295,6 +1312,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       verdict: 'invalid_model',
       states: 0,
       edges: 0,
+      maxShortestSteps: 0,
       truncatedByBound: 0,
       subjects: {},
       violations: [],
@@ -1320,7 +1338,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false, undefined, true, undefined, true));
   failures.push(...base.failures);
 
-  const subjectCallsSummary: Record<string, readonly string[]> = {};
+  const subjectCallsSummary = Object.create(null) as Record<string, readonly string[]>;
   for (const [subjectName, handle] of subjectsMap.entries()) {
     const called = Array.from(baselineCalls.get(handle) ?? []).sort();
     subjectCallsSummary[subjectName] = called;
@@ -1338,6 +1356,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     } else if (
       base.states !== rev.states ||
       base.edges !== rev.edges ||
+      base.maxShortestSteps !== rev.maxShortestSteps ||
       base.truncatedByBound !== rev.truncatedByBound ||
       rev.keyMismatch ||
       !sameStringSet(new Set(base.violations.keys()), new Set(rev.violations.keys()))
@@ -1381,7 +1400,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const faultReports: Record<string, FaultReport<W>> = {};
+  const faultReports = Object.create(null) as Record<string, FaultReport<W>>;
   const brokenByAnyFault = new Set<string>();
 
   if (!hardFail) {
@@ -1390,7 +1409,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       const swapKeys = Object.keys(faultSpec.swap);
       if (swapKeys.length === 0 || faultSpec.breaks.length === 0) {
         failures.push({ kind: 'fault', message: `Fault "${faultName}" must specify non-empty swap and breaks` });
-        faultReports[faultName] = { broken: [], violations: {} };
+        faultReports[faultName] = { broken: [], violations: Object.create(null) as Record<string, PropertyViolation<W>> };
         continue;
       }
 
@@ -1413,7 +1432,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       }
 
       if (!swapValid) {
-        faultReports[faultName] = { broken: [], violations: {} };
+        faultReports[faultName] = { broken: [], violations: Object.create(null) as Record<string, PropertyViolation<W>> };
         continue;
       }
 
@@ -1441,7 +1460,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
       const broken: string[] = [];
-      const faultViolations: Record<string, PropertyViolation<W>> = {};
+      const faultViolations = Object.create(null) as Record<string, PropertyViolation<W>>;
       for (const [propName, viol] of faultOutcome.violations.entries()) faultViolations[propName] = viol;
       const actualBroken = Array.from(faultOutcome.violations.keys()).sort();
       const actualSummary = actualBroken.length > 0 ? actualBroken.join(', ') : 'none';
@@ -1469,54 +1488,26 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const violations = Array.from(base.violations.values());
-  if (failures.length === 0) {
-    if (base.truncatedByBound > 0) {
-      return {
-        verdict: 'verified_within_bound',
-        states: base.states,
-        edges: base.edges,
-        truncatedByBound: base.truncatedByBound,
-        subjects: subjectCallsSummary,
-        violations: [],
-        failures: [],
-        faults: faultReports,
-      };
-    }
-    return {
-      verdict: 'verified',
-      states: base.states,
-      edges: base.edges,
-      truncatedByBound: 0,
-      subjects: subjectCallsSummary,
-      violations: [],
-      failures: [],
-      faults: faultReports,
-    };
-  }
-
-  if (!failures.some(isHardFailure) && violations.length > 0) {
-    return {
-      verdict: 'counterexample',
-      states: base.states,
-      edges: base.edges,
-      truncatedByBound: base.truncatedByBound,
-      subjects: subjectCallsSummary,
-      violations,
-      failures,
-      faults: faultReports,
-    };
-  }
-
-  return {
-    verdict: 'invalid_model',
+  const explored = {
     states: base.states,
     edges: base.edges,
-    truncatedByBound: base.truncatedByBound,
+    maxShortestSteps: base.maxShortestSteps,
     subjects: subjectCallsSummary,
+    faults: faultReports,
+  };
+  if (failures.length === 0) {
+    return base.truncatedByBound > 0
+      ? { ...explored, verdict: 'verified_within_bound', truncatedByBound: base.truncatedByBound, violations: [], failures: [] }
+      : { ...explored, verdict: 'verified', truncatedByBound: 0, violations: [], failures: [] };
+  }
+
+  const violations = Array.from(base.violations.values());
+  return {
+    ...explored,
+    verdict: !failures.some(isHardFailure) && violations.length > 0 ? 'counterexample' : 'invalid_model',
+    truncatedByBound: base.truncatedByBound,
     violations,
     failures,
-    faults: faultReports,
   };
 }
 
