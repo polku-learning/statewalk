@@ -407,7 +407,7 @@ test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object st
     const linearRes = runCli(['check', linearModel], dir);
     assert.equal(linearRes.status, 1);
     const totalCalls = Number(readFileSync(countFile, 'utf8'));
-    assert.equal(totalCalls, 36, `Expected 24 check calls + 12 double-checked replay calls = 36, got ${totalCalls}`);
+    assert.equal(totalCalls, 30, `Expected 18 check calls + 12 double-checked replay calls = 30, got ${totalCalls}`);
 
     const postErrorModel = join(dir, 'post-error.model.ts');
     writeFileSync(
@@ -925,7 +925,7 @@ test('CLI formatTrace skips reachability BFS while preserving post-step terminal
     assert.ok(reachRes.stderr.includes('  1. [action] step -> n: 0 -> 1'), reachRes.stderr);
     assert.ok(reachRes.stderr.includes('  2. [action] step -> n: 1 -> 2'), reachRes.stderr);
     const totalCalls = Number(readFileSync(countFile, 'utf8'));
-    assert.equal(totalCalls, 38, `Expected 32 check calls + 4 double-checked step replay calls + 2 double-checked final-state eval = 38, got ${totalCalls}`);
+    assert.equal(totalCalls, 30, `Expected 24 check calls + 4 double-checked step replay calls + 2 double-checked final-state eval = 30, got ${totalCalls}`);
 
     const postErrReachModel = join(dir, 'post-err-reach.model.ts');
     writeFileSync(
