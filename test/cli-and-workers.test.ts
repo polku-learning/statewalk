@@ -42,63 +42,43 @@ function collectSourceFiles(rootDir: string): string[] {
   return results;
 }
 
-function isAnyTypeNode(typeNode: ts.TypeNode): boolean {
-  let current: ts.TypeNode = typeNode;
-  while (ts.isParenthesizedTypeNode(current)) {
-    current = current.type;
-  }
-  return current.kind === ts.SyntaxKind.AnyKeyword;
-}
-
 function findHygieneViolations(filePath: string, content: string): string[] {
   const violations: string[] = [];
   const sourceFile = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true);
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, content);
-  const templateBraceDepths: number[] = [];
+  const seenCommentPositions = new Set<number>();
 
-  let token = scanner.scan();
-  while (token !== ts.SyntaxKind.EndOfFileToken) {
-    if (token === ts.SyntaxKind.TemplateHead) {
-      templateBraceDepths.push(0);
-    } else if (token === ts.SyntaxKind.OpenBraceToken) {
-      const top = templateBraceDepths[templateBraceDepths.length - 1];
-      if (top !== undefined) {
-        templateBraceDepths[templateBraceDepths.length - 1] = top + 1;
+  const recordCommentRanges = (ranges: readonly ts.CommentRange[] | undefined): void => {
+    if (ranges === undefined) {
+      return;
+    }
+    for (const range of ranges) {
+      if (seenCommentPositions.has(range.pos)) {
+        continue;
       }
-    } else if (token === ts.SyntaxKind.CloseBraceToken) {
-      const top = templateBraceDepths[templateBraceDepths.length - 1];
-      if (top !== undefined) {
-        if (top === 0) {
-          templateBraceDepths.pop();
-          token = scanner.reScanTemplateToken(false);
-          if (token === ts.SyntaxKind.TemplateMiddle) {
-            templateBraceDepths.push(0);
-          }
-          token = scanner.scan();
-          continue;
-        }
-        templateBraceDepths[templateBraceDepths.length - 1] = top - 1;
-      }
-    } else if (token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia) {
-      const line = sourceFile.getLineAndCharacterOfPosition(scanner.getTokenStart()).line + 1;
-      const text = scanner.getTokenText();
+      seenCommentPositions.add(range.pos);
+      const line = sourceFile.getLineAndCharacterOfPosition(range.pos).line + 1;
+      const text = content.slice(range.pos, range.end);
       const suppressionMatch = SUPPRESSION_DIRECTIVE.exec(text);
       if (suppressionMatch !== null) {
         violations.push(`${filePath}:${line}: forbidden suppression directive (${suppressionMatch[0]})`);
       } else {
-        const kindLabel = token === ts.SyntaxKind.SingleLineCommentTrivia ? 'SingleLineCommentTrivia' : 'MultiLineCommentTrivia';
+        const kindLabel =
+          range.kind === ts.SyntaxKind.SingleLineCommentTrivia ? 'SingleLineCommentTrivia' : 'MultiLineCommentTrivia';
         violations.push(`${filePath}:${line}: forbidden comment (${kindLabel})`);
       }
     }
-    token = scanner.scan();
-  }
+  };
 
   const visit = (node: ts.Node): void => {
-    if ((ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && isAnyTypeNode(node.type)) {
+    recordCommentRanges(ts.getLeadingCommentRanges(content, node.pos));
+    if (node.kind === ts.SyntaxKind.AnyKeyword) {
       const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
-      violations.push(`${filePath}:${line}: forbidden "as any" type assertion`);
+      violations.push(`${filePath}:${line}: forbidden "any" type`);
     }
-    ts.forEachChild(node, visit);
+    for (const child of node.getChildren(sourceFile)) {
+      visit(child);
+    }
+    recordCommentRanges(ts.getTrailingCommentRanges(content, node.end));
   };
   visit(sourceFile);
 
@@ -272,17 +252,21 @@ test('Static Workers-safety and AST hygiene checks on src/, test/, dist/index.js
   assert.equal(srcCli.includes('localeCompare'), false, 'src/cli.ts must not use localeCompare');
 });
 
-test('AST hygiene checker rejects comments, suppressions, and as any while allowing shebangs and string literals', () => {
-  const cleanWithShebangAndStrings = [
+test('AST hygiene checker rejects comments, suppressions, and any types while allowing shebangs, strings, templates, and clean regexes', () => {
+  const cleanWithShebangStringsAndRegexes = [
     '#!/usr/bin/env node',
     'export const a = "// not a comment";',
     'export const b = "/* also not a comment */";',
     'export const c = "@ts-expect-error as any";',
     'export const d = `prefix ${a} // still not a comment /* nope */`;',
     'export const e = `nested ${`inner ${b} // safe`} // safe too`;',
+    'export const f = /a\\/\\*not a comment\\*\\//;',
+    'export const g = /`/g;',
+    "export const h = /'/g;",
+    'export const any = 1;',
     '',
   ].join('\n');
-  assert.deepEqual(findHygieneViolations('clean.ts', cleanWithShebangAndStrings), []);
+  assert.deepEqual(findHygieneViolations('clean.ts', cleanWithShebangStringsAndRegexes), []);
 
   const singleLine = findHygieneViolations('single.ts', 'const x = 1; // trailing comment\n');
   assert.equal(singleLine.length, 1);
@@ -291,6 +275,31 @@ test('AST hygiene checker rejects comments, suppressions, and as any while allow
   const multiLine = findHygieneViolations('multi.ts', '/* block comment */\nexport const x = 1;\n');
   assert.equal(multiLine.length, 1);
   assert.match(multiLine[0] ?? '', /MultiLineCommentTrivia/);
+
+  const emptyBlockAndEof = findHygieneViolations(
+    'edge-comments.ts',
+    'export function f() { /* inside empty block */ }\nexport const arr = [/* inside empty array */];\n// trailing eof\n',
+  );
+  assert.equal(emptyBlockAndEof.length, 3);
+  assert.match(emptyBlockAndEof[0] ?? '', /MultiLineCommentTrivia/);
+  assert.match(emptyBlockAndEof[1] ?? '', /MultiLineCommentTrivia/);
+  assert.match(emptyBlockAndEof[2] ?? '', /SingleLineCommentTrivia/);
+
+  const regexMaskedBacktick = findHygieneViolations('regex-backtick.ts', 'export const r = /`/;\n// hidden after backtick regex\n');
+  assert.equal(regexMaskedBacktick.length, 1);
+  assert.match(regexMaskedBacktick[0] ?? '', /SingleLineCommentTrivia/);
+
+  const regexMaskedQuote = findHygieneViolations('regex-quote.ts', "export const r = /'/;\n/* hidden after quote regex */\n");
+  assert.equal(regexMaskedQuote.length, 1);
+  assert.match(regexMaskedQuote[0] ?? '', /MultiLineCommentTrivia/);
+
+  const regexMaskedSuppression = findHygieneViolations(
+    'regex-suppression.ts',
+    'export const r = /`/;\n// @ts-ignore\nexport const x = 1;\n',
+  );
+  assert.equal(regexMaskedSuppression.length, 1);
+  assert.match(regexMaskedSuppression[0] ?? '', /suppression directive/);
+  assert.ok((regexMaskedSuppression[0] ?? '').includes('@ts-ignore'));
 
   for (const directive of ['@ts-ignore', '@ts-expect-error', 'eslint-disable', 'oxlint-disable']) {
     const lineViolation = findHygieneViolations('sup.ts', `// ${directive}\nexport const x = 1;\n`);
@@ -304,14 +313,22 @@ test('AST hygiene checker rejects comments, suppressions, and as any while allow
     assert.ok((blockViolation[0] ?? '').includes(directive));
   }
 
-  const asAnyViolations = findHygieneViolations('any.ts', 'export const a = 1 as any;\nexport const b = 2 as (any);\n');
-  assert.equal(asAnyViolations.length, 2);
-  assert.match(asAnyViolations[0] ?? '', /as any/);
-  assert.match(asAnyViolations[1] ?? '', /as any/);
-
-  const angleBracketAny = findHygieneViolations('angle.ts', 'export const c = <any>1;\n');
-  assert.equal(angleBracketAny.length, 1);
-  assert.match(angleBracketAny[0] ?? '', /as any/);
+  const anyViolations = findHygieneViolations(
+    'any.ts',
+    [
+      'export const a = 1 as any;',
+      'export const b = 2 as (any);',
+      'export const c = <any>3;',
+      'export const d = {} as Record<string, any>;',
+      'export const e = [] as any[];',
+      'export const f: any = 4;',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(anyViolations.length, 6);
+  for (const violation of anyViolations) {
+    assert.match(violation, /forbidden "any" type/);
+  }
 });
 
 test('Workers import-graph checker rejects node:, bare built-ins, side-effects, re-exports, dynamic imports, and transitive imports', () => {
