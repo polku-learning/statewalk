@@ -1031,7 +1031,7 @@ test('Baseline hard failures suppress subject zero-call vacuity and fault checks
       false,
       `${c.kind}: unexpected fault failure: ${JSON.stringify(c.res.failures)}`,
     );
-    assert.deepEqual(c.res.subjects, { counter: [] }, `${c.kind}: expected subjects summary with empty array`);
+    assert.deepEqual({ ...c.res.subjects }, { counter: [] }, `${c.kind}: expected subjects summary with empty array`);
   }
 
   const mUnusedSubject = model<{ readonly n: number }>({
@@ -1050,7 +1050,7 @@ test('Baseline hard failures suppress subject zero-call vacuity and fault checks
   const rUnused = check(mUnusedSubject);
   assert.equal(rUnused.verdict, 'invalid_model');
   assert.ok(rUnused.failures.some((f) => f.kind === 'vacuity' && f.message.includes('Subject "counter"')));
-  assert.deepEqual(rUnused.subjects, { counter: [] });
+  assert.deepEqual({ ...rUnused.subjects }, { counter: [] });
 });
 
 
