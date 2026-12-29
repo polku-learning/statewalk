@@ -1,6 +1,7 @@
 import { brandModel } from './brand.js';
 
 declare const usesBrand: unique symbol;
+declare const modelBrand: unique symbol;
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
@@ -66,7 +67,11 @@ type TypedActionSpec<W, P, IsWide extends boolean = false> = {
   readonly params?: (w: W) => readonly P[];
   readonly when?: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => boolean;
   readonly next: (w: W, p: NoInfer<IsWide extends true ? never : ResolveActionParam<P>>) => W;
-};
+} & ([unknown] extends [NoInfer<P>]
+  ? unknown
+  : NoInfer<P> extends JsonCompatible<NoInfer<P>>
+    ? unknown
+    : { readonly params?: (w: W) => readonly JsonCompatible<NoInfer<P>>[] });
 
 export type InvariantSpec<W> = {
   readonly claim: string;
@@ -139,7 +144,10 @@ type TypedModelSpec<
   readonly maxStates?: number;
 };
 
-export type Model<W = JsonValue> = { readonly spec: ModelSpec<W> };
+export type Model<W = JsonValue> = {
+  readonly spec: ModelSpec<W>;
+  readonly [modelBrand]: true;
+};
 export type Trace<W = JsonValue> = {
   readonly init: W;
   readonly steps: readonly TraceStep[];
@@ -167,6 +175,7 @@ export type CheckFailure<W = JsonValue> = {
   readonly message: string;
   readonly property?: string;
   readonly trace?: Trace<W>;
+  readonly failedStep?: number;
 };
 export type FaultReport<W = JsonValue> = {
   readonly broken: readonly string[];
@@ -486,16 +495,27 @@ function readArrayElement(arr: readonly unknown[], index: number, label: string)
   return desc.value;
 }
 
-function paramsContainsKey(rawParams: readonly unknown[], targetKey: string, label: string): boolean {
-  const seen = new Set<object>([rawParams]);
+function paramsContainsKey(
+  rawParams: readonly unknown[],
+  rawParams2: readonly unknown[],
+  targetKey: string,
+  label: string,
+): 'found' | 'missing' | 'non-deterministic' {
+  const seen1 = new Set<object>([rawParams]);
+  const seen2 = new Set<object>([rawParams2]);
   const path: PathSegment[] = [0];
   for (let i = 0; i < rawParams.length; i += 1) {
     path[0] = i;
-    if (validateAndKeyValue(readArrayElement(rawParams, i, label), path, label, seen) === targetKey) {
-      return true;
-    }
+    const el1 = readArrayElement(rawParams, i, label);
+    const key1 = validateAndKeyValue(el1, path, label, seen1);
+    const el2 = readArrayElement(rawParams2, i, label);
+    const key2 = rawParams === rawParams2 && el1 === el2
+      ? key1
+      : validateAndKeyValue(el2, path, label, seen2);
+    if (key1 !== key2) return 'non-deterministic';
+    if (key1 === targetKey) return 'found';
   }
-  return false;
+  return 'missing';
 }
 
 function canonicalKey(value: unknown): string {
@@ -577,6 +597,15 @@ function expectBool(value: unknown, label: string): boolean {
     throw new Error(`${label} must return a boolean`);
   }
   return value;
+}
+
+function expectDetBool(fn: () => unknown, label: string): boolean {
+  const b1 = expectBool(fn(), label);
+  const b2 = expectBool(fn(), label);
+  if (b1 !== b2) {
+    throw new Error(`${label} is non-deterministic`);
+  }
+  return b1;
 }
 
 function makeStep(kind: 'action' | 'environment', action: string, hasParam: boolean, param: unknown): TraceStep {
@@ -774,13 +803,14 @@ function evaluateStateTransitions<W>(
         if (nextKey !== n2Key) hooks.failDeterminism(nextLabel, stepInfo);
       }
 
+      const isSelfLoop = nextKey === currKey;
       if (spec.bound !== undefined && !hooks.runBool(() => spec.bound!(fn1), 'bound()', stepInfo)) {
+        if (!isSelfLoop) hasNonSelfOut = true;
         truncatedByBound = true;
         if (stats !== undefined) stats.sawBoundPruned = true;
         continue;
       }
 
-      const isSelfLoop = nextKey === currKey;
       if (isSelfLoop) {
         if (stats !== undefined) stats.sawSelfLoop = true;
       } else {
@@ -889,11 +919,13 @@ function explore<W>(
   };
 
   const fail: (kind: FailureKind, message: string, nodeId?: number, extraStep?: TraceStep, property?: string) => never = (kind, message, nodeId, extraStep, property) => {
+    const trace = nodeId !== undefined ? buildTrace(nodes, nodeId, extraStep, faultName) : undefined;
     throw new AbortExplore<W>({
       kind,
       message,
       ...(property !== undefined ? { property } : {}),
-      ...(nodeId !== undefined ? { trace: buildTrace(nodes, nodeId, extraStep, faultName) } : {}),
+      ...(trace !== undefined ? { trace } : {}),
+      ...(trace !== undefined && extraStep !== undefined ? { failedStep: trace.steps.length - 1 } : {}),
     });
   };
   const runGuard = <T>(fn: () => T, label: string, nodeId?: number, extraStep?: TraceStep, property?: string): T => {
@@ -1266,8 +1298,7 @@ export function model<
     (NoInfer<W> extends JsonCompatible<NoInfer<W>> ? unknown : { readonly init: readonly JsonCompatible<NoInfer<W>>[] }),
 ): Model<W> {
   const m = Object.freeze({ spec: spec as unknown as ModelSpec<W> });
-  brandModel(m);
-  return m;
+  return brandModel(m);
 }
 
 export function check<W>(m: Model<W>): CheckResult<W> {
@@ -1334,7 +1365,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, undefined, false, undefined, true, undefined, true));
   failures.push(...base.failures);
 
-  const subjectCallsSummary: Record<string, readonly string[]> = {};
+  const subjectCallsSummary = Object.create(null) as Record<string, readonly string[]>;
   for (const [subjectName, handle] of subjectsMap.entries()) {
     const called = Array.from(baselineCalls.get(handle) ?? []).sort();
     subjectCallsSummary[subjectName] = called;
@@ -1396,7 +1427,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     }
   }
 
-  const faultReports: Record<string, FaultReport<W>> = {};
+  const faultReports = Object.create(null) as Record<string, FaultReport<W>>;
   const brokenByAnyFault = new Set<string>();
 
   if (!hardFail) {
@@ -1405,7 +1436,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       const swapKeys = Object.keys(faultSpec.swap);
       if (swapKeys.length === 0 || faultSpec.breaks.length === 0) {
         failures.push({ kind: 'fault', message: `Fault "${faultName}" must specify non-empty swap and breaks` });
-        faultReports[faultName] = { broken: [], violations: {} };
+        faultReports[faultName] = { broken: [], violations: Object.create(null) as Record<string, PropertyViolation<W>> };
         continue;
       }
 
@@ -1428,7 +1459,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       }
 
       if (!swapValid) {
-        faultReports[faultName] = { broken: [], violations: {} };
+        faultReports[faultName] = { broken: [], violations: Object.create(null) as Record<string, PropertyViolation<W>> };
         continue;
       }
 
@@ -1447,11 +1478,16 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       const faultOutcome = withSubjectScopes(faultScopes, () => explore(spec, maxStates, faultName, false, stopWhenBroken, false));
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
-          failures.push({ kind: f.kind, message: `Fault "${faultName}" failed: ${f.message}`, ...(f.trace !== undefined ? { trace: f.trace } : {}) });
+          failures.push({
+            kind: f.kind,
+            message: `Fault "${faultName}" failed: ${f.message}`,
+            ...(f.trace !== undefined ? { trace: f.trace } : {}),
+            ...(f.failedStep !== undefined ? { failedStep: f.failedStep } : {}),
+          });
         }
       }
       const broken: string[] = [];
-      const faultViolations: Record<string, PropertyViolation<W>> = {};
+      const faultViolations = Object.create(null) as Record<string, PropertyViolation<W>>;
       for (const [propName, viol] of faultOutcome.violations.entries()) faultViolations[propName] = viol;
       const actualBroken = Array.from(faultOutcome.violations.keys()).sort();
       const actualSummary = actualBroken.length > 0 ? actualBroken.join(', ') : 'none';
@@ -1520,7 +1556,7 @@ function checkReplayReachable<W>(
     head += 1;
     for (const name of remaining) {
       const reachSpec = spec.reachable[name]!;
-      if (expectBool(reachSpec.goal(curr), `Reachable "${name}" goal()`)) {
+      if (expectDetBool(() => reachSpec.goal(curr), `Reachable "${name}" goal()`)) {
         remaining.delete(name);
       }
     }
@@ -1597,7 +1633,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       if (!spec.init.some((candidate) => validateAndKey(candidate, 'init') === initKey)) {
         return { status: 'error', finalState: current, states, violated: [], error: 'trace.init does not match any model init state' };
       }
-      if (spec.bound !== undefined && !expectBool(spec.bound(initState), 'bound()')) {
+      if (spec.bound !== undefined && !expectDetBool(() => spec.bound!(initState), 'bound()')) {
         return { status: 'error', finalState: current, states, violated: [], error: 'trace.init violates bound()' };
       }
       states.push(current);
@@ -1606,7 +1642,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
       const checkInvs = (state: W): void => {
         for (const invName of invariantNames) {
-          if (!expectBool(spec.invariants[invName]!.holds(state), `Invariant "${invName}"`)) {
+          if (!expectDetBool(() => spec.invariants[invName]!.holds(state), `Invariant "${invName}"`)) {
             violated.add(invName);
           }
         }
@@ -1645,25 +1681,42 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           if (step.param === undefined) {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: missing required param for "${step.action}"`, failedStep: i };
           }
+          const paramsLabel = `Action "${step.action}" params()`;
           const rawParams = actionSpec.params(current);
           if (!Array.isArray(rawParams)) {
-            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: Action "${step.action}" params() must return an array`, failedStep: i };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${paramsLabel} must return an array`, failedStep: i };
           }
-          if (!paramsContainsKey(rawParams, paramKey!, `trace.steps[${i}].params`)) {
+          const rawParams2 = actionSpec.params(current);
+          if (!Array.isArray(rawParams2)) {
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${paramsLabel} must return an array`, failedStep: i };
+          }
+          if (rawParams.length !== rawParams2.length) {
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `${paramsLabel} is non-deterministic`, failedStep: i };
+          }
+          const paramCheck = paramsContainsKey(rawParams, rawParams2, paramKey!, `trace.steps[${i}].params`);
+          if (paramCheck === 'non-deterministic') {
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `${paramsLabel} is non-deterministic`, failedStep: i };
+          }
+          if (paramCheck === 'missing') {
             return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i };
           }
         }
-        if (actionSpec.when !== undefined && !expectBool(actionSpec.when(current, param), `Action "${step.action}" when()`)) {
+        if (actionSpec.when !== undefined && !expectDetBool(() => actionSpec.when!(current, param), `Action "${step.action}" when()`)) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i };
         }
+        const nextLabel = `Action "${step.action}" next()`;
         const { value: next, key: nextKey } = freezeAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`);
-        if (spec.bound !== undefined && !expectBool(spec.bound(next), 'bound()')) {
+        const next2Key = validateAndKey(actionSpec.next(current, param), `trace.steps[${i}].next`);
+        if (nextKey !== next2Key) {
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `${nextLabel} is non-deterministic`, failedStep: i };
+        }
+        if (spec.bound !== undefined && !expectDetBool(() => spec.bound!(next), 'bound()')) {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i };
         }
         if (spec.steps !== undefined) {
           const stepInfo = makeStep(step.kind, step.action, actionSpec.params !== undefined, param);
           for (const stepName of stepNames) {
-            if (!expectBool(spec.steps[stepName]!.holds(current, stepInfo, next), `Step invariant "${stepName}"`)) {
+            if (!expectDetBool(() => spec.steps![stepName]!.holds(current, stepInfo, next), `Step invariant "${stepName}"`)) {
               violated.add(stepName);
             }
           }
@@ -1677,9 +1730,9 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
 
       const actions = listActions(spec);
       const replayHooks: EvalHooks = {
-        doubleCheck: false,
+        doubleCheck: true,
         runGuard: (fn) => fn(),
-        runBool: (fn, label) => expectBool(fn(), label),
+        runBool: (fn, label) => expectDetBool(fn, label),
         failDeterminism: (label) => {
           throw new Error(`${label} is non-deterministic`);
         },
@@ -1710,7 +1763,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           const remaining = new Set<string>(reachNames);
           for (const name of remaining) {
             const reachSpec = spec.reachable![name]!;
-            if (expectBool(reachSpec.goal(current), `Reachable "${name}" goal()`)) {
+            if (expectDetBool(() => reachSpec.goal(current), `Reachable "${name}" goal()`)) {
               remaining.delete(name);
             }
           }
