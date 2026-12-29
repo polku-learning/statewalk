@@ -270,6 +270,7 @@ type PathSegment = string | number;
 type EvaluatedTransition<W> = {
   readonly entry: ActionEntry<W>;
   readonly stepInfo: TraceStep;
+  readonly paramKey: string;
   readonly nextState: W;
   readonly nextKey: string;
   readonly isSelfLoop: boolean;
@@ -303,6 +304,8 @@ type ExploreOutcome<W> = {
   readonly truncatedByBound: number;
   keyToId: ReadonlyMap<string, number> | undefined;
   readonly keyMismatch: boolean;
+  readonly transitionDigestA: bigint;
+  readonly transitionDigestB: bigint;
   readonly violations: Map<string, PropertyViolation<W>>;
   readonly failures: CheckFailure<W>[];
   readonly actionStats: Map<string, ActionStats> | undefined;
@@ -321,7 +324,61 @@ class AbortExplore<W = JsonValue> extends Error {
 }
 
 const DEFAULT_MAX_STATES = 100_000;
+const TRANSITION_SEED_A = 0x243f6a8885a308d3n;
+const TRANSITION_SEED_B = 0x13198a2e03707344n;
+const STATE_SEED_A = 0xa4093822299f31d0n;
+const STATE_SEED_B = 0x082efa98ec4e6c89n;
 const usesHandles = new WeakMap<object, UsesHandle>();
+
+function mix64(z: bigint): bigint {
+  let x = BigInt.asUintN(64, z);
+  x = BigInt.asUintN(64, (x ^ (x >> 30n)) * 0xbf58476d1ce4e5b9n);
+  x = BigInt.asUintN(64, (x ^ (x >> 27n)) * 0x94d049bb133111ebn);
+  return BigInt.asUintN(64, x ^ (x >> 31n));
+}
+
+function mixString64(h: bigint, s: string): bigint {
+  const len = s.length;
+  let acc = mix64(h ^ BigInt(len));
+  let i = 0;
+  while (i + 3 < len) {
+    const lo = (s.charCodeAt(i) | (s.charCodeAt(i + 1) << 16)) >>> 0;
+    const hi = (s.charCodeAt(i + 2) | (s.charCodeAt(i + 3) << 16)) >>> 0;
+    acc = mix64(acc ^ (BigInt(lo) | (BigInt(hi) << 32n)));
+    i += 4;
+  }
+  if (i < len) {
+    let tail = 0n;
+    for (let shift = 0n; i < len; i += 1, shift += 16n) {
+      tail |= BigInt(s.charCodeAt(i)) << shift;
+    }
+    acc = mix64(acc ^ tail);
+  }
+  return acc;
+}
+
+function hashTransition64(
+  seed: bigint,
+  fromRefId: number,
+  entryKey: string,
+  paramKey: string,
+  toRefId: number,
+): bigint {
+  let h = mix64(seed ^ BigInt(fromRefId));
+  h = mixString64(h, entryKey);
+  h = mixString64(h, paramKey);
+  return mix64(h ^ BigInt(toRefId));
+}
+
+function hashStateOutcome64(
+  seed: bigint,
+  fromRefId: number,
+  truncatedByBound: number,
+  isTerminal: number,
+): bigint {
+  const flags = BigInt((truncatedByBound << 1) | isTerminal);
+  return mix64(mix64(seed ^ BigInt(fromRefId)) ^ flags);
+}
 
 function resolveMaxStates(maxStates: number | undefined): { readonly value: number } | { readonly error: string } {
   if (maxStates === undefined) return { value: DEFAULT_MAX_STATES };
@@ -995,7 +1052,7 @@ function evaluateStateTransitions<W>(
           }
         }
       }
-      if (!onTransition({ entry, stepInfo, nextState: fn1, nextKey, isSelfLoop })) {
+      if (!onTransition({ entry, stepInfo, paramKey: hasParams ? paramKey! : '', nextState: fn1, nextKey, isSelfLoop })) {
         stoppedEarly = true;
         break outer;
       }
@@ -1050,8 +1107,11 @@ function explore<W>(
   const nodes: GraphNode<W>[] = [];
   const keyToId = referenceKeys === undefined ? new Map<string, number>() : undefined;
   const refToRevId = referenceKeys !== undefined ? new Int32Array(referenceKeys.size).fill(-1) : undefined;
+  const revToRefId = referenceKeys !== undefined ? new Int32Array(referenceKeys.size).fill(-1) : undefined;
   let extraKeyToId: Map<string, number> | undefined = undefined;
   let keyMismatch = false;
+  let transitionDigestA = 0n;
+  let transitionDigestB = 0n;
   const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
   const hasReachable = reachNames.length > 0;
   const needReachable =
@@ -1095,11 +1155,18 @@ function explore<W>(
     }
     return keyToId!.get(key);
   };
+  const toRefId = (id: number): number => {
+    if (revToRefId === undefined) return id;
+    return id < revToRefId.length ? revToRefId[id]! : -1;
+  };
   const recordNodeKey = (key: string, id: number): void => {
     if (referenceKeys !== undefined) {
       const baseId = referenceKeys.get(key);
       if (baseId !== undefined) {
         refToRevId![baseId] = id;
+        if (id < revToRefId!.length) {
+          revToRefId![id] = baseId;
+        }
       } else {
         keyMismatch = true;
         if (extraKeyToId === undefined) extraKeyToId = new Map<string, number>();
@@ -1270,6 +1337,7 @@ function explore<W>(
       const currKey = u.key!;
       u.key = undefined;
       head += 1;
+      const fromRefId = toRefId(u.id);
 
       const uMultiValues: unknown[] | undefined =
         remainingMultiInitPaths !== undefined && remainingMultiInitPaths.length > 0
@@ -1306,6 +1374,18 @@ function explore<W>(
               }
             }
           }
+        }
+
+        const toRef = toRefId(targetId);
+        if (fromRefId >= 0 && toRef >= 0) {
+          transitionDigestA = BigInt.asUintN(
+            64,
+            transitionDigestA + hashTransition64(TRANSITION_SEED_A, fromRefId, t.entry.key, t.paramKey, toRef),
+          );
+          transitionDigestB = BigInt.asUintN(
+            64,
+            transitionDigestB + hashTransition64(TRANSITION_SEED_B, fromRefId, t.entry.key, t.paramKey, toRef),
+          );
         }
 
         if (!t.isSelfLoop) {
@@ -1351,6 +1431,19 @@ function explore<W>(
       if (evalRes.truncatedByBound) truncatedCount += 1;
 
       if (stoppedEarly) break;
+
+      if (fromRefId >= 0) {
+        const truncatedFlag = evalRes.truncatedByBound ? 1 : 0;
+        const terminalFlag = evalRes.isTerminal ? 1 : 0;
+        transitionDigestA = BigInt.asUintN(
+          64,
+          transitionDigestA + hashStateOutcome64(STATE_SEED_A, fromRefId, truncatedFlag, terminalFlag),
+        );
+        transitionDigestB = BigInt.asUintN(
+          64,
+          transitionDigestB + hashStateOutcome64(STATE_SEED_B, fromRefId, truncatedFlag, terminalFlag),
+        );
+      }
 
       if (evalRes.isDeadlock) {
         recordViolation(violations, failures, 'deadlock', 'deadlock', 'No non-terminal deadlock state', () => buildTrace(nodes, u.id, undefined, faultName));
@@ -1503,6 +1596,8 @@ function explore<W>(
     truncatedByBound: truncatedCount,
     keyToId: retainKeys ? keyToId : undefined,
     keyMismatch,
+    transitionDigestA,
+    transitionDigestB,
     violations,
     failures,
     actionStats,
@@ -1725,6 +1820,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       base.maxShortestSteps !== rev.maxShortestSteps ||
       base.truncatedByBound !== rev.truncatedByBound ||
       rev.keyMismatch ||
+      base.transitionDigestA !== rev.transitionDigestA ||
+      base.transitionDigestB !== rev.transitionDigestB ||
       !sameStringSet(new Set(base.violations.keys()), new Set(rev.violations.keys()))
     ) {
       failures.push({ kind: 'determinism', message: 'Model exploration depends on action evaluation order' });

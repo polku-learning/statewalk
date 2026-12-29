@@ -968,6 +968,45 @@ const CORRUPTIONS: readonly Corruption[] = [
     },
     expectedVerdicts: ['invalid_model'],
   },
+  {
+    name: 'order-dependent transition permutation',
+    apply: (t) => {
+      const base = t.buildClean();
+      let stateCursor: unknown = null;
+      let firstAtState: 'A' | 'B' | null = null;
+      return {
+        ...base,
+        init: base.init.map((w) => ({ ...w, slot: 0 })),
+        actions: {
+          ...wrapActions(base.actions, (next, prev) => ({ ...next, slot: prev['slot']! })),
+          flipA: {
+            when: (w) => w['slot'] === 0 && !(base.terminal?.(w) ?? false),
+            next: (w) => {
+              if (w !== stateCursor) {
+                stateCursor = w;
+                firstAtState = 'A';
+              }
+              return { ...w, slot: firstAtState === 'A' ? 1 : 2 };
+            },
+          },
+          flipB: {
+            when: (w) => w['slot'] === 0 && !(base.terminal?.(w) ?? false),
+            next: (w) => {
+              if (w !== stateCursor) {
+                stateCursor = w;
+                firstAtState = 'B';
+              }
+              return { ...w, slot: firstAtState === 'B' ? 1 : 2 };
+            },
+          },
+        },
+        ...(base.environment !== undefined
+          ? { environment: wrapActions(base.environment, (next, prev) => ({ ...next, slot: prev['slot']! })) }
+          : {}),
+      };
+    },
+    expectedVerdicts: ['invalid_model'],
+  },
 ];
 
 const SOUNDNESS_CORRUPTIONS = new Set<string>([
@@ -1016,6 +1055,7 @@ test('Metamorphic corruption loop rejects 100% of mechanical corruptions across 
       );
       if (
         corruption.name === 'shared mutable order-dependent state' ||
+        corruption.name === 'order-dependent transition permutation' ||
         corruption.name.includes('random') ||
         corruption.name === 'second-call nondeterminism in params'
       ) {
