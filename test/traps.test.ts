@@ -200,7 +200,7 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     actions: {
       step: {
         params: () => [-0, 1],
-        when: (w) => w.n < 1,
+        when: (w) => w.n < 2,
         next: (w, delta: number) =>
           Object.is(delta, -0)
             ? { n: 99, arr: [99], nested: { v: 99 } }
@@ -211,11 +211,11 @@ test('replay() rejects unexpected params, rejects non-boolean predicates, and pr
     },
     invariants: {
       noNegZero: {
-        claim: 'no -0 values and n <= 1',
-        holds: (w) => !Object.is(w.n, -0) && !Object.is(w.arr[0], -0) && !Object.is(w.nested.v, -0) && w.n <= 1,
+        claim: 'no -0 values and n <= 2',
+        holds: (w) => !Object.is(w.n, -0) && !Object.is(w.arr[0], -0) && !Object.is(w.nested.v, -0) && w.n <= 2,
       },
     },
-    terminal: (w) => w.n === 1,
+    terminal: (w) => w.n === 2,
     faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['noNegZero'] } },
   });
 
@@ -854,11 +854,13 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
 
   assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
   assert.equal(res.states, 3);
-  assert.equal(nextCalls % 2, 0);
-  assert.equal(paramsCalls % 2, 0);
+  assert.equal((nextCalls - res.edges) % 2, 0);
+  assert.equal((paramsCalls - res.states) % 2, 0);
   const expectedExploreCount = 3;
-  assert.equal(stateFreezes, expectedExploreCount + nextCalls / 2);
-  assert.equal(paramFreezes, (paramsCalls / 2) * 3);
+  const totalNextEvaluations = res.edges + (nextCalls - res.edges) / 2;
+  const totalParamsEvaluations = res.states + (paramsCalls - res.states) / 2;
+  assert.equal(stateFreezes, expectedExploreCount + totalNextEvaluations);
+  assert.equal(paramFreezes, totalParamsEvaluations * 3);
   assert.equal(stateKeyScans, expectedExploreCount + 1 + nextCalls);
   assert.equal(paramKeyScans, paramsCalls * 3);
 
@@ -901,7 +903,45 @@ test('Fused freezeAndKey eliminates throwaway doubleCheck clones, param re-hashi
   }
 
   assert.equal(rep.status, 'ok');
-  assert.equal(replayStateFreezes, 1 + replayNextCalls);
+  assert.equal(replayStateFreezes, 1 + replayNextCalls / 2);
   assert.equal(replayStateKeyScans, 2 + replayNextCalls);
 });
+
+test('Terminal state with bound-pruned outgoing non-self-loop transition fails soundness with invalid_model', () => {
+  const prod = uses(counterProd);
+
+  const m = model({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      inc: {
+        next: (w) => ({ n: prod.inc(w.n) }),
+      },
+    },
+    bound: (w) => w.n <= 2,
+    terminal: (w) => w.n === 2,
+    invariants: {
+      nonNeg: {
+        claim: 'n >= 0',
+        holds: (w) => w.n >= 0,
+      },
+    },
+    faults: {
+      neg: {
+        swap: { 'counter.inc': () => -1 },
+        breaks: ['nonNeg'],
+      },
+    },
+  });
+
+  const res = check(m);
+  assert.equal(res.verdict, 'invalid_model');
+  assert.ok(
+    res.failures.some(
+      (f) => f.kind === 'soundness' && f.message === 'Terminal state has outgoing non-self-loop transitions',
+    ),
+    JSON.stringify(res.failures, null, 2),
+  );
+});
+
 

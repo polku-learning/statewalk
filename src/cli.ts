@@ -4,9 +4,9 @@ import { registerHooks } from 'node:module';
 import { extname, relative, resolve } from 'node:path';
 import { argv, cwd, exit, stderr, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { isModel } from './brand.js';
+import { brandModel, isModel } from './brand.js';
 import { check, replay } from './index.js';
-import type { CheckResult, JsonValue, Model, Trace } from './index.js';
+import type { CheckFailure, CheckResult, JsonValue, Model, Trace } from './index.js';
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
 
@@ -17,11 +17,22 @@ class NonDeterministicError extends Error {
   }
 }
 
+type GuardPatch =
+  | { readonly kind: 'value'; readonly value: unknown }
+  | { readonly kind: 'getter'; readonly get: () => never };
+
+function forbidApi(api: string): () => never {
+  return () => {
+    throw new NonDeterministicError(`Non-deterministic API "${api}" is forbidden during model exploration`);
+  };
+}
+
 function withDeterministicClockAndRng<T>(fn: () => T): T {
   const g = globalThis as Record<string, unknown>;
   const OrigDate = globalThis.Date;
   const perfObj = typeof g['performance'] === 'object' && g['performance'] !== null ? (g['performance'] as Record<string, unknown>) : null;
   const cryptoObj = typeof g['crypto'] === 'object' && g['crypto'] !== null ? (g['crypto'] as Record<string, unknown>) : null;
+  const processObj = typeof g['process'] === 'object' && g['process'] !== null ? (g['process'] as Record<string, unknown>) : null;
 
   const GuardedDate: DateConstructor = new Proxy(OrigDate, {
     apply(): never {
@@ -33,32 +44,38 @@ function withDeterministicClockAndRng<T>(fn: () => T): T {
     },
     get(target, prop, receiver): unknown {
       if (prop === 'now') {
-        return () => {
-          throw new NonDeterministicError('Non-deterministic API "Date.now()" is forbidden during model exploration');
-        };
+        return forbidApi('Date.now()');
       }
       return Reflect.get(target, prop, receiver);
     },
   });
 
   const restoreFns: Array<() => void> = [];
-  const patchProp = (obj: Record<string, unknown>, key: string, replacement: unknown, label: string): void => {
+  const patchOwn = (obj: Record<string, unknown>, key: string, patch: GuardPatch, label: string): void => {
     const desc = Object.getOwnPropertyDescriptor(obj, key);
     if (desc !== undefined) {
       if (desc.configurable) {
-        Object.defineProperty(obj, key, {
-          value: replacement,
-          configurable: true,
-          writable: true,
-          ...(desc.enumerable !== undefined ? { enumerable: desc.enumerable } : {}),
-        });
+        if (patch.kind === 'getter') {
+          Object.defineProperty(obj, key, {
+            get: patch.get,
+            configurable: true,
+            ...(desc.enumerable !== undefined ? { enumerable: desc.enumerable } : {}),
+          });
+        } else {
+          Object.defineProperty(obj, key, {
+            value: patch.value,
+            configurable: true,
+            writable: true,
+            ...(desc.enumerable !== undefined ? { enumerable: desc.enumerable } : {}),
+          });
+        }
         restoreFns.push(() => {
           Object.defineProperty(obj, key, desc);
         });
-      } else if (desc.writable === true) {
+      } else if (patch.kind === 'value' && desc.writable === true) {
         const prev = obj[key];
-        obj[key] = replacement;
-        if (obj[key] !== replacement) {
+        obj[key] = patch.value;
+        if (obj[key] !== patch.value) {
           throw new NonDeterministicError(`Cannot guard "${label}": property assignment did not take effect`);
         }
         restoreFns.push(() => {
@@ -72,64 +89,73 @@ function withDeterministicClockAndRng<T>(fn: () => T): T {
     if (!Object.isExtensible(obj)) {
       throw new NonDeterministicError(`Cannot guard "${label}": host object is not extensible`);
     }
-    Object.defineProperty(obj, key, {
-      value: replacement,
-      configurable: true,
-      writable: true,
-      enumerable: true,
-    });
+    if (patch.kind === 'getter') {
+      Object.defineProperty(obj, key, {
+        get: patch.get,
+        configurable: true,
+        enumerable: true,
+      });
+    } else {
+      Object.defineProperty(obj, key, {
+        value: patch.value,
+        configurable: true,
+        writable: true,
+        enumerable: true,
+      });
+    }
     restoreFns.push(() => {
       delete obj[key];
     });
   };
 
+  const patchChain = (root: Record<string, unknown>, key: string, patch: GuardPatch, label: string): void => {
+    let cur: object | null = root;
+    while (cur !== null && cur !== Object.prototype) {
+      const rec = cur as Record<string, unknown>;
+      if (Object.getOwnPropertyDescriptor(rec, key) !== undefined) {
+        patchOwn(rec, key, patch, label);
+      }
+      cur = Object.getPrototypeOf(cur) as object | null;
+    }
+  };
+
   try {
-    patchProp(g, 'Date', GuardedDate, 'globalThis.Date');
-    patchProp(
-      OrigDate as unknown as Record<string, unknown>,
-      'now',
-      () => {
-        throw new NonDeterministicError('Non-deterministic API "Date.now()" is forbidden during model exploration');
-      },
-      'Date.now',
-    );
-    patchProp(
-      Math as unknown as Record<string, unknown>,
-      'random',
-      () => {
-        throw new NonDeterministicError('Non-deterministic API "Math.random()" is forbidden during model exploration');
-      },
-      'Math.random',
-    );
-    if (perfObj !== null && typeof perfObj['now'] === 'function') {
-      patchProp(
-        perfObj,
-        'now',
-        () => {
-          throw new NonDeterministicError('Non-deterministic API "performance.now()" is forbidden during model exploration');
-        },
-        'performance.now',
-      );
+    patchOwn(g, 'Date', { kind: 'value', value: GuardedDate }, 'globalThis.Date');
+    patchOwn(OrigDate as unknown as Record<string, unknown>, 'now', { kind: 'value', value: forbidApi('Date.now()') }, 'Date.now');
+    patchOwn(OrigDate.prototype as unknown as Record<string, unknown>, 'constructor', { kind: 'value', value: GuardedDate }, 'Date.prototype.constructor');
+    patchOwn(Math as unknown as Record<string, unknown>, 'random', { kind: 'value', value: forbidApi('Math.random()') }, 'Math.random');
+    if (perfObj !== null) {
+      patchChain(perfObj, 'now', { kind: 'value', value: forbidApi('performance.now()') }, 'performance.now');
+      patchChain(perfObj, 'mark', { kind: 'value', value: forbidApi('performance.mark()') }, 'performance.mark');
+      patchChain(perfObj, 'measure', { kind: 'value', value: forbidApi('performance.measure()') }, 'performance.measure');
+      patchChain(perfObj, 'timeOrigin', { kind: 'getter', get: forbidApi('performance.timeOrigin') }, 'performance.timeOrigin');
+      patchChain(perfObj, 'eventLoopUtilization', { kind: 'value', value: forbidApi('performance.eventLoopUtilization()') }, 'performance.eventLoopUtilization');
+      patchChain(perfObj, 'nodeTiming', { kind: 'getter', get: forbidApi('performance.nodeTiming') }, 'performance.nodeTiming');
     }
-    if (cryptoObj !== null && typeof cryptoObj['randomUUID'] === 'function') {
-      patchProp(
-        cryptoObj,
-        'randomUUID',
-        () => {
-          throw new NonDeterministicError('Non-deterministic API "crypto.randomUUID()" is forbidden during model exploration');
-        },
-        'crypto.randomUUID',
-      );
+    if (cryptoObj !== null) {
+      patchChain(cryptoObj, 'randomUUID', { kind: 'value', value: forbidApi('crypto.randomUUID()') }, 'crypto.randomUUID');
+      patchChain(cryptoObj, 'getRandomValues', { kind: 'value', value: forbidApi('crypto.getRandomValues()') }, 'crypto.getRandomValues');
     }
-    if (cryptoObj !== null && typeof cryptoObj['getRandomValues'] === 'function') {
-      patchProp(
-        cryptoObj,
-        'getRandomValues',
-        () => {
-          throw new NonDeterministicError('Non-deterministic API "crypto.getRandomValues()" is forbidden during model exploration');
-        },
-        'crypto.getRandomValues',
-      );
+    if (processObj !== null) {
+      const hrtimeDesc = Object.getOwnPropertyDescriptor(processObj, 'hrtime');
+      const origHrtime =
+        hrtimeDesc !== undefined
+          ? 'value' in hrtimeDesc && typeof hrtimeDesc.value === 'function'
+            ? (hrtimeDesc.value as unknown as Record<string, unknown>)
+            : null
+          : typeof processObj['hrtime'] === 'function'
+            ? (processObj['hrtime'] as unknown as Record<string, unknown>)
+            : null;
+      const guardedHrtime = Object.assign(forbidApi('process.hrtime()'), {
+        bigint: forbidApi('process.hrtime.bigint()'),
+      });
+      patchChain(processObj, 'hrtime', { kind: 'value', value: guardedHrtime }, 'process.hrtime');
+      if (origHrtime !== null) {
+        patchChain(origHrtime, 'bigint', { kind: 'value', value: forbidApi('process.hrtime.bigint()') }, 'process.hrtime.bigint');
+      }
+      patchChain(processObj, 'uptime', { kind: 'value', value: forbidApi('process.uptime()') }, 'process.uptime');
+      patchChain(processObj, 'cpuUsage', { kind: 'value', value: forbidApi('process.cpuUsage()') }, 'process.cpuUsage');
+      patchChain(processObj, 'resourceUsage', { kind: 'value', value: forbidApi('process.resourceUsage()') }, 'process.resourceUsage');
     }
     return fn();
   } finally {
@@ -154,6 +180,31 @@ function compareCodePoints(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const CANDIDATE_EXTENSIONS = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'] as const;
+
+function buildRelativeCandidates(specifier: string): readonly string[] {
+  const suffixIndex = specifier.search(/[?#]/);
+  const basePath = suffixIndex === -1 ? specifier : specifier.slice(0, suffixIndex);
+  const suffix = suffixIndex === -1 ? '' : specifier.slice(suffixIndex);
+  if (basePath !== '.' && basePath !== '..' && !basePath.startsWith('./') && !basePath.startsWith('../')) {
+    return [];
+  }
+  if (basePath === '.' || basePath === '..' || basePath.endsWith('/')) {
+    const dirBase = basePath.replace(/\/+$/, '');
+    return CANDIDATE_EXTENSIONS.map((ext) => `${dirBase}/index${ext}${suffix}`);
+  }
+  if (basePath.endsWith('.js')) return [`${basePath.slice(0, -3)}.ts${suffix}`];
+  if (basePath.endsWith('.mjs')) return [`${basePath.slice(0, -4)}.mts${suffix}`];
+  if (basePath.endsWith('.cjs')) return [`${basePath.slice(0, -4)}.cts${suffix}`];
+  if (basePath.endsWith('.ts') || basePath.endsWith('.mts') || basePath.endsWith('.cts')) {
+    return [];
+  }
+  return [
+    ...CANDIDATE_EXTENSIONS.map((ext) => `${basePath}${ext}${suffix}`),
+    ...CANDIDATE_EXTENSIONS.map((ext) => `${basePath}/index${ext}${suffix}`),
+  ];
+}
+
 function installTsResolveHooks(): void {
   const selfIndexUrl = new URL('./index.js', import.meta.url).href;
   registerHooks({
@@ -164,17 +215,7 @@ function installTsResolveHooks(): void {
       try {
         return nextResolve(specifier, context);
       } catch (err) {
-        const isRelative = specifier.startsWith('./') || specifier.startsWith('../');
-        if (!isRelative) throw err;
-        const candidates: string[] = [];
-        if (specifier.endsWith('.js')) {
-          candidates.push(`${specifier.slice(0, -3)}.ts`);
-        } else if (specifier.endsWith('.mjs')) {
-          candidates.push(`${specifier.slice(0, -4)}.mts`);
-        } else if (extname(specifier) === '') {
-          candidates.push(`${specifier}.ts`, `${specifier}/index.ts`, `${specifier}.mts`);
-        }
-        for (const candidate of candidates) {
+        for (const candidate of buildRelativeCandidates(specifier)) {
           try {
             return nextResolve(candidate, context);
           } catch {
@@ -207,9 +248,9 @@ function discoverFiles(dir: string, models: string[], locks: string[]): void {
   }
 }
 
-function sortedRecord(entries: readonly [string, string][]): Record<string, string> {
+function sortedRecord<V>(entries: readonly (readonly [string, V])[]): Record<string, V> {
   const sorted = [...entries].sort((a, b) => compareCodePoints(a[0], b[0]));
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, V>;
   for (const [k, v] of sorted) {
     out[k] = v;
   }
@@ -219,36 +260,38 @@ function sortedRecord(entries: readonly [string, string][]): Record<string, stri
 function buildLock(
   m: Model<JsonValue>,
   result: Extract<CheckResult<JsonValue>, { readonly verdict: 'verified' | 'verified_within_bound' }>,
-): string {
+): LockSummary {
   const spec = m.spec;
-  const subjects: Record<string, readonly string[]> = {};
-  for (const subjectName of Object.keys(result.subjects).sort()) {
-    subjects[subjectName] = [...(result.subjects[subjectName] ?? [])].sort();
-  }
+  const subjects = sortedRecord(
+    Object.keys(result.subjects).map(
+      (subjectName) => [subjectName, [...(result.subjects[subjectName] ?? [])].sort()] as const,
+    ),
+  );
   const actions = Object.keys(spec.actions).sort();
   const environment = spec.environment !== undefined ? Object.keys(spec.environment).sort() : [];
   const invariants = sortedRecord(
-    Object.keys(spec.invariants).map((k) => [k, spec.invariants[k]!.claim]),
+    Object.keys(spec.invariants).map((k) => [k, spec.invariants[k]!.claim] as const),
   );
   const steps = sortedRecord(
-    spec.steps !== undefined ? Object.keys(spec.steps).map((k) => [k, spec.steps![k]!.claim]) : [],
+    spec.steps !== undefined ? Object.keys(spec.steps).map((k) => [k, spec.steps![k]!.claim] as const) : [],
   );
   const reachable = sortedRecord(
-    spec.reachable !== undefined ? Object.keys(spec.reachable).map((k) => [k, spec.reachable![k]!.claim]) : [],
+    spec.reachable !== undefined ? Object.keys(spec.reachable).map((k) => [k, spec.reachable![k]!.claim] as const) : [],
   );
-  const faults: Record<string, Readonly<Record<string, number>>> = {};
-  for (const faultName of Object.keys(spec.faults).sort()) {
-    const report = result.faults[faultName];
-    const brokenSteps: Record<string, number> = {};
-    for (const prop of [...(report?.broken ?? [])].sort()) {
-      const violation = report?.violations[prop];
-      if (violation !== undefined) {
-        brokenSteps[prop] = violation.trace.steps.length;
+  const faults = sortedRecord(
+    Object.keys(spec.faults).map((faultName) => {
+      const report = result.faults[faultName];
+      const brokenEntries: Array<readonly [string, number]> = [];
+      for (const prop of report?.broken ?? []) {
+        const violation = report?.violations[prop];
+        if (violation !== undefined) {
+          brokenEntries.push([prop, violation.trace.steps.length]);
+        }
       }
-    }
-    faults[faultName] = brokenSteps;
-  }
-  const summary: LockSummary = {
+      return [faultName, sortedRecord(brokenEntries)] as const;
+    }),
+  );
+  return {
     verdict: result.verdict,
     subjects,
     actions,
@@ -258,7 +301,6 @@ function buildLock(
     ...(Object.keys(reachable).length > 0 ? { reachable } : {}),
     faults,
   };
-  return JSON.stringify(summary, null, 2) + '\n';
 }
 
 function splitLines(text: string): readonly string[] {
@@ -352,14 +394,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function canonicalKey(value: unknown): string {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'number') return Object.is(value, -0) ? '0' : JSON.stringify(value);
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalKey(item)).join(',')}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aIsArray = Array.isArray(a);
+  const bIsArray = Array.isArray(b);
+  if (aIsArray || bIsArray) {
+    if (!aIsArray || !bIsArray || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!jsonValuesEqual(a[key], b[key])) return false;
+  }
+  return true;
 }
 
 const SAFE_DIFF_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -378,6 +433,7 @@ function collectObjectDiffs(
   prefix: string,
   changes: string[],
 ): void {
+  if (prev === next) return;
   for (const key of Object.keys(prev)) {
     const path = joinDiffPath(prefix, key);
     if (!Object.prototype.hasOwnProperty.call(next, key)) {
@@ -385,12 +441,12 @@ function collectObjectDiffs(
     } else {
       const prevVal = prev[key];
       const nextVal = next[key];
-      if (canonicalKey(prevVal) === canonicalKey(nextVal)) {
+      if (prevVal === nextVal) {
         continue;
       }
       if (isPlainObject(prevVal) && isPlainObject(nextVal)) {
         collectObjectDiffs(prevVal, nextVal, path, changes);
-      } else {
+      } else if (!jsonValuesEqual(prevVal, nextVal)) {
         changes.push(`${path}: ${JSON.stringify(prevVal)} -> ${JSON.stringify(nextVal)}`);
       }
     }
@@ -403,25 +459,32 @@ function collectObjectDiffs(
 }
 
 function formatStateDiff(prev: unknown, next: unknown): string {
+  if (prev === next) return '(no state change)';
   if (isPlainObject(prev) && isPlainObject(next)) {
-    if (canonicalKey(prev) === canonicalKey(next)) {
-      return '(no state change)';
-    }
     const changes: string[] = [];
     collectObjectDiffs(prev, next, '', changes);
     return changes.length === 0 ? '(no state change)' : changes.join(', ');
   }
-  return canonicalKey(prev) === canonicalKey(next) ? '(no state change)' : JSON.stringify(next);
+  return jsonValuesEqual(prev, next) ? '(no state change)' : JSON.stringify(next);
 }
 
 function modelWithoutReachable(m: Model<JsonValue>): Model<JsonValue> {
   if (m.spec.reachable === undefined) return m;
   const { reachable: _ignored, ...specWithoutReachable } = m.spec;
-  return { spec: specWithoutReachable };
+  return brandModel({ spec: specWithoutReachable });
 }
 
-function formatTrace(m: Model<JsonValue>, trace: Trace): string {
+function isExecutionErrorKind(kind: CheckFailure<JsonValue>['kind']): boolean {
+  return kind === 'determinism' || kind === 'purity' || kind === 'soundness';
+}
+
+function formatTrace(m: Model<JsonValue>, failure: CheckFailure<JsonValue> & { readonly trace: Trace<JsonValue> }): string {
+  const { trace } = failure;
   const replayed = replay(modelWithoutReachable(m), trace);
+  const hasReplayError = replayed.status === 'error';
+  const hasFallbackError = !hasReplayError && isExecutionErrorKind(failure.kind);
+  const errorText = hasReplayError ? replayed.error : hasFallbackError ? failure.message : undefined;
+  const errorStep = hasReplayError ? replayed.failedStep : hasFallbackError ? failure.failedStep : undefined;
   const lines: string[] = [];
   if (trace.fault !== undefined) {
     lines.push(`  fault: ${trace.fault}`);
@@ -431,15 +494,17 @@ function formatTrace(m: Model<JsonValue>, trace: Trace): string {
     const step = trace.steps[i]!;
     const paramText = step.param !== undefined ? `(${JSON.stringify(step.param)})` : '';
     let stateText = '';
-    if (replayed.status === 'error' && replayed.failedStep === i) {
-      stateText = ` -> ERROR: ${replayed.error}`;
-    } else if (i + 1 < replayed.states.length) {
-      stateText = ` -> ${formatStateDiff(replayed.states[i], replayed.states[i + 1])}`;
+    if (errorText !== undefined && errorStep === i) {
+      stateText = ` -> ERROR: ${errorText}`;
+    } else if (errorStep === undefined || i < errorStep) {
+      if (i + 1 < replayed.states.length) {
+        stateText = ` -> ${formatStateDiff(replayed.states[i], replayed.states[i + 1])}`;
+      }
     }
     lines.push(`  ${i + 1}. [${step.kind}] ${step.action}${paramText}${stateText}`);
   }
-  if (replayed.status === 'error' && (replayed.failedStep === undefined || replayed.failedStep >= trace.steps.length)) {
-    lines.push(`  error: ${replayed.error}`);
+  if (errorText !== undefined && (errorStep === undefined || errorStep >= trace.steps.length)) {
+    lines.push(`  error: ${errorText}`);
   }
   lines.push(`  trace JSON: ${JSON.stringify(trace)}`);
   return lines.join('\n');
@@ -544,9 +609,18 @@ async function main(): Promise<void> {
     }
 
     const foundModel = Array.from(foundModels)[0]!;
-    let result: CheckResult<JsonValue>;
+    let outcome: { readonly result: CheckResult<JsonValue>; readonly formattedTraces: readonly (string | undefined)[] };
     try {
-      result = withDeterministicClockAndRng(() => check(foundModel));
+      outcome = withDeterministicClockAndRng(() => {
+        const checkResult = check(foundModel);
+        const formattedTraces =
+          checkResult.verdict === 'counterexample' || checkResult.verdict === 'invalid_model'
+            ? checkResult.failures.map((failure) =>
+                failure.trace !== undefined ? formatTrace(foundModel, { ...failure, trace: failure.trace }) : undefined,
+              )
+            : [];
+        return { result: checkResult, formattedTraces };
+      });
     } catch (err) {
       if (err instanceof NonDeterministicError) {
         hasCheckFailure = true;
@@ -556,19 +630,26 @@ async function main(): Promise<void> {
       }
       throw err;
     }
+    const { result, formattedTraces } = outcome;
     if (result.verdict === 'counterexample' || result.verdict === 'invalid_model') {
       hasCheckFailure = true;
       stderr.write(`FAIL ${relPath} (${result.verdict})\n`);
-      for (const failure of result.failures) {
+      for (let i = 0; i < result.failures.length; i += 1) {
+        const failure = result.failures[i]!;
         stderr.write(`- [${failure.kind}] ${failure.message}\n`);
-        if (failure.trace !== undefined) {
-          stderr.write(`${formatTrace(foundModel, failure.trace)}\n`);
+        const traceText = formattedTraces[i];
+        if (traceText !== undefined) {
+          stderr.write(`${traceText}\n`);
         }
       }
       continue;
     }
 
-    const expectedLock = buildLock(foundModel, result);
+    const summary = buildLock(foundModel, result);
+    const expectedLock = JSON.stringify(summary, null, 2) + '\n';
+    const { verdict, states, edges, truncatedByBound, maxShortestSteps } = result;
+    const exploration = { file: relPath, verdict, states, edges, truncatedByBound, maxShortestSteps, faults: summary.faults };
+    stdout.write(`EXPLORATION ${JSON.stringify(exploration)}\n`);
     const lockFile = lockPathFor(filePath);
     const relLock = relative(cwd(), lockFile) || lockFile;
 
