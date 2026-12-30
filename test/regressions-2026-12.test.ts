@@ -112,6 +112,10 @@ test('#94 uses() preserves class exports and explicit this', () => {
   }
   const sub = uses(fakeModule({ Counter, inc, addWithThis } as unknown as Record<string, unknown>) as unknown as { Counter: typeof Counter; inc: typeof inc; addWithThis: typeof addWithThis });
 
+  assert.equal(sub.Counter, Counter);
+  assert.equal(sub.Counter.from(3).value, 3);
+  assert.deepEqual({ n: new sub.Counter(sub.inc(0)).value }, { n: 1 });
+
   const m = model({
     subjects: { sub },
     init: [{ n: 0, viaThis: 0 }],
