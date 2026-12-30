@@ -2093,7 +2093,6 @@ function checkReplayReachable<W>(
       }
       return true;
     }, transitionScopes);
-    // A pruned edge cannot invalidate a witness still in the retained queue.
     if (evalRes.truncatedByBound) truncated = true;
   }
 

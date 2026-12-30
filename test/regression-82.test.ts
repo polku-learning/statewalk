@@ -140,9 +140,6 @@ test('issue 82 CLI lock output distinguishes A and B unknown reachables', () => 
   }
 });
 
-// The bound may prune a sibling transition even when a concrete in-bound
-// witness remains in the replay search queue. The pruning is evidence of
-// uncertainty only for goals that are still unresolved after that search.
 function retainedGoalModel(finishFromEveryState: boolean, climbFirst: boolean) {
   const sub = uses(oracleSub);
   const climb = { when: (w: { readonly s: number }) => w.s >= 0, next: (w: { readonly s: number }) => ({ s: sub.inc(w.s) }) };
@@ -193,7 +190,6 @@ for (const climbFirst of [true, false]) {
       assert.deepEqual(replayB.unknownReachables, ['goal'], `unresolved goal from ${endpoint}`);
     }
 
-    // A genuinely closed, untruncated cycle must remain a violation, not unknown.
     const fault = replay(modelB, { init: { s: 0 }, steps: [{ kind: 'action', action: 'climb' }], fault: 'closedCycle' });
     assert.equal(fault.status, 'violated');
     assert.ok(fault.violated.includes('goal'));
