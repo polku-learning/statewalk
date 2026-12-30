@@ -1703,20 +1703,26 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
       if (cached !== undefined && cached.targetFn === value) {
         return cached.wrapper;
       }
+      const invoke = <R>(call: (fn: Function) => R): R => {
+        const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
+        if (active?.called !== null && active?.called !== undefined) {
+          active.called.add(prop);
+        }
+        const swapped = active?.overrides?.get(prop);
+        const result = call(swapped ?? value);
+        if ((typeof result === 'object' || typeof result === 'function') && result !== null && typeof (result as { then?: unknown }).then === 'function') {
+          void Promise.resolve(result).catch(() => undefined);
+          throw new Error(`Subject "${prop}" returned a thenable/Promise during synchronous exploration; async behavior is not supported`);
+        }
+        return result;
+      };
       const wrapper = new Proxy(value, {
-        apply(target, thisArg: unknown, args: readonly unknown[]): unknown {
-          const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
-          if (active?.called !== null && active?.called !== undefined) {
-            active.called.add(prop);
-          }
-          const swapped = active?.overrides?.get(prop);
+        apply(_target, thisArg: unknown, args: readonly unknown[]): unknown {
           const receiver = thisArg === proxy ? prodModule : thisArg;
-          const result = Reflect.apply(swapped ?? target, receiver, args);
-          if ((typeof result === 'object' || typeof result === 'function') && result !== null && typeof (result as { then?: unknown }).then === 'function') {
-            void Promise.resolve(result).catch(() => undefined);
-            throw new Error(`Subject "${prop}" returned a thenable/Promise during synchronous exploration; async behavior is not supported`);
-          }
-          return result;
+          return invoke((fn) => Reflect.apply(fn, receiver, args));
+        },
+        construct(_target, args: readonly unknown[], newTarget: Function): object {
+          return invoke((fn) => Reflect.construct(fn, args, newTarget));
         },
       });
       wrapperCache.set(prop, { targetFn: value, wrapper });
