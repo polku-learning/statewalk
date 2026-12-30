@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 
 import { check, model, replay, uses } from '../dist/index.js';
+import * as callableProd from './fixtures/callable-prod.ts';
 
 const CLI = resolve(import.meta.dirname, '../dist/cli.js');
 function fakeModule<T extends Record<string, unknown>>(obj: T): T {
@@ -92,6 +93,106 @@ test('#95 null-prototype dictionaries keep null prototype in callbacks', () => {
   assert.equal(result.verdict, 'verified');
   assert.ok(seen.length > 0);
   assert.ok(seen.every((p) => p === null));
+});
+
+test('#105 uses() retains typed callable metadata and helper fields without changing call faults', () => {
+  const sub = uses(callableProd);
+  const m = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w: { n: number }) => w.n < 2,
+        next: (w: { n: number }) => ({
+          n: sub.advance(w.n) + sub.advance.delta - 1 + sub.advance.from(0) - 1,
+        }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n bounded', holds: (w: { n: number }) => w.n <= 2 },
+    },
+    terminal: (w: { n: number }) => w.n >= 2,
+    faults: {
+      badAdvance: {
+        swap: {
+          'sub.advance': Object.assign((n: number) => n + 5, {
+            delta: 1,
+            from: (n: number) => n + 1,
+          }),
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const result = check(m);
+  assert.equal(result.verdict, 'verified');
+  assert.equal(sub.advance, sub.advance);
+  assert.equal(sub.advance.delta, 1);
+  assert.equal(sub.advance.from(0), 1);
+  assert.equal(sub.advance(0), 1);
+});
+
+test('#105 uses() tracks conventional constructor calls, their swaps and prototype identity', () => {
+  const sub = uses(callableProd);
+  const first = Reflect.construct(sub.Counter, [0]);
+  assert.equal(Object.getPrototypeOf(first), callableProd.Counter.prototype);
+  assert.equal(first.n, 1);
+  function Derived(): void {}
+  const derived = Reflect.construct(sub.Counter, [1], Derived);
+  assert.equal(Object.getPrototypeOf(derived), Derived.prototype);
+  assert.equal(derived.n, 2);
+  const m = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w: { n: number }) => w.n < 1,
+        next: (w: { n: number }) => {
+          const result = Reflect.construct(sub.Counter, [w.n]) as { n: number };
+          return { n: result.n };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n bounded', holds: (w: { n: number }) => w.n <= 1 } },
+    terminal: (w: { n: number }) => w.n >= 1,
+    faults: {
+      badCounter: {
+        swap: { 'sub.Counter': function (this: { n: number }, n: number): void { this.n = n + 5; } },
+        breaks: ['bounded'],
+      },
+    },
+  });
+  const result = check(m);
+  assert.equal(result.verdict, 'verified');
+  assert.deepEqual(result.subjects['sub'], ['Counter']);
+  assert.deepEqual(result.faults['badCounter']?.broken, ['bounded']);
+  const witness = result.faults['badCounter']?.violations['bounded']?.trace;
+  assert.ok(witness);
+  assert.equal(replay(m, witness).status, 'violated');
+});
+
+test('#105 uses() refuses ignored thenables returned from conventional constructors', () => {
+  const sub = uses(callableProd);
+  const m = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w: { n: number }) => w.n < 1,
+        next: (w: { n: number }) => {
+          void Reflect.construct(sub.AsyncConstruct, []);
+          return { n: sub.inc(w.n) };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n bounded', holds: (w: { n: number }) => w.n <= 1 } },
+    terminal: (w: { n: number }) => w.n >= 1,
+    faults: { badInc: { swap: { 'sub.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const result = check(m);
+  assert.equal(result.verdict, 'invalid_model');
+  assert.ok(result.failures.some((failure) => failure.message.includes('thenable/Promise')));
 });
 
 test('#94 uses() preserves class exports and explicit this', () => {
