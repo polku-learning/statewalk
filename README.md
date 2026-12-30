@@ -1,6 +1,6 @@
 # statewalk
 
-Minimal, zero-runtime-dependency bounded state-space explorer for TypeScript (Node 22.18+ / 24+ and Cloudflare Workers pure ESM).
+Minimal, zero-runtime-dependency bounded state-space explorer for TypeScript (Node 22.18+ / 24+, TypeScript 5.4+ consumer compiler, and Cloudflare Workers pure ESM).
 
 `statewalk` performs **bounded state-space exploration** over finite state models wired directly to your production modules. It guarantees mathematically shortest counterexample traces within the explored bound, and it never claims to prove unbounded properties outside the modeled state space or `bound` / `maxStates` limits.
 

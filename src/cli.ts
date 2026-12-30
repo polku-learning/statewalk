@@ -190,6 +190,7 @@ type LockSummary = {
   readonly invariants: Readonly<Record<string, string>>;
   readonly steps?: Readonly<Record<string, string>>;
   readonly reachable?: Readonly<Record<string, string>>;
+  readonly unknownReachables?: readonly string[];
   readonly faults: Readonly<Record<string, Readonly<Record<string, number>>>>;
 };
 
@@ -316,6 +317,7 @@ function buildLock(
     invariants,
     ...(Object.keys(steps).length > 0 ? { steps } : {}),
     ...(Object.keys(reachable).length > 0 ? { reachable } : {}),
+    ...(result.unknownReachables.length > 0 ? { unknownReachables: [...result.unknownReachables].sort() } : {}),
     faults,
   };
 }

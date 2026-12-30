@@ -196,6 +196,7 @@ type CheckResultBase<W> = {
   readonly maxShortestSteps: number;
   readonly subjects: Readonly<Record<string, readonly string[]>>;
   readonly faults: Readonly<Record<string, FaultReport<W>>>;
+  readonly unknownReachables: readonly string[];
 };
 
 export type CheckResult<W = JsonValue> =
@@ -225,8 +226,8 @@ export type CheckResult<W = JsonValue> =
     });
 
 export type ReplayResult<W = JsonValue> =
-  | { readonly status: 'ok'; readonly finalState: W; readonly states: readonly W[] }
-  | { readonly status: 'violated'; readonly finalState: W; readonly states: readonly W[]; readonly violated: readonly string[] }
+  | { readonly status: 'ok'; readonly finalState: W; readonly states: readonly W[]; readonly unknownReachables: readonly string[] }
+  | { readonly status: 'violated'; readonly finalState: W; readonly states: readonly W[]; readonly violated: readonly string[]; readonly unknownReachables: readonly string[] }
   | {
       readonly status: 'error';
       readonly finalState: W;
@@ -234,6 +235,7 @@ export type ReplayResult<W = JsonValue> =
       readonly violated: readonly string[];
       readonly error: string;
       readonly failedStep?: number;
+      readonly unknownReachables: readonly string[];
     };
 
 type SwapFn = (...args: readonly unknown[]) => unknown;
@@ -307,6 +309,7 @@ type ExploreOutcome<W> = {
   readonly transitionDigestA: bigint;
   readonly transitionDigestB: bigint;
   readonly stoppedEarly: boolean;
+  readonly unknownReachables: readonly string[];
   readonly violations: Map<string, PropertyViolation<W>>;
   readonly failures: CheckFailure<W>[];
   readonly actionStats: Map<string, ActionStats> | undefined;
@@ -1250,6 +1253,7 @@ function explore<W>(
   const frozenInits: Array<{ readonly value: W; readonly key: string }> = [];
   let states = 0;
   let stoppedEarly = false;
+  const unknownReachableNames: string[] = [];
 
   try {
     if (spec.init.length === 0) fail('soundness', 'Model init must contain at least one state');
@@ -1577,6 +1581,14 @@ function explore<W>(
           }
         }
 
+        let hasUnknownReachable = false;
+        for (let i = 0; i < nodes.length; i += 1) {
+          if (reachState[i] === REACH_UNKNOWN_TRUNCATED) {
+            hasUnknownReachable = true;
+          }
+        }
+        if (hasUnknownReachable) unknownReachableNames.push(reachName);
+
         for (let i = 0; i < nodes.length; i += 1) {
           if (reachState[i] === REACH_VIOLATED) {
             recordViolation(
@@ -1620,6 +1632,7 @@ function explore<W>(
     stoppedEarly,
     violations,
     failures,
+    unknownReachables: unknownReachableNames,
     actionStats,
     terminalStats,
     initPaths,
@@ -1817,6 +1830,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       violations: [],
       failures,
       faults: {},
+      unknownReachables: [],
     };
   }
 
@@ -2020,11 +2034,12 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     maxShortestSteps: base.maxShortestSteps,
     subjects: subjectCallsSummary,
     faults: faultReports,
+    unknownReachables: base.unknownReachables,
   };
   if (failures.length === 0) {
     return base.truncatedByBound > 0
-      ? { ...explored, verdict: 'verified_within_bound', truncatedByBound: base.truncatedByBound, violations: [], failures: [] }
-      : { ...explored, verdict: 'verified', truncatedByBound: 0, violations: [], failures: [] };
+      ? { ...explored, verdict: 'verified_within_bound', truncatedByBound: base.truncatedByBound, violations: [], failures: [], unknownReachables: base.unknownReachables }
+      : { ...explored, verdict: 'verified', truncatedByBound: 0, violations: [], failures: [], unknownReachables: base.unknownReachables };
   }
 
   const violations = Array.from(base.violations.values());
@@ -2034,6 +2049,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     truncatedByBound: base.truncatedByBound,
     violations,
     failures,
+    unknownReachables: base.unknownReachables,
   };
 }
 
@@ -2047,8 +2063,8 @@ function checkReplayReachable<W>(
   hooks: EvalHooks,
   violated: Set<string>,
   transitionScopes?: ReadonlyMap<UsesHandle, HandleScope>,
-): void {
-  if (spec.reachable === undefined || remaining.size === 0) return;
+): boolean {
+  if (spec.reachable === undefined || remaining.size === 0) return false;
 
   let truncated = false;
   let head = 0;
@@ -2087,21 +2103,22 @@ function checkReplayReachable<W>(
       violated.add(name);
     }
   }
+  return truncated;
 }
 
 export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
   const spec = m.spec;
   const maxStatesRes = resolveMaxStates(spec.maxStates);
   if ('error' in maxStatesRes) {
-    return { status: 'error', finalState: trace.init, states: [], violated: [], error: maxStatesRes.error };
+    return { status: 'error', finalState: trace.init, states: [], violated: [], error: maxStatesRes.error, unknownReachables: [] };
   }
   const maxStates = maxStatesRes.value;
   const { map: subjectsMap, errors: subjectErrors } = resolveSubjects(spec.subjects);
   if (subjectErrors.length > 0) {
-    return { status: 'error', finalState: trace.init, states: [], violated: [], error: subjectErrors[0]! };
+    return { status: 'error', finalState: trace.init, states: [], violated: [], error: subjectErrors[0]!, unknownReachables: [] };
   }
   if (!Array.isArray(trace.steps)) {
-    return { status: 'error', finalState: trace.init, states: [], violated: [], error: 'trace.steps must be an array' };
+    return { status: 'error', finalState: trace.init, states: [], violated: [], error: 'trace.steps must be an array', unknownReachables: [] };
   }
 
   let overridesByHandle = new Map<UsesHandle, Map<string, SwapFn>>();
@@ -2111,11 +2128,11 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         ? spec.faults[trace.fault]
         : undefined;
     if (faultSpec === undefined) {
-      return { status: 'error', finalState: trace.init, states: [], violated: [], error: `Unknown fault "${String(trace.fault)}"` };
+      return { status: 'error', finalState: trace.init, states: [], violated: [], error: `Unknown fault "${String(trace.fault)}"`, unknownReachables: [] };
     }
     const resolvedSwaps = resolveFaultSwaps(trace.fault, faultSpec.swap, subjectsMap);
     if (resolvedSwaps.errors.length > 0) {
-      return { status: 'error', finalState: trace.init, states: [], violated: [], error: resolvedSwaps.errors[0]! };
+      return { status: 'error', finalState: trace.init, states: [], violated: [], error: resolvedSwaps.errors[0]!, unknownReachables: [] };
     }
     overridesByHandle = resolvedSwaps.overridesByHandle;
   }
@@ -2143,10 +2160,10 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       current = initState;
       let currentKey = initKey;
       if (!spec.init.some((candidate) => validateAndKey(candidate, 'init', frozenKeys) === initKey)) {
-        return { status: 'error', finalState: current, states, violated: [], error: 'trace.init does not match any model init state' };
+        return { status: 'error', finalState: current, states, violated: [], error: 'trace.init does not match any model init state', unknownReachables: [] };
       }
       if (spec.bound !== undefined && !expectDetBool(() => spec.bound!(initState), 'bound()')) {
-        return { status: 'error', finalState: current, states, violated: [], error: 'trace.init violates bound()' };
+        return { status: 'error', finalState: current, states, violated: [], error: 'trace.init violates bound()', unknownReachables: [] };
       }
       states.push(current);
 
@@ -2187,6 +2204,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             violated: Array.from(violated),
             error: `Step ${i}: invalid step kind "${String(invalidKind)}"`,
             failedStep: i,
+          unknownReachables: [],
           };
         }
         const actionMap = step.kind === 'action' ? spec.actions : spec.environment;
@@ -2195,47 +2213,47 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             ? actionMap[step.action]
             : undefined;
         if (actionSpec === undefined) {
-          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unknown ${step.kind} "${String(step.action)}"`, failedStep: i };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unknown ${step.kind} "${String(step.action)}"`, failedStep: i, unknownReachables: [] };
         }
         if (actionSpec.params === undefined && step.param !== undefined) {
-          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unexpected param for parameterless ${step.kind} "${step.action}"`, failedStep: i };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: unexpected param for parameterless ${step.kind} "${step.action}"`, failedStep: i, unknownReachables: [] };
         }
         const frozenParam = step.param !== undefined ? freezeAndKey(step.param, `trace.steps[${i}].param`, frozenKeys) : undefined;
         const param = frozenParam?.value;
         const paramKey = frozenParam?.key;
         if (actionSpec.params !== undefined) {
           if (step.param === undefined) {
-            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: missing required param for "${step.action}"`, failedStep: i };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: missing required param for "${step.action}"`, failedStep: i, unknownReachables: [] };
           }
           const paramsLabel = `Action "${step.action}" params()`;
           const rawParams = runInReplayScope(() => actionSpec.params!(current));
           if (!Array.isArray(rawParams)) {
-            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${paramsLabel} must return an array`, failedStep: i };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${paramsLabel} must return an array`, failedStep: i, unknownReachables: [] };
           }
           const validParams = freezeAndDeduplicateParams(rawParams, `trace.steps[${i}].params`, frozenKeys);
           const rawParams2 = runInReplayScope(() => actionSpec.params!(current));
           if (!Array.isArray(rawParams2)) {
-            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${paramsLabel} must return an array`, failedStep: i };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${paramsLabel} must return an array`, failedStep: i, unknownReachables: [] };
           }
           const rawParams2Key = validateAndKey(rawParams2, `trace.steps[${i}].params`, frozenKeys);
           if (validParams.key !== rawParams2Key) {
-            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `${paramsLabel} is non-deterministic`, failedStep: i };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `${paramsLabel} is non-deterministic`, failedStep: i, unknownReachables: [] };
           }
           if (!validParams.itemKeys.has(paramKey!)) {
-            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i };
+            return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: param not in params() for "${step.action}"`, failedStep: i, unknownReachables: [] };
           }
         }
         if (actionSpec.when !== undefined && !expectDetBool(() => runInReplayScope(() => actionSpec.when!(current, param)), `Action "${step.action}" when()`)) {
-          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i, unknownReachables: [] };
         }
         const nextLabel = `Action "${step.action}" next()`;
         const { value: next, key: nextKey } = freezeAndKey(runInReplayScope(() => actionSpec.next(current, param)), `trace.steps[${i}].next`, frozenKeys);
         const next2Key = validateAndKey(runInReplayScope(() => actionSpec.next(current, param)), `trace.steps[${i}].next`, frozenKeys);
         if (nextKey !== next2Key) {
-          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `${nextLabel} is non-deterministic`, failedStep: i };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `${nextLabel} is non-deterministic`, failedStep: i, unknownReachables: [] };
         }
         if (spec.bound !== undefined && !expectDetBool(() => spec.bound!(next), 'bound()')) {
-          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i };
+          return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i, unknownReachables: [] };
         }
         assertTerminalSoundness(spec, current, nextKey !== currentKey, replayHooks);
         if (spec.steps !== undefined) {
@@ -2269,23 +2287,31 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         return true;
       }, replayScopes);
       if (evalRes.isDeadlock) violated.add('deadlock');
+      let unknownReachables: string[] = [];
       if (hasReachable && seen !== undefined) {
         const remaining = new Set<string>(reachNames);
-        for (const name of remaining) {
+        for (const name of Array.from(remaining)) {
           const reachSpec = spec.reachable![name]!;
           if (expectDetBool(() => reachSpec.goal(current), `Reachable "${name}" goal()`)) {
             remaining.delete(name);
           }
         }
-        if (remaining.size > 0 && !evalRes.truncatedByBound) {
-          checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated, replayScopes);
+        if (remaining.size > 0) {
+          if (evalRes.truncatedByBound) {
+            unknownReachables = Array.from(remaining);
+          } else {
+            const truncatedInside = checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated, replayScopes);
+            if (truncatedInside) {
+              unknownReachables = Array.from(remaining);
+            }
+          }
         }
       }
 
       if (violated.size === 0) {
-        return { status: 'ok', finalState: current, states };
+        return { status: 'ok', finalState: current, states, unknownReachables };
       }
-      return { status: 'violated', finalState: current, states, violated: Array.from(violated) };
+      return { status: 'violated', finalState: current, states, violated: Array.from(violated), unknownReachables };
     } catch (err) {
       if (currentStep === undefined && violated.size > 0) {
         const msg = errorMessage(err);
@@ -2295,6 +2321,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             finalState: current,
             states,
             violated: Array.from(violated),
+            unknownReachables: [],
           };
         }
       }
@@ -2305,6 +2332,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
         violated: Array.from(violated),
         error: errorMessage(err),
         ...(currentStep !== undefined ? { failedStep: currentStep } : {}),
+        unknownReachables: [],
       };
     }
   });
