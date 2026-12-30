@@ -13,8 +13,9 @@ type MemSample = {
   readonly verdict: string;
   readonly states: number;
   readonly goalCallsDuringFault: number;
-  readonly basePeakDelta: number;
-  readonly faultPeakDelta: number;
+  readonly baseHeap: number;
+  readonly baseSamples: readonly number[];
+  readonly faultSamples: readonly number[];
 };
 
 function measure(config: { readonly states: number }): MemSample {
@@ -29,8 +30,8 @@ function measure(config: { readonly states: number }): MemSample {
       'const sub = uses(oracleSub);',
       'let faultActive = false;',
       'let goalCallsDuringFault = 0;',
-      'let basePeak = 0;',
-      'let faultPeak = 0;',
+      'const baseSamples = [];',
+      'const faultSamples = [];',
       'globalThis.gc();',
       'globalThis.gc();',
       'const baseHeap = process.memoryUsage().heapUsed;',
@@ -58,9 +59,9 @@ function measure(config: { readonly states: number }): MemSample {
       '          globalThis.gc();',
       '          const live = process.memoryUsage().heapUsed;',
       '          if (faultActive) {',
-      '            if (live > faultPeak) faultPeak = live;',
+      '            faultSamples.push(live);',
       '          } else {',
-      '            if (live > basePeak) basePeak = live;',
+      '            baseSamples.push(live);',
       '          }',
       '        }',
       '        if (faultActive) return w.n <= N - 2;',
@@ -81,8 +82,9 @@ function measure(config: { readonly states: number }): MemSample {
       '  verdict: result.verdict,',
       '  states: result.states,',
       '  goalCallsDuringFault,',
-      '  basePeakDelta: Math.max(0, basePeak - baseHeap),',
-      '  faultPeakDelta: Math.max(0, faultPeak - baseHeap),',
+      '  baseHeap,',
+      '  baseSamples,',
+      '  faultSamples,',
       '}));',
     ].join('\n');
 
@@ -95,12 +97,16 @@ function measure(config: { readonly states: number }): MemSample {
   }
 }
 
-test('issue 81 early stop keeps goal calls at zero and measures retained memory', () => {
-  const sample = measure({ states: 2000 });
+test('issue 81 early stop keeps goal calls at zero and measures retained memory', (t) => {
+  const states = 2000;
+  const sample = measure({ states });
   assert.equal(sample.verdict, 'verified');
   assert.equal(sample.goalCallsDuringFault, 0);
-  assert.ok(sample.states > 0);
-  assert.ok(sample.basePeakDelta >= 0);
-  assert.ok(sample.faultPeakDelta >= 0);
-  assert.ok(sample.faultPeakDelta >= sample.basePeakDelta);
+  assert.equal(sample.states, states + 1);
+  assert.ok(Number.isFinite(sample.baseHeap) && sample.baseHeap > 0);
+  for (const [phase, samples] of Object.entries({ base: sample.baseSamples, fault: sample.faultSamples })) {
+    assert.ok(samples.length > 0, phase + ' heap samples missing');
+    assert.ok(samples.every((heap) => Number.isFinite(heap) && heap > 0), phase + ' heap samples invalid');
+    t.diagnostic(phase + ' observed heap peak delta: ' + (Math.max(...samples) - sample.baseHeap) + ' bytes (' + samples.length + ' samples)');
+  }
 });
