@@ -2062,11 +2062,12 @@ function checkReplayReachable<W>(
   queue: Array<{ readonly state: W; readonly key: string }>,
   hooks: EvalHooks,
   violated: Set<string>,
+  initialTruncatedByBound: boolean,
   transitionScopes?: ReadonlyMap<UsesHandle, HandleScope>,
 ): boolean {
   if (spec.reachable === undefined || remaining.size === 0) return false;
 
-  let truncated = false;
+  let truncated = initialTruncatedByBound;
   let head = 0;
   while (head < queue.length && remaining.size > 0) {
     const { state: curr, key: currKey } = queue[head]!;
@@ -2092,10 +2093,8 @@ function checkReplayReachable<W>(
       }
       return true;
     }, transitionScopes);
-    if (evalRes.truncatedByBound) {
-      truncated = true;
-      break;
-    }
+    // A pruned edge cannot invalidate a witness still in the retained queue.
+    if (evalRes.truncatedByBound) truncated = true;
   }
 
   if (!truncated) {
@@ -2297,13 +2296,9 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           }
         }
         if (remaining.size > 0) {
-          if (evalRes.truncatedByBound) {
+          const truncated = checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated, evalRes.truncatedByBound, replayScopes);
+          if (truncated) {
             unknownReachables = Array.from(remaining);
-          } else {
-            const truncatedInside = checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated, replayScopes);
-            if (truncatedInside) {
-              unknownReachables = Array.from(remaining);
-            }
           }
         }
       }

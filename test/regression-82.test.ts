@@ -139,3 +139,95 @@ test('issue 82 CLI lock output distinguishes A and B unknown reachables', () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// The bound may prune a sibling transition even when a concrete in-bound
+// witness remains in the replay search queue. The pruning is evidence of
+// uncertainty only for goals that are still unresolved after that search.
+function retainedGoalModel(finishFromEveryState: boolean, climbFirst: boolean) {
+  const sub = uses(oracleSub);
+  const climb = { when: (w: { readonly s: number }) => w.s >= 0, next: (w: { readonly s: number }) => ({ s: sub.inc(w.s) }) };
+  const finish = {
+    when: (w: { readonly s: number }) => finishFromEveryState ? w.s >= 0 : w.s === 0,
+    next: (w: { readonly s: number }) => ({ s: sub.inc(w.s, -w.s - 1) }),
+  };
+  return model<{ readonly s: number }>({
+    subjects: { sub },
+    init: [{ s: 0 }],
+    actions: climbFirst ? { climb, finish } : { finish, climb },
+    bound: (w) => w.s <= 2,
+    invariants: { valid: { claim: 's >= -1', holds: (w) => w.s >= -1 } },
+    reachable: { goal: { claim: 'can reach -1', goal: (w) => w.s === -1 } },
+    terminal: (w) => w.s === -1,
+    faults: {
+      underflow: { swap: { 'sub.inc': () => -2 }, breaks: ['valid'] },
+      closedCycle: {
+        swap: { 'sub.inc': (n: number, d = 1) => d < 0 ? n : n === 0 ? 1 : n === 1 ? 2 : 1 },
+        breaks: ['goal'],
+      },
+    },
+  });
+}
+
+for (const climbFirst of [true, false]) {
+  test(`issue 82 replay retains witnesses at and beyond pruned frontier (${climbFirst ? 'climb first' : 'finish first'})`, () => {
+    const modelA = retainedGoalModel(true, climbFirst);
+    const modelB = retainedGoalModel(false, climbFirst);
+    const checkedA = check(modelA);
+    const checkedB = check(modelB);
+    assert.equal(checkedA.verdict, 'verified_within_bound');
+    assert.ok(checkedA.truncatedByBound > 0);
+    assert.deepEqual(checkedA.unknownReachables, []);
+    assert.equal(checkedB.verdict, 'verified_within_bound');
+    assert.ok(checkedB.truncatedByBound > 0);
+    assert.deepEqual(checkedB.unknownReachables, ['goal']);
+
+    for (const endpoint of [1, 2]) {
+      const trace = { init: { s: 0 }, steps: Array.from({ length: endpoint }, () => ({ kind: 'action', action: 'climb' }) as const) };
+      const replayA = replay(modelA, trace);
+      const replayB = replay(modelB, trace);
+      assert.equal(replayA.status, 'ok');
+      assert.equal(replayB.status, 'ok');
+      assert.deepEqual(replayA.finalState, { s: endpoint });
+      assert.deepEqual(replayB.finalState, { s: endpoint });
+      assert.deepEqual(replayA.unknownReachables, [], `retained goal from ${endpoint}`);
+      assert.deepEqual(replayB.unknownReachables, ['goal'], `unresolved goal from ${endpoint}`);
+    }
+
+    // A genuinely closed, untruncated cycle must remain a violation, not unknown.
+    const fault = replay(modelB, { init: { s: 0 }, steps: [{ kind: 'action', action: 'climb' }], fault: 'closedCycle' });
+    assert.equal(fault.status, 'violated');
+    assert.ok(fault.violated.includes('goal'));
+    assert.deepEqual(fault.unknownReachables, []);
+  });
+}
+
+test('issue 82 replay reports only individually unresolved goals after a bound cut', () => {
+  const sub = uses(oracleSub);
+  const m = model<{ readonly s: number }>({
+    subjects: { sub },
+    init: [{ s: 0 }],
+    actions: {
+      climb: { next: (w) => ({ s: w.s === -1 ? 3 : sub.inc(w.s) }) },
+      finish: { when: (w) => w.s >= 0, next: (w) => ({ s: sub.inc(w.s, -w.s - 1) }) },
+    },
+    bound: (w) => w.s <= 2,
+    invariants: { valid: { claim: 's >= -1', holds: (w) => w.s >= -1 } },
+    reachable: {
+      finish: { claim: 'can reach -1', goal: (w) => w.s === -1 },
+      start: { claim: 'can return to 0', goal: (w) => w.s === 0 },
+    },
+    faults: {
+      underflow: { swap: { 'sub.inc': () => -2 }, breaks: ['valid'] },
+      closedCycle: {
+        swap: { 'sub.inc': (n: number, d = 1) => d < 0 ? n : n === 0 ? 1 : n === 1 ? 2 : 1 },
+        breaks: ['finish', 'start'],
+      },
+    },
+  });
+  const checked = check(m);
+  assert.equal(checked.verdict, 'verified_within_bound');
+  assert.deepEqual(checked.unknownReachables, ['start']);
+  const replayed = replay(m, { init: { s: 0 }, steps: [{ kind: 'action', action: 'climb' }, { kind: 'action', action: 'climb' }] });
+  assert.equal(replayed.status, 'ok');
+  assert.deepEqual(replayed.unknownReachables, ['start']);
+});
