@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { extname, relative, resolve } from 'node:path';
 import { argv, cwd, exit, stderr, stdout } from 'node:process';
@@ -27,7 +27,7 @@ function forbidApi(api: string): () => never {
   };
 }
 
-function withDeterministicClockAndRng<T>(fn: () => T): T {
+function installDeterministicClockAndRng(): () => void {
   const g = globalThis as Record<string, unknown>;
   const OrigDate = globalThis.Date;
   const perfObj = typeof g['performance'] === 'object' && g['performance'] !== null ? (g['performance'] as Record<string, unknown>) : null;
@@ -157,11 +157,28 @@ function withDeterministicClockAndRng<T>(fn: () => T): T {
       patchChain(processObj, 'cpuUsage', { kind: 'value', value: forbidApi('process.cpuUsage()') }, 'process.cpuUsage');
       patchChain(processObj, 'resourceUsage', { kind: 'value', value: forbidApi('process.resourceUsage()') }, 'process.resourceUsage');
     }
-    return fn();
-  } finally {
+    let restored = false;
+    return () => {
+      if (restored) return;
+      restored = true;
+      for (let i = restoreFns.length - 1; i >= 0; i -= 1) {
+        restoreFns[i]!();
+      }
+    };
+  } catch (err) {
     for (let i = restoreFns.length - 1; i >= 0; i -= 1) {
       restoreFns[i]!();
     }
+    throw err;
+  }
+}
+
+function withDeterministicClockAndRng<T>(fn: () => T): T {
+  const restore = installDeterministicClockAndRng();
+  try {
+    return fn();
+  } finally {
+    restore();
   }
 }
 
@@ -485,6 +502,7 @@ function formatTrace(m: Model<JsonValue>, failure: CheckFailure<JsonValue> & { r
   const hasFallbackError = !hasReplayError && isExecutionErrorKind(failure.kind);
   const errorText = hasReplayError ? replayed.error : hasFallbackError ? failure.message : undefined;
   const errorStep = hasReplayError ? replayed.failedStep : hasFallbackError ? failure.failedStep : undefined;
+  const isLimit = failure.kind === 'limit';
   const lines: string[] = [];
   if (trace.fault !== undefined) {
     lines.push(`  fault: ${trace.fault}`);
@@ -495,7 +513,11 @@ function formatTrace(m: Model<JsonValue>, failure: CheckFailure<JsonValue> & { r
     const paramText = step.param !== undefined ? `(${JSON.stringify(step.param)})` : '';
     let stateText = '';
     if (errorText !== undefined && errorStep === i) {
-      stateText = ` -> ERROR: ${errorText}`;
+      if (isLimit && i === trace.steps.length - 1 && i + 1 < replayed.states.length) {
+        stateText = ` -> ${formatStateDiff(replayed.states[i], replayed.states[i + 1])}`;
+      } else {
+        stateText = ` -> ERROR: ${errorText}`;
+      }
     } else if (errorStep === undefined || i < errorStep) {
       if (i + 1 < replayed.states.length) {
         stateText = ` -> ${formatStateDiff(replayed.states[i], replayed.states[i + 1])}`;
@@ -541,13 +563,17 @@ async function main(): Promise<void> {
   const discoveredLocks: string[] = [];
   if (fileArgs.length > 0) {
     for (const f of fileArgs) {
-      let exists = false;
+      let st: ReturnType<typeof lstatSync> | null = null;
       try {
-        exists = statSync(f).isFile();
+        st = lstatSync(f);
       } catch {
-        exists = false;
+        st = null;
       }
-      if (!exists) {
+      if (st?.isSymbolicLink()) {
+        stderr.write(`Symlinked model file not supported: ${f}\n`);
+        exit(2);
+      }
+      if (st === null || !st.isFile()) {
         stderr.write(`Model file not found: ${f}\n`);
         exit(2);
       }
@@ -558,8 +584,35 @@ async function main(): Promise<void> {
   }
 
   if (files.length === 0) {
+    if (fileArgs.length === 0 && discoveredLocks.length > 0) {
+      for (const lockFile of discoveredLocks) {
+        const relLock = relative(cwd(), lockFile) || lockFile;
+        stderr.write(`FAIL ${relLock}: orphan lockfile (matching *.model.ts file not found)\n`);
+      }
+      exit(1);
+    }
     stderr.write('No *.model.ts files found.\n');
     exit(2);
+  }
+
+  const lockOwners = new Map<string, string[]>();
+  for (const filePath of files) {
+    const lockFile = lockPathFor(filePath);
+    const owners = lockOwners.get(lockFile) ?? [];
+    owners.push(filePath);
+    lockOwners.set(lockFile, owners);
+  }
+  let hasLockCollision = false;
+  for (const [lockFile, owners] of [...lockOwners.entries()].sort((a, b) => compareCodePoints(a[0], b[0]))) {
+    if (owners.length > 1) {
+      hasLockCollision = true;
+      const relLock = relative(cwd(), lockFile) || lockFile;
+      const relOwners = owners.map((p) => relative(cwd(), p) || p).join(', ');
+      stderr.write(`FAIL ${relLock}: multiple model files map to the same lockfile (${relOwners})\n`);
+    }
+  }
+  if (hasLockCollision) {
+    exit(1);
   }
 
   installTsResolveHooks();
@@ -580,10 +633,29 @@ async function main(): Promise<void> {
 
   for (const filePath of files) {
     const relPath = relative(cwd(), filePath) || filePath;
+    let restoreDeterminism: () => void;
+    try {
+      restoreDeterminism = installDeterministicClockAndRng();
+    } catch (err) {
+      if (err instanceof NonDeterministicError) {
+        hasCheckFailure = true;
+        stderr.write(`FAIL ${relPath} (invalid_model)\n`);
+        stderr.write(`- [determinism] ${err.message}\n`);
+        continue;
+      }
+      throw err;
+    }
     let mod: Record<string, unknown>;
     try {
       mod = (await import(pathToFileURL(filePath).href)) as Record<string, unknown>;
     } catch (err) {
+      restoreDeterminism();
+      if (err instanceof NonDeterministicError) {
+        hasCheckFailure = true;
+        stderr.write(`FAIL ${relPath} (invalid_model)\n`);
+        stderr.write(`- [determinism] ${err.message}\n`);
+        continue;
+      }
       stderr.write(`FAIL ${relPath}: failed to import (${err instanceof Error ? err.message : String(err)})\n`);
       hasLoadError = true;
       continue;
@@ -598,11 +670,13 @@ async function main(): Promise<void> {
     }
 
     if (foundModels.size === 0) {
+      restoreDeterminism();
       stderr.write(`FAIL ${relPath}: no exported statewalk model found\n`);
       hasLoadError = true;
       continue;
     }
     if (foundModels.size > 1) {
+      restoreDeterminism();
       stderr.write(`FAIL ${relPath}: file exports ${foundModels.size} models; export exactly one model per file\n`);
       hasLoadError = true;
       continue;
@@ -611,7 +685,7 @@ async function main(): Promise<void> {
     const foundModel = Array.from(foundModels)[0]!;
     let outcome: { readonly result: CheckResult<JsonValue>; readonly formattedTraces: readonly (string | undefined)[] };
     try {
-      outcome = withDeterministicClockAndRng(() => {
+      outcome = (() => {
         const checkResult = check(foundModel);
         const formattedTraces =
           checkResult.verdict === 'counterexample' || checkResult.verdict === 'invalid_model'
@@ -620,8 +694,9 @@ async function main(): Promise<void> {
               )
             : [];
         return { result: checkResult, formattedTraces };
-      });
+      })();
     } catch (err) {
+      restoreDeterminism();
       if (err instanceof NonDeterministicError) {
         hasCheckFailure = true;
         stderr.write(`FAIL ${relPath} (invalid_model)\n`);
@@ -630,6 +705,7 @@ async function main(): Promise<void> {
       }
       throw err;
     }
+    restoreDeterminism();
     const { result, formattedTraces } = outcome;
     if (result.verdict === 'counterexample' || result.verdict === 'invalid_model') {
       hasCheckFailure = true;
@@ -654,16 +730,30 @@ async function main(): Promise<void> {
     const relLock = relative(cwd(), lockFile) || lockFile;
 
     if (writeLock) {
-      writeFileSync(lockFile, expectedLock, 'utf8');
-      stdout.write(`PASS ${relPath} (wrote ${relLock})\n`);
+      try {
+        writeFileSync(lockFile, expectedLock, 'utf8');
+        stdout.write(`PASS ${relPath} (wrote ${relLock})\n`);
+      } catch (err) {
+        hasCheckFailure = true;
+        stderr.write(`FAIL ${relPath}: failed to write lockfile ${relLock} (${err instanceof Error ? err.message : String(err)})\n`);
+      }
     } else {
       let existingLock: string | null = null;
+      let lockReadError: string | null = null;
       try {
         existingLock = readFileSync(lockFile, 'utf8');
-      } catch {
-        existingLock = null;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') {
+          existingLock = null;
+        } else {
+          lockReadError = err instanceof Error ? err.message : String(err);
+        }
       }
-      if (existingLock === null) {
+      if (lockReadError !== null) {
+        hasCheckFailure = true;
+        stderr.write(`FAIL ${relPath}: failed to read lockfile ${relLock} (${lockReadError})\n`);
+      } else if (existingLock === null) {
         hasCheckFailure = true;
         stderr.write(`FAIL ${relPath}: missing lockfile ${relLock} (run with --write)\n`);
       } else if (existingLock !== expectedLock) {

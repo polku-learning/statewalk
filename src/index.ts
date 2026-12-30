@@ -306,6 +306,7 @@ type ExploreOutcome<W> = {
   readonly keyMismatch: boolean;
   readonly transitionDigestA: bigint;
   readonly transitionDigestB: bigint;
+  readonly stoppedEarly: boolean;
   readonly violations: Map<string, PropertyViolation<W>>;
   readonly failures: CheckFailure<W>[];
   readonly actionStats: Map<string, ActionStats> | undefined;
@@ -380,6 +381,12 @@ function hashStateOutcome64(
   return mix64(mix64(seed ^ BigInt(fromRefId)) ^ flags);
 }
 
+function hashGoal64(seed: bigint, fromRefId: number, goalName: string, holds: boolean): bigint {
+  let h = mix64(seed ^ BigInt(fromRefId));
+  h = mixString64(h, goalName);
+  return mix64(h ^ (holds ? 1n : 0n));
+}
+
 function resolveMaxStates(maxStates: number | undefined): { readonly value: number } | { readonly error: string } {
   if (maxStates === undefined) return { value: DEFAULT_MAX_STATES };
   if (typeof maxStates === 'number' && Number.isSafeInteger(maxStates) && maxStates >= 1) {
@@ -446,7 +453,13 @@ function formatErrorPath(label: string, path: readonly PathSegment[]): string {
   let out = label;
   for (let i = 0; i < path.length; i += 1) {
     const seg = path[i]!;
-    out += typeof seg === 'number' ? `[${seg}]` : `.${seg}`;
+    if (typeof seg === 'number') {
+      out += `[${seg}]`;
+    } else if (SAFE_PATH_KEY.test(seg)) {
+      out += `.${seg}`;
+    } else {
+      out += `[${JSON.stringify(seg)}]`;
+    }
   }
   return out;
 }
@@ -494,18 +507,17 @@ function freezeAndKeyValue(
     seen.add(value);
     const keys = Object.getOwnPropertyNames(value);
     const len = keys.length;
-    const dst: Record<string, unknown> = {};
+    const dst: Record<string, unknown> = Object.getPrototypeOf(value) === null ? Object.create(null) : {};
     if (len === 0) {
       seen.delete(value);
       const frozen = Object.freeze(dst);
       if (cacheFrozen) frozenKeys.set(frozen, '{}');
       return { value: frozen, key: '{}' };
     }
-    const childKeys: string[] = new Array(len);
-    let isSorted = true;
+    if (len > 1) keys.sort();
+    let key = '{';
     for (let i = 0; i < len; i += 1) {
       const k = keys[i]!;
-      if (i > 0 && keys[i - 1]! > k) isSorted = false;
       const propValue = readOwnEnumerableDataValue(value, k, path, label);
       path.push(k);
       const child = freezeAndKeyValue(propValue, path, label, seen, frozenKeys, cacheFrozen);
@@ -520,25 +532,10 @@ function freezeAndKeyValue(
       } else {
         dst[k] = child.value;
       }
-      childKeys[i] = child.key;
+      if (i > 0) key += ',';
+      key += `${JSON.stringify(k)}:${child.key}`;
     }
     seen.delete(value);
-    let key = '{';
-    if (isSorted) {
-      for (let i = 0; i < len; i += 1) {
-        if (i > 0) key += ',';
-        key += `${JSON.stringify(keys[i]!)}:${childKeys[i]!}`;
-      }
-    } else {
-      const order: number[] = new Array(len);
-      for (let i = 0; i < len; i += 1) order[i] = i;
-      order.sort((a, b) => (keys[a]! < keys[b]! ? -1 : keys[a]! > keys[b]! ? 1 : 0));
-      for (let i = 0; i < len; i += 1) {
-        const idx = order[i]!;
-        if (i > 0) key += ',';
-        key += `${JSON.stringify(keys[idx]!)}:${childKeys[idx]!}`;
-      }
-    }
     const frozen = Object.freeze(dst);
     const fullKey = `${key}}`;
     if (cacheFrozen) frozenKeys.set(frozen, fullKey);
@@ -675,13 +672,18 @@ function collectLeafPaths(value: unknown, segments: readonly PathSegment[], out:
   }
 }
 
+const SAFE_PATH_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
 function formatPath(segments: readonly PathSegment[]): string {
   let out = '';
   for (const seg of segments) {
     if (typeof seg === 'number') {
       out += `[${seg}]`;
-    } else {
+    } else if (SAFE_PATH_KEY.test(seg)) {
       out += out.length === 0 ? seg : `.${seg}`;
+    } else {
+      const quoted = JSON.stringify(seg);
+      out += out.length === 0 ? quoted : `[${quoted}]`;
     }
   }
   return out;
@@ -988,7 +990,9 @@ function evaluateStateTransitions<W>(
       const param = paramList[pi];
       const paramKey = paramKeys !== undefined ? paramKeys[pi]! : undefined;
       if (entry.spec.when !== undefined) {
-        const label = `Action "${entry.name}" when()`;
+        const label = hasParams
+          ? `Action "${entry.name}" when() (param ${paramKey!})`
+          : `Action "${entry.name}" when()`;
         const enabled = hooks.runBool(() => runInTransition(() => entry.spec.when!(state, param)), label);
         if (enabled) {
           if (stats !== undefined) stats.sawTrue = true;
@@ -1094,6 +1098,7 @@ function explore<W>(
   const referenceKeys = mode.kind === 'reversed' ? mode.referenceKeys : undefined;
   const retainKeys = mode.kind === 'base';
   const doubleCheck = mode.kind !== 'reversed';
+  const collectDigest = mode.kind !== 'fault';
   const actions = listActions(spec, reverseActions);
   const frozenKeys = new WeakMap<object, string>();
   const invariantNames = Object.keys(spec.invariants);
@@ -1244,6 +1249,7 @@ function explore<W>(
 
   const frozenInits: Array<{ readonly value: W; readonly key: string }> = [];
   let states = 0;
+  let stoppedEarly = false;
 
   try {
     if (spec.init.length === 0) fail('soundness', 'Model init must contain at least one state');
@@ -1301,7 +1307,7 @@ function explore<W>(
       }
     }
 
-    let stoppedEarly = false;
+    stoppedEarly = false;
     for (const frozenInit of frozenInits) {
       if (lookupNodeId(frozenInit.key) !== undefined) continue;
       addNode(frozenInit.value, frozenInit.key, null, null);
@@ -1376,16 +1382,18 @@ function explore<W>(
           }
         }
 
-        const toRef = toRefId(targetId);
-        if (fromRefId >= 0 && toRef >= 0) {
-          transitionDigestA = BigInt.asUintN(
-            64,
-            transitionDigestA + hashTransition64(TRANSITION_SEED_A, fromRefId, t.entry.key, t.paramKey, toRef),
-          );
-          transitionDigestB = BigInt.asUintN(
-            64,
-            transitionDigestB + hashTransition64(TRANSITION_SEED_B, fromRefId, t.entry.key, t.paramKey, toRef),
-          );
+        if (collectDigest) {
+          const toRef = toRefId(targetId);
+          if (fromRefId >= 0 && toRef >= 0) {
+            transitionDigestA = BigInt.asUintN(
+              64,
+              transitionDigestA + hashTransition64(TRANSITION_SEED_A, fromRefId, t.entry.key, t.paramKey, toRef),
+            );
+            transitionDigestB = BigInt.asUintN(
+              64,
+              transitionDigestB + hashTransition64(TRANSITION_SEED_B, fromRefId, t.entry.key, t.paramKey, toRef),
+            );
+          }
         }
 
         if (!t.isSelfLoop) {
@@ -1432,7 +1440,7 @@ function explore<W>(
 
       if (stoppedEarly) break;
 
-      if (fromRefId >= 0) {
+      if (collectDigest && fromRefId >= 0) {
         const truncatedFlag = evalRes.truncatedByBound ? 1 : 0;
         const terminalFlag = evalRes.isTerminal ? 1 : 0;
         transitionDigestA = BigInt.asUintN(
@@ -1472,8 +1480,13 @@ function explore<W>(
           for (let r = 0; r < reachNames.length; r += 1) {
             const reachName = reachNames[r]!;
             const reachSpec = spec.reachable![reachName]!;
-            if (checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName)) {
+            const holds = checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName);
+            if (holds) {
               reachGoals[r]![u.id] = REACH_HOLDS;
+            }
+            if (collectDigest && fromRefId >= 0) {
+              transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, fromRefId, reachName, holds));
+              transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, fromRefId, reachName, holds));
             }
           }
         }
@@ -1492,11 +1505,17 @@ function explore<W>(
       for (let i = 0; i < nodes.length; i += 1) {
         const node = nodes[i]!;
         const nodeState = node.state!;
+        const nodeRefId = toRefId(node.id);
         for (let r = 0; r < reachNames.length; r += 1) {
           const reachName = reachNames[r]!;
           const reachSpec = spec.reachable![reachName]!;
-          if (checkBool(() => reachSpec.goal(nodeState), `Reachable "${reachName}" goal()`, node.id, undefined, reachName)) {
+          const holds = checkBool(() => reachSpec.goal(nodeState), `Reachable "${reachName}" goal()`, node.id, undefined, reachName);
+          if (holds) {
             reachGoals[r]![node.id] = REACH_HOLDS;
+          }
+          if (collectDigest && nodeRefId >= 0) {
+            transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, nodeRefId, reachName, holds));
+            transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, nodeRefId, reachName, holds));
           }
         }
         if (node.parentId !== null) {
@@ -1598,6 +1617,7 @@ function explore<W>(
     keyMismatch,
     transitionDigestA,
     transitionDigestB,
+    stoppedEarly,
     violations,
     failures,
     actionStats,
@@ -1654,21 +1674,35 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
       scopes.pop();
     },
   };
+  const isClassFn = (fn: unknown): fn is Function => {
+    if (typeof fn !== 'function') return false;
+    const desc = Object.getOwnPropertyDescriptor(fn, 'prototype');
+    return desc !== undefined && desc.writable === false;
+  };
   const wrapperCache = new Map<string, { readonly targetFn: Function; readonly wrapper: SwapFn }>();
   const readProp = (prop: PropertyKey): unknown => {
     const value: unknown = Reflect.get(prodModule, prop, prodModule);
     if (typeof prop === 'string' && typeof value === 'function') {
+      if (isClassFn(value)) {
+        return value;
+      }
       const cached = wrapperCache.get(prop);
       if (cached !== undefined && cached.targetFn === value) {
         return cached.wrapper;
       }
-      const wrapper: SwapFn = (...args: readonly unknown[]): unknown => {
+      const wrapper: SwapFn = function (this: unknown, ...args: readonly unknown[]): unknown {
         const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
         if (active?.called !== null && active?.called !== undefined) {
           active.called.add(prop);
         }
         const swapped = active?.overrides?.get(prop);
-        return Reflect.apply(swapped !== undefined ? swapped : value, prodModule, args);
+        const receiver = this === proxy ? prodModule : this;
+        const result = Reflect.apply((swapped !== undefined ? swapped : value) as Function, receiver, args);
+        if ((typeof result === 'object' || typeof result === 'function') && result !== null && typeof (result as { then?: unknown }).then === 'function') {
+          void Promise.resolve(result).catch(() => undefined);
+          throw new Error(`Subject "${prop}" returned a thenable/Promise during synchronous exploration; async behavior is not supported`);
+        }
+        return result;
       };
       wrapperCache.set(prop, { targetFn: value, wrapper });
       return wrapper;
@@ -1941,7 +1975,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
           }
         }
       }
-      if (!faultHardFailed) {
+      if (!faultHardFailed && !faultOutcome.stoppedEarly) {
         for (const target of resolvedSwaps.targets) {
           if (!faultCalls.get(target.handle)?.has(target.fnName)) {
             failures.push({
@@ -2027,7 +2061,10 @@ function checkReplayReachable<W>(
         remaining.delete(name);
       }
     }
-    if (remaining.size === 0) break;
+    if (remaining.size === 0) {
+      evaluateStateTransitions(spec, actions, curr, currKey, hooks, () => true, transitionScopes);
+      break;
+    }
 
     const evalRes = evaluateStateTransitions(spec, actions, curr, currKey, hooks, (t) => {
       if (!seen.has(t.nextKey)) {
@@ -2250,6 +2287,17 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       }
       return { status: 'violated', finalState: current, states, violated: Array.from(violated) };
     } catch (err) {
+      if (currentStep === undefined && violated.size > 0) {
+        const msg = errorMessage(err);
+        if (msg.includes('exceeded maxStates')) {
+          return {
+            status: 'violated',
+            finalState: current,
+            states,
+            violated: Array.from(violated),
+          };
+        }
+      }
       return {
         status: 'error',
         finalState: current,

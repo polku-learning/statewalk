@@ -237,7 +237,7 @@ test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object st
     assert.ok(multiRes.stderr.includes('- [deadlock] No non-terminal deadlock state'), multiRes.stderr);
     assert.equal(multiRes.stderr.includes('[invariant] invariant '), false, multiRes.stderr);
     assert.equal(multiRes.stderr.includes('[deadlock] deadlock '), false, multiRes.stderr);
-    assert.ok(multiRes.stderr.includes('  init: {"queued":1,"sent":0,"acked":0}'), multiRes.stderr);
+    assert.ok(multiRes.stderr.includes('  init: {"acked":0,"queued":1,"sent":0}'), multiRes.stderr);
     assert.ok(multiRes.stderr.includes('  1. [action] tag -> +extra: "tagged"'), multiRes.stderr);
     assert.ok(multiRes.stderr.includes('  2. [action] dropTagAndAck -> acked: 0 -> 1, -extra') || multiRes.stderr.includes('  2. [action] dropTagAndAck -> -extra, acked: 0 -> 1'), multiRes.stderr);
     assert.equal(multiRes.stderr.includes('-> {"queued":1'), false, multiRes.stderr);
@@ -310,8 +310,8 @@ test('CLI renders multi-field diffs, added/removed/unchanged keys, non-object st
     );
     const faultRes = runCli(['check', faultErrorModel], dir);
     assert.equal(faultRes.status, 1);
-    assert.ok(faultRes.stderr.includes('  fault: crashOnSecond\n  init: {"n":0,"keep":true}'), faultRes.stderr);
-    assert.ok(faultRes.stderr.includes('  1. [action] step -> n: 0 -> 1, keep: true -> false'), faultRes.stderr);
+    assert.ok(faultRes.stderr.includes('  fault: crashOnSecond\n  init: {"keep":true,"n":0}'), faultRes.stderr);
+    assert.ok(faultRes.stderr.includes('  1. [action] step -> keep: true -> false, n: 0 -> 1'), faultRes.stderr);
     assert.ok(faultRes.stderr.includes('  2. [action] step -> ERROR: fault crash at step 2'), faultRes.stderr);
 
     const scalarModel = join(dir, 'scalar.model.ts');
@@ -518,7 +518,7 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
     assert.equal(nestedRes.stderr.includes('-> job: {'), false, nestedRes.stderr);
     assert.ok(
       nestedRes.stderr.includes(
-        '  2. [action] reassign -> -job.tag, job.tags: ["a"] -> ["a","b"], job.deep.a.b: 0 -> 1, +job.owner: "w1"\n',
+        '  2. [action] reassign -> job.deep.a.b: 0 -> 1, -job.tag, job.tags: ["a"] -> ["a","b"], +job.owner: "w1"\n',
       ),
       nestedRes.stderr,
     );
@@ -580,7 +580,7 @@ test('CLI formatStateDiff recurses through nested plain objects with safe dot/br
     assert.equal(specialRes.status, 1);
     assert.ok(
       specialRes.stderr.includes(
-        '  1. [action] bump -> "a.b": 0 -> 1, "": 0 -> 1, a.b: 0 -> 1, a["b.c"]: 0 -> 1, a["b\\"c"]: 0 -> 1, a["b[0]"]: 0 -> 1, a["b c"]: 0 -> 1, a[""]: 0 -> 1\n',
+        '  1. [action] bump -> "": 0 -> 1, a[""]: 0 -> 1, a.b: 0 -> 1, a["b c"]: 0 -> 1, a["b\\"c"]: 0 -> 1, a["b.c"]: 0 -> 1, a["b[0]"]: 0 -> 1, "a.b": 0 -> 1\n',
       ),
       specialRes.stderr,
     );
@@ -1142,13 +1142,13 @@ test('CLI diff scales linearly on deeply nested models and preserves edge-case p
     assert.ok(edgeRes.stderr.includes('  1. [action] negZeroAndReorder -> phase: 0 -> 1\n'), edgeRes.stderr);
     assert.ok(
       edgeRes.stderr.includes(
-        '  2. [action] addProtoAndUpdateNullProto -> phase: 1 -> 2, arr: [{"b":2,"a":1},0,{"k":1}] -> [{"b":2,"a":3},0,{"k":1}], +protoBox.__proto__: 1, protoArr: [{"__proto__":1}] -> [{}], np.k: 1 -> 2, -opt.drop\n',
+        '  2. [action] addProtoAndUpdateNullProto -> arr: [{"a":1,"b":2},0,{"k":1}] -> [{"a":3,"b":2},0,{"k":1}], np.k: 1 -> 2, -opt.drop, phase: 1 -> 2, protoArr: [{"__proto__":1}] -> [{}], +protoBox.__proto__: 1\n',
       ),
       edgeRes.stderr,
     );
     assert.ok(
       edgeRes.stderr.includes(
-        '  3. [action] mutateProtoAndAddMissing -> phase: 2 -> 3, arr: [{"b":2,"a":3},0,{"k":1}] -> [{"a":3}], protoBox.__proto__: 1 -> 2, +opt.added: 9\n',
+        '  3. [action] mutateProtoAndAddMissing -> arr: [{"a":3,"b":2},0,{"k":1}] -> [{"a":3}], +opt.added: 9, phase: 2 -> 3, protoBox.__proto__: 1 -> 2\n',
       ),
       edgeRes.stderr,
     );
@@ -2006,7 +2006,7 @@ test('check() and replay() reject undefined, non-function, and conflicting fault
   assert.match(conflictReplay.error, /conflicting swap overrides/);
 });
 
-test('check() tracks fault swap invocations, flags uncalled swaps on early exit, skips on hard fault failure, and deduplicates breaks', () => {
+test('check() tracks fault swap invocations, does not flag uncalled swaps when early-stopped by broken targets, skips on hard fault failure, and deduplicates breaks', () => {
   const prod = uses(counterProd);
   const mEarlyExit = model<{ readonly n: number; readonly stage: number }>({
     subjects: { counter: prod },
@@ -2037,11 +2037,12 @@ test('check() tracks fault swap invocations, flags uncalled swaps on early exit,
   });
 
   const earlyRes = check(mEarlyExit);
-  assert.equal(earlyRes.verdict, 'invalid_model');
-  assert.ok(
-    earlyRes.failures.some(
-      (f) => f.kind === 'fault' && f.message.includes('counter.add') && f.message.includes('never invoked during fault exploration'),
+  assert.equal(earlyRes.verdict, 'verified');
+  assert.equal(
+    (earlyRes.failures as readonly { kind: string; message: string }[]).some(
+      (f) => f.kind === 'fault' && f.message.includes('never invoked during fault exploration'),
     ),
+    false,
     JSON.stringify(earlyRes.failures),
   );
 
