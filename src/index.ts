@@ -1687,12 +1687,12 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
       scopes.pop();
     },
   };
-  const isClassFn = (fn: unknown): fn is Function => {
+  const isClassFn = (fn: unknown): boolean => {
     if (typeof fn !== 'function') return false;
     const desc = Object.getOwnPropertyDescriptor(fn, 'prototype');
     return desc !== undefined && desc.writable === false;
   };
-  const wrapperCache = new Map<string, { readonly targetFn: Function; readonly wrapper: SwapFn }>();
+  const wrapperCache = new Map<string, { readonly targetFn: Function; readonly wrapper: Function }>();
   const readProp = (prop: PropertyKey): unknown => {
     const value: unknown = Reflect.get(prodModule, prop, prodModule);
     if (typeof prop === 'string' && typeof value === 'function') {
@@ -1703,20 +1703,22 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
       if (cached !== undefined && cached.targetFn === value) {
         return cached.wrapper;
       }
-      const wrapper: SwapFn = function (this: unknown, ...args: readonly unknown[]): unknown {
-        const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
-        if (active?.called !== null && active?.called !== undefined) {
-          active.called.add(prop);
-        }
-        const swapped = active?.overrides?.get(prop);
-        const receiver = this === proxy ? prodModule : this;
-        const result = Reflect.apply((swapped !== undefined ? swapped : value) as Function, receiver, args);
-        if ((typeof result === 'object' || typeof result === 'function') && result !== null && typeof (result as { then?: unknown }).then === 'function') {
-          void Promise.resolve(result).catch(() => undefined);
-          throw new Error(`Subject "${prop}" returned a thenable/Promise during synchronous exploration; async behavior is not supported`);
-        }
-        return result;
-      };
+      const wrapper = new Proxy(value, {
+        apply(target, thisArg: unknown, args: readonly unknown[]): unknown {
+          const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
+          if (active?.called !== null && active?.called !== undefined) {
+            active.called.add(prop);
+          }
+          const swapped = active?.overrides?.get(prop);
+          const receiver = thisArg === proxy ? prodModule : thisArg;
+          const result = Reflect.apply(swapped ?? target, receiver, args);
+          if ((typeof result === 'object' || typeof result === 'function') && result !== null && typeof (result as { then?: unknown }).then === 'function') {
+            void Promise.resolve(result).catch(() => undefined);
+            throw new Error(`Subject "${prop}" returned a thenable/Promise during synchronous exploration; async behavior is not supported`);
+          }
+          return result;
+        },
+      });
       wrapperCache.set(prop, { targetFn: value, wrapper });
       return wrapper;
     }

@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 
 import { check, model, replay, uses } from '../dist/index.js';
+import * as callableProd from './fixtures/callable-prod.ts';
 
 const CLI = resolve(import.meta.dirname, '../dist/cli.js');
 function fakeModule<T extends Record<string, unknown>>(obj: T): T {
@@ -92,6 +93,44 @@ test('#95 null-prototype dictionaries keep null prototype in callbacks', () => {
   assert.equal(result.verdict, 'verified');
   assert.ok(seen.length > 0);
   assert.ok(seen.every((p) => p === null));
+});
+
+test('#105 uses() retains typed callable metadata and helper fields without changing call faults', () => {
+  const sub = uses(callableProd);
+  const m = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        when: (w: { n: number }) => w.n < 2,
+        next: (w: { n: number }) => ({
+          n: sub.advance(w.n) + sub.advance.delta - 1 + sub.advance.from(0) - 1,
+        }),
+      },
+    },
+    invariants: {
+      bounded: { claim: 'n bounded', holds: (w: { n: number }) => w.n <= 2 },
+    },
+    terminal: (w: { n: number }) => w.n >= 2,
+    faults: {
+      badAdvance: {
+        swap: {
+          'sub.advance': Object.assign((n: number) => n + 5, {
+            delta: 1,
+            from: (n: number) => n + 1,
+          }),
+        },
+        breaks: ['bounded'],
+      },
+    },
+  });
+
+  const result = check(m);
+  assert.equal(result.verdict, 'verified');
+  assert.equal(sub.advance, sub.advance);
+  assert.equal(sub.advance.delta, 1);
+  assert.equal(sub.advance.from(0), 1);
+  assert.equal(sub.advance(0), 1);
 });
 
 test('#94 uses() preserves class exports and explicit this', () => {
