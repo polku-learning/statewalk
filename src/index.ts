@@ -284,9 +284,14 @@ type StateEvaluation = {
   readonly isDeadlock: boolean;
   readonly stoppedEarly: boolean;
 };
+type FrozenKeyStaging = {
+  readonly objs: object[];
+  readonly keys: string[];
+};
 type EvalHooks = {
   readonly doubleCheck: boolean;
   readonly frozenKeys: WeakMap<object, string>;
+  readonly frozenKeyStaging: FrozenKeyStaging;
   readonly checkTerminalSoundness: boolean;
   readonly runGuard: <T>(fn: () => T, label: string, extraStep?: TraceStep) => T;
   readonly runBool: (fn: () => unknown, label: string, extraStep?: TraceStep) => boolean;
@@ -480,13 +485,31 @@ function formatErrorPath(label: string, path: readonly PathSegment[]): string {
   return out;
 }
 
+function createFrozenKeyStaging(): FrozenKeyStaging {
+  return { objs: [], keys: [] };
+}
+
+function clearFrozenKeyStaging(staging: FrozenKeyStaging): void {
+  staging.objs.length = 0;
+  staging.keys.length = 0;
+}
+
+function commitFrozenKeyStaging(frozenKeys: WeakMap<object, string>, staging: FrozenKeyStaging): void {
+  const { objs, keys } = staging;
+  for (let i = 0; i < objs.length; i += 1) {
+    frozenKeys.set(objs[i]!, keys[i]!);
+  }
+  objs.length = 0;
+  keys.length = 0;
+}
+
 function freezeAndKeyValue(
   value: unknown,
   path: PathSegment[],
   label: string,
   seen: Set<object>,
   frozenKeys: WeakMap<object, string>,
-  cacheFrozen = true,
+  staging?: FrozenKeyStaging,
 ): { readonly value: unknown; readonly key: string } {
   if (value === null) return { value: null, key: 'null' };
   if (typeof value === 'boolean') return { value, key: value ? 'true' : 'false' };
@@ -496,7 +519,7 @@ function freezeAndKeyValue(
     const normalized = Object.is(value, -0) ? 0 : value;
     return { value: normalized, key: String(normalized) };
   }
-  if (typeof value === 'object') {
+  if (typeof value === 'object' && Object.isFrozen(value)) {
     const cached = frozenKeys.get(value);
     if (cached !== undefined) return { value, key: cached };
   }
@@ -505,7 +528,10 @@ function freezeAndKeyValue(
     if (len === 0) {
       assertPlainArrayShape(value, 0, path, label);
       const frozen = Object.freeze([]);
-      if (cacheFrozen) frozenKeys.set(frozen, '[]');
+      if (staging !== undefined) {
+        staging.objs.push(frozen);
+        staging.keys.push('[]');
+      }
       return { value: frozen, key: '[]' };
     }
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
@@ -534,7 +560,7 @@ function freezeAndKeyValue(
         key += String(normalized);
       } else {
         path.push(i);
-        const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, cacheFrozen);
+        const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, staging);
         path.pop();
         out[i] = child.value;
         key += child.key;
@@ -543,7 +569,10 @@ function freezeAndKeyValue(
     seen.delete(value);
     const frozen = Object.freeze(out);
     const fullKey = `${key}]`;
-    if (cacheFrozen) frozenKeys.set(frozen, fullKey);
+    if (staging !== undefined) {
+      staging.objs.push(frozen);
+      staging.keys.push(fullKey);
+    }
     return { value: frozen, key: fullKey };
   }
   if (isPlainObject(value)) {
@@ -556,7 +585,10 @@ function freezeAndKeyValue(
     if (len === 0) {
       seen.delete(value);
       const frozen = Object.freeze(dst);
-      if (cacheFrozen) frozenKeys.set(frozen, '{}');
+      if (staging !== undefined) {
+        staging.objs.push(frozen);
+        staging.keys.push('{}');
+      }
       return { value: frozen, key: '{}' };
     }
     if (len > 1) keys.sort();
@@ -565,7 +597,7 @@ function freezeAndKeyValue(
       const k = keys[i]!;
       const propValue = readOwnEnumerableDataValue(value, k, path, label);
       path.push(k);
-      const child = freezeAndKeyValue(propValue, path, label, seen, frozenKeys, cacheFrozen);
+      const child = freezeAndKeyValue(propValue, path, label, seen, frozenKeys, staging);
       path.pop();
       if (k === '__proto__') {
         Object.defineProperty(dst, k, {
@@ -583,7 +615,10 @@ function freezeAndKeyValue(
     seen.delete(value);
     const frozen = Object.freeze(dst);
     const fullKey = `${key}}`;
-    if (cacheFrozen) frozenKeys.set(frozen, fullKey);
+    if (staging !== undefined) {
+      staging.objs.push(frozen);
+      staging.keys.push(fullKey);
+    }
     return { value: frozen, key: fullKey };
   }
   throw new Error(`Non-JSON value at ${formatErrorPath(label, path)}: ${Object.prototype.toString.call(value)}`);
@@ -593,8 +628,10 @@ function freezeAndKey<T>(
   value: T,
   label: string,
   frozenKeys: WeakMap<object, string>,
+  staging?: FrozenKeyStaging,
 ): { readonly value: T; readonly key: string } {
-  const res = freezeAndKeyValue(value, [], label, new Set<object>(), frozenKeys);
+  if (staging !== undefined) clearFrozenKeyStaging(staging);
+  const res = freezeAndKeyValue(value, [], label, new Set<object>(), frozenKeys, staging);
   return { value: res.value as T, key: res.key };
 }
 
@@ -612,7 +649,7 @@ function validateAndKeyValue(
     if (!Number.isFinite(value)) throw new Error(`Non-finite number at ${formatErrorPath(label, path)}: ${String(value)}`);
     return Object.is(value, -0) ? '0' : String(value);
   }
-  if (typeof value === 'object') {
+  if (typeof value === 'object' && Object.isFrozen(value)) {
     const cached = frozenKeys.get(value);
     if (cached !== undefined) return cached;
   }
@@ -680,7 +717,7 @@ function freezeAndDeduplicateParams(
   label: string,
   frozenKeys: WeakMap<object, string>,
 ): { readonly params: readonly unknown[]; readonly paramKeys: readonly string[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
-  const cachedKey = frozenKeys.get(rawParams);
+  const cachedKey = Object.isFrozen(rawParams) ? frozenKeys.get(rawParams) : undefined;
   const len = rawParams.length;
   if (cachedKey !== undefined) {
     if (len === 0) {
@@ -701,7 +738,7 @@ function freezeAndDeduplicateParams(
       } else if (typeof element === 'number') {
         elemKey = String(element);
       } else {
-        elemKey = frozenKeys.get(element as object) ?? canonicalKey(element, frozenKeys);
+        elemKey = (Object.isFrozen(element as object) ? frozenKeys.get(element as object) : undefined) ?? canonicalKey(element, frozenKeys);
       }
       if (!itemKeys.has(elemKey)) {
         itemKeys.add(elemKey);
@@ -746,7 +783,7 @@ function freezeAndDeduplicateParams(
       if (seen === undefined) seen = new Set<object>([rawParams]);
       if (path === undefined) path = [];
       path.push(i);
-      const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, false);
+      const child = freezeAndKeyValue(element, path, label, seen, frozenKeys);
       path.pop();
       elemValue = child.value;
       elemKey = child.key;
@@ -768,7 +805,7 @@ function canonicalKey(value: unknown, frozenKeys?: WeakMap<object, string>): str
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (typeof value === 'number') return Object.is(value, -0) ? '0' : JSON.stringify(value);
   if (typeof value === 'string') return JSON.stringify(value);
-  if (frozenKeys !== undefined && typeof value === 'object') {
+  if (frozenKeys !== undefined && typeof value === 'object' && Object.isFrozen(value)) {
     const cached = frozenKeys.get(value);
     if (cached !== undefined) return cached;
   }
@@ -1145,7 +1182,7 @@ function evaluateStateTransitions<W>(
       const stepInfo = makeStep(entry.kind, entry.name, hasParams, param);
       const nextLabel = `Action "${entry.name}" next()`;
       const n1 = hooks.runGuard(() => runInTransition(() => entry.spec.next(state, param)), nextLabel, stepInfo);
-      const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`, hooks.frozenKeys), nextLabel, stepInfo);
+      const { value: fn1, key: nextKey } = hooks.runGuard(() => freezeAndKey(n1, `${entry.name}.next`, hooks.frozenKeys, hooks.frozenKeyStaging), nextLabel, stepInfo);
       if (hooks.doubleCheck) {
         const n2 = hooks.runGuard(() => runInTransition(() => entry.spec.next(state, param)), nextLabel, stepInfo);
         const n2Key = hooks.runGuard(() => validateAndKey(n2, `${entry.name}.next`, hooks.frozenKeys), nextLabel, stepInfo);
@@ -1154,6 +1191,7 @@ function evaluateStateTransitions<W>(
 
       const isSelfLoop = nextKey === currKey;
       if (spec.bound !== undefined && !hooks.runBool(() => spec.bound!(fn1), 'bound()', stepInfo)) {
+        clearFrozenKeyStaging(hooks.frozenKeyStaging);
         if (!isSelfLoop) hasNonSelfOut = true;
         truncatedByBound = true;
         if (stats !== undefined) stats.sawBoundPruned = true;
@@ -1185,7 +1223,9 @@ function evaluateStateTransitions<W>(
           }
         }
       }
-      if (!onTransition({ entry, stepInfo, paramKey: hasParams ? paramKey! : '', nextState: fn1, nextKey, isSelfLoop })) {
+      const keepGoing = onTransition({ entry, stepInfo, paramKey: hasParams ? paramKey! : '', nextState: fn1, nextKey, isSelfLoop });
+      clearFrozenKeyStaging(hooks.frozenKeyStaging);
+      if (!keepGoing) {
         stoppedEarly = true;
         break outer;
       }
@@ -1240,6 +1280,7 @@ function explore<W>(
   const collectGoalDigest = mode.kind !== 'fault';
   const actions = listActions(spec, reverseActions);
   const frozenKeys = new WeakMap<object, string>();
+  const frozenKeyStaging = createFrozenKeyStaging();
   const invariantNames = Object.keys(spec.invariants);
   const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
   const violations = new Map<string, PropertyViolation<W>>();
@@ -1387,13 +1428,24 @@ function explore<W>(
   try {
     if (spec.init.length === 0) fail('soundness', 'Model init must contain at least one state');
 
+    const seenInitKeys = new Set<string>();
     for (let i = 0; i < spec.init.length; i += 1) {
       const frozenInit = (() => {
-        try { return freezeAndKey(spec.init[i]!, `init[${i}]`, frozenKeys); }
-        catch (err) { return fail('soundness', `Invalid init state: ${errorMessage(err)}`); }
+        try { return freezeAndKey(spec.init[i]!, `init[${i}]`, frozenKeys, frozenKeyStaging); }
+        catch (err) {
+          clearFrozenKeyStaging(frozenKeyStaging);
+          return fail('soundness', `Invalid init state: ${errorMessage(err)}`);
+        }
       })();
       if (spec.bound !== undefined && !checkBool(() => spec.bound!(frozenInit.value), 'bound()')) {
+        clearFrozenKeyStaging(frozenKeyStaging);
         fail('soundness', `init[${i}] violates bound()`);
+      }
+      if (!seenInitKeys.has(frozenInit.key)) {
+        seenInitKeys.add(frozenInit.key);
+        commitFrozenKeyStaging(frozenKeys, frozenKeyStaging);
+      } else {
+        clearFrozenKeyStaging(frozenKeyStaging);
       }
       if (initPaths !== undefined) {
         collectLeafPaths(frozenInit.value, [], initPaths);
@@ -1454,6 +1506,7 @@ function explore<W>(
     const evalHooks: EvalHooks = {
       doubleCheck,
       frozenKeys,
+      frozenKeyStaging,
       checkTerminalSoundness: faultName === undefined,
       runGuard: (fn, label, extraStep) => runGuard(fn, label, currentNodeId, extraStep),
       runBool: (fn, label, extraStep) => checkBool(fn, label, currentNodeId, extraStep),
@@ -1500,6 +1553,7 @@ function explore<W>(
         let targetId = lookupNodeId(t.nextKey);
         if (targetId === undefined) {
           targetId = addNode(t.nextState, t.nextKey, u.id, t.stepInfo);
+          commitFrozenKeyStaging(frozenKeys, frozenKeyStaging);
           if (remainingUniformPaths !== undefined && changedFields !== undefined && remainingUniformPaths.length > 0) {
             for (let i = remainingUniformPaths.length - 1; i >= 0; i -= 1) {
               const entry = remainingUniformPaths[i]!;
@@ -2278,6 +2332,7 @@ function checkReplayReachable<W>(
         }
         seen.add(t.nextKey);
         queue.push({ state: t.nextState, key: t.nextKey });
+        commitFrozenKeyStaging(hooks.frozenKeys, hooks.frozenKeyStaging);
       }
       return true;
     }, transitionScopes);
@@ -2336,21 +2391,25 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
 
   return withSubjectScopes(emptyScopes, () => {
     const frozenKeys = new WeakMap<object, string>();
+    const frozenKeyStaging = createFrozenKeyStaging();
     let current: W = trace.init;
     const states: W[] = [];
     const violated = new Set<string>();
     let currentStep: number | undefined = undefined;
 
     try {
-      const { value: initState, key: initKey } = freezeAndKey(trace.init, 'trace.init', frozenKeys);
+      const { value: initState, key: initKey } = freezeAndKey(trace.init, 'trace.init', frozenKeys, frozenKeyStaging);
       current = initState;
       let currentKey = initKey;
       if (!spec.init.some((candidate) => validateAndKey(candidate, 'init', frozenKeys) === initKey)) {
+        clearFrozenKeyStaging(frozenKeyStaging);
         return { status: 'error', finalState: current, states, violated: [], error: 'trace.init does not match any model init state', unknownReachables: [] };
       }
       if (spec.bound !== undefined && !expectDetBool(() => spec.bound!(initState), 'bound()')) {
+        clearFrozenKeyStaging(frozenKeyStaging);
         return { status: 'error', finalState: current, states, violated: [], error: 'trace.init violates bound()', unknownReachables: [] };
       }
+      commitFrozenKeyStaging(frozenKeys, frozenKeyStaging);
       states.push(current);
 
       const invariantNames = Object.keys(spec.invariants);
@@ -2367,6 +2426,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
       const replayHooks: EvalHooks = {
         doubleCheck: true,
         frozenKeys,
+        frozenKeyStaging,
         checkTerminalSoundness: trace.fault === undefined,
         runGuard: (fn) => fn(),
         runBool: (fn, label) => expectDetBool(fn, label),
@@ -2433,12 +2493,14 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: ${step.kind} "${step.action}" is not enabled`, failedStep: i, unknownReachables: [] };
         }
         const nextLabel = `Action "${step.action}" next()`;
-        const { value: next, key: nextKey } = freezeAndKey(runInReplayScope(() => actionSpec.next(current, param)), `trace.steps[${i}].next`, frozenKeys);
+        const { value: next, key: nextKey } = freezeAndKey(runInReplayScope(() => actionSpec.next(current, param)), `trace.steps[${i}].next`, frozenKeys, frozenKeyStaging);
         const next2Key = validateAndKey(runInReplayScope(() => actionSpec.next(current, param)), `trace.steps[${i}].next`, frozenKeys);
         if (nextKey !== next2Key) {
+          clearFrozenKeyStaging(frozenKeyStaging);
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `${nextLabel} is non-deterministic`, failedStep: i, unknownReachables: [] };
         }
         if (spec.bound !== undefined && !expectDetBool(() => spec.bound!(next), 'bound()')) {
+          clearFrozenKeyStaging(frozenKeyStaging);
           return { status: 'error', finalState: current, states, violated: Array.from(violated), error: `Step ${i}: next state violates bound()`, failedStep: i, unknownReachables: [] };
         }
         assertTerminalSoundness(spec, current, nextKey !== currentKey, replayHooks);
@@ -2450,6 +2512,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
             }
           }
         }
+        commitFrozenKeyStaging(frozenKeys, frozenKeyStaging);
         current = next;
         currentKey = nextKey;
         states.push(current);
@@ -2469,6 +2532,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           }
           seen.add(t.nextKey);
           queue.push({ state: t.nextState, key: t.nextKey });
+          commitFrozenKeyStaging(frozenKeys, frozenKeyStaging);
         }
         return true;
       }, replayScopes);
