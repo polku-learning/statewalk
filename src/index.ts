@@ -404,7 +404,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-const EMPTY_FROZEN_ARRAY: readonly never[] = Object.freeze([]);
+const EMPTY_INTERNAL_ARRAY: readonly never[] = Object.freeze([]);
 
 function assertPlainArrayShape(
   value: readonly unknown[],
@@ -492,7 +492,6 @@ function freezeAndKeyValue(
     return { value: normalized, key: String(normalized) };
   }
   if (typeof value === 'object') {
-    if (value === EMPTY_FROZEN_ARRAY) return { value: EMPTY_FROZEN_ARRAY, key: '[]' };
     const cached = frozenKeys.get(value);
     if (cached !== undefined) return { value, key: cached };
   }
@@ -500,7 +499,9 @@ function freezeAndKeyValue(
     const len = value.length;
     if (len === 0) {
       assertPlainArrayShape(value, 0, path, label);
-      return { value: EMPTY_FROZEN_ARRAY, key: '[]' };
+      const frozen = Object.freeze([]);
+      if (cacheFrozen) frozenKeys.set(frozen, '[]');
+      return { value: frozen, key: '[]' };
     }
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
     assertPlainArrayShape(value, len, path, label);
@@ -607,7 +608,6 @@ function validateAndKeyValue(
     return Object.is(value, -0) ? '0' : String(value);
   }
   if (typeof value === 'object') {
-    if (value === EMPTY_FROZEN_ARRAY) return '[]';
     const cached = frozenKeys.get(value);
     if (cached !== undefined) return cached;
   }
@@ -675,14 +675,11 @@ function freezeAndDeduplicateParams(
   label: string,
   frozenKeys: WeakMap<object, string>,
 ): { readonly params: readonly unknown[]; readonly paramKeys: readonly string[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
-  if (rawParams === EMPTY_FROZEN_ARRAY) {
-    return { params: EMPTY_FROZEN_ARRAY, paramKeys: EMPTY_FROZEN_ARRAY, key: '[]', itemKeys: new Set<string>() };
-  }
   const cachedKey = frozenKeys.get(rawParams);
   const len = rawParams.length;
   if (cachedKey !== undefined) {
     if (len === 0) {
-      return { params: EMPTY_FROZEN_ARRAY, paramKeys: EMPTY_FROZEN_ARRAY, key: '[]', itemKeys: new Set<string>() };
+      return { params: EMPTY_INTERNAL_ARRAY, paramKeys: EMPTY_INTERNAL_ARRAY, key: '[]', itemKeys: new Set<string>() };
     }
     const unique: unknown[] = [];
     const paramKeys: string[] = [];
@@ -698,8 +695,6 @@ function freezeAndDeduplicateParams(
         elemKey = JSON.stringify(element);
       } else if (typeof element === 'number') {
         elemKey = String(element);
-      } else if (element === EMPTY_FROZEN_ARRAY) {
-        elemKey = '[]';
       } else {
         elemKey = frozenKeys.get(element as object) ?? canonicalKey(element, frozenKeys);
       }
@@ -712,10 +707,10 @@ function freezeAndDeduplicateParams(
     return { params: unique, paramKeys, key: cachedKey, itemKeys };
   }
   if (len === 0) {
-    assertPlainArrayShape(rawParams, 0, EMPTY_FROZEN_ARRAY, label);
-    return { params: EMPTY_FROZEN_ARRAY, paramKeys: EMPTY_FROZEN_ARRAY, key: '[]', itemKeys: new Set<string>() };
+    assertPlainArrayShape(rawParams, 0, EMPTY_INTERNAL_ARRAY, label);
+    return { params: EMPTY_INTERNAL_ARRAY, paramKeys: EMPTY_INTERNAL_ARRAY, key: '[]', itemKeys: new Set<string>() };
   }
-  assertPlainArrayShape(rawParams, len, EMPTY_FROZEN_ARRAY, label);
+  assertPlainArrayShape(rawParams, len, EMPTY_INTERNAL_ARRAY, label);
   let seen: Set<object> | undefined = undefined;
   let path: PathSegment[] | undefined = undefined;
   const unique: unknown[] = [];
@@ -723,7 +718,7 @@ function freezeAndDeduplicateParams(
   const itemKeys = new Set<string>();
   let fullKey = '[';
   for (let i = 0; i < len; i += 1) {
-    const element = readPlainArrayElement(rawParams, i, EMPTY_FROZEN_ARRAY, label);
+    const element = readPlainArrayElement(rawParams, i, EMPTY_INTERNAL_ARRAY, label);
     let elemValue: unknown;
     let elemKey: string;
     if (element === null) {
@@ -737,7 +732,7 @@ function freezeAndDeduplicateParams(
       elemKey = JSON.stringify(element);
     } else if (typeof element === 'number') {
       if (!Number.isFinite(element)) {
-        throw new Error(`Non-finite number at ${formatErrorPath(label, EMPTY_FROZEN_ARRAY)}[${i}]: ${String(element)}`);
+        throw new Error(`Non-finite number at ${formatErrorPath(label, EMPTY_INTERNAL_ARRAY)}[${i}]: ${String(element)}`);
       }
       const normalized = Object.is(element, -0) ? 0 : element;
       elemValue = normalized;

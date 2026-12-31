@@ -1655,7 +1655,7 @@ test('Plain array validation uses single Reflect.ownKeys scan, skips redundant s
   let cachedChoicesOwnKeys = 0;
   let cachedChoicesDescriptors = 0;
   let cachedEmptyOwnKeys = 0;
-  let emptyArrayFreezes = 0;
+  let cachedEmptyFreezes = 0;
 
   Reflect.ownKeys = ((target: object): (string | symbol)[] => {
     if (Array.isArray(target)) {
@@ -1684,7 +1684,7 @@ test('Plain array validation uses single Reflect.ownKeys scan, skips redundant s
   }) as typeof Object.getOwnPropertyDescriptor;
 
   Object.freeze = (<T>(target: T): T => {
-    if (Array.isArray(target) && target.length === 0) emptyArrayFreezes += 1;
+    if (Array.isArray(target) && frozenEmptyRefs.has(target as readonly number[])) cachedEmptyFreezes += 1;
     return origFreeze(target);
   }) as typeof Object.freeze;
 
@@ -1706,7 +1706,7 @@ test('Plain array validation uses single Reflect.ownKeys scan, skips redundant s
   assert.equal(cachedChoicesOwnKeys, 0, 'cached frozen params array must skip Reflect.ownKeys');
   assert.equal(cachedChoicesDescriptors, 0, 'cached frozen params array must skip getOwnPropertyDescriptor');
   assert.equal(cachedEmptyOwnKeys, 0, 'reused empty frozen array must skip Reflect.ownKeys');
-  assert.equal(emptyArrayFreezes, 0, 'empty arrays must reuse EMPTY_FROZEN_ARRAY without calling Object.freeze');
+  assert.equal(cachedEmptyFreezes, 0, 'reused empty frozen array must skip Object.freeze');
 
   const sym = Symbol('frozenSym');
   const frozenExtra = [1, 2];
@@ -1778,5 +1778,96 @@ test('Plain array validation uses single Reflect.ownKeys scan, skips redundant s
   assert.equal(negZeroParamRes.verdict, 'verified', JSON.stringify(negZeroParamRes.failures, null, 2));
   assert.equal(sawNormalizedParam, true);
 });
+
+test('Distinct empty arrays preserve callback-visible reference inequality in check and replay', async () => {
+  const modUrl: string = 'data:text/javascript,export function advance(n,a,b){return a===b?n+1:n+10;}';
+  const subjectMod = (await import(modUrl)) as {
+    readonly advance: (n: number, a: readonly number[], b: readonly number[]) => number;
+  };
+  const subject = uses(subjectMod);
+
+  type IdentityWorld = {
+    readonly n: number;
+    readonly a: readonly number[];
+    readonly b: readonly number[];
+  };
+
+  const initModel = model<IdentityWorld>({
+    subjects: { subject },
+    init: [{ n: 0, a: [], b: [] }],
+    actions: {
+      step: {
+        when: (w) => w.n === 0,
+        next: (w) => ({
+          n: subject.advance(w.n, w.a, w.b),
+          a: [1],
+          b: [2],
+        }),
+      },
+    },
+    invariants: {
+      safe: {
+        claim: 'n <= 1',
+        holds: (w) => w.n <= 1,
+      },
+    },
+    terminal: (w) => w.n > 0,
+    faults: {
+      badAdvance: {
+        swap: { 'subject.advance': () => 3 },
+        breaks: ['safe'],
+      },
+    },
+  });
+
+  const initRes = check(initModel);
+  assert.equal(initRes.verdict, 'counterexample');
+  const initViolation = initRes.violations[0];
+  assert.ok(initViolation !== undefined);
+  const initReplay = replay(initModel, initViolation.trace);
+  assert.equal(initReplay.status, 'violated');
+  assert.equal(initReplay.finalState.n, 10);
+
+  const nextModel = model<IdentityWorld>({
+    subjects: { subject },
+    init: [{ n: 0, a: [0], b: [1] }],
+    actions: {
+      prepare: {
+        when: (w) => w.n === 0,
+        next: () => ({ n: 1, a: [], b: [] }),
+      },
+      compare: {
+        when: (w) => w.n === 1,
+        next: (w) => ({
+          n: subject.advance(w.n, w.a, w.b),
+          a: [2],
+          b: [3],
+        }),
+      },
+    },
+    invariants: {
+      safe: {
+        claim: 'n <= 2',
+        holds: (w) => w.n <= 2,
+      },
+    },
+    terminal: (w) => w.n > 1,
+    faults: {
+      badAdvance: {
+        swap: { 'subject.advance': () => 5 },
+        breaks: ['safe'],
+      },
+    },
+  });
+
+  const nextRes = check(nextModel);
+  assert.equal(nextRes.verdict, 'counterexample');
+  const nextViolation = nextRes.violations[0];
+  assert.ok(nextViolation !== undefined);
+  const nextReplay = replay(nextModel, nextViolation.trace);
+  assert.equal(nextReplay.status, 'violated');
+  assert.equal(nextReplay.finalState.n, 11);
+});
+
 
 
