@@ -1583,3 +1583,200 @@ test('Reversed-action pass detects order-dependent transition permutations, para
   );
 });
 
+test('Plain array validation uses single Reflect.ownKeys scan, skips redundant scans on empty and cached frozen params arrays, and rejects externally frozen invalid arrays', () => {
+  const prod = uses(counterProd);
+  const frozenChoicesRefs = new Set<readonly number[]>();
+  const frozenEmptyRefs = new Set<readonly number[]>();
+
+  type ArrayWorld = {
+    readonly n: number;
+    readonly items: readonly (number | string | boolean | null)[];
+    readonly choices: readonly number[];
+    readonly empty: readonly number[];
+  };
+
+  const initStates: readonly ArrayWorld[] = [
+    { n: 0, items: [0, 'init', true, null], choices: [1, 2, 1], empty: [] },
+  ];
+
+  const m = model({
+    subjects: { counter: prod },
+    init: initStates,
+    actions: {
+      fromCached: {
+        params: (w: ArrayWorld) => {
+          frozenChoicesRefs.add(w.choices);
+          frozenEmptyRefs.add(w.empty);
+          return w.choices;
+        },
+        when: (w, d) => w.n + d <= 2,
+        next: (w, d) => {
+          const nextN = prod.inc(w.n) + d - 1;
+          return {
+            n: nextN,
+            items: [nextN, 'step', false, null, -0],
+            choices: nextN === 2 ? [1, 2] : w.choices,
+            empty: nextN === 1 ? [1] : w.empty,
+          };
+        },
+      },
+      fromFresh: {
+        params: () => [1, 2] as const,
+        when: (w, d) => w.n + d <= 2,
+        next: (w, d) => ({
+          n: prod.inc(w.n) + d - 1,
+          items: [d, 'fresh', true, null],
+          choices: w.choices,
+          empty: [],
+        }),
+      },
+    },
+    invariants: {
+      bounded: {
+        claim: 'n <= 2 and no -0 in items',
+        holds: (w) => w.n <= 2 && w.items.every((item) => !Object.is(item, -0)),
+      },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {
+      overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] },
+    },
+  });
+
+  const origReflectOwnKeys = Reflect.ownKeys;
+  const origOwnNames = Object.getOwnPropertyNames;
+  const origOwnSymbols = Object.getOwnPropertySymbols;
+  const origGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+  const origFreeze = Object.freeze;
+
+  let arrayReflectOwnKeys = 0;
+  let arrayOwnNames = 0;
+  let arrayOwnSymbols = 0;
+  let cachedChoicesOwnKeys = 0;
+  let cachedChoicesDescriptors = 0;
+  let cachedEmptyOwnKeys = 0;
+  let emptyArrayFreezes = 0;
+
+  Reflect.ownKeys = ((target: object): (string | symbol)[] => {
+    if (Array.isArray(target)) {
+      arrayReflectOwnKeys += 1;
+      if (frozenChoicesRefs.has(target as readonly number[])) cachedChoicesOwnKeys += 1;
+      if (frozenEmptyRefs.has(target as readonly number[])) cachedEmptyOwnKeys += 1;
+    }
+    return origReflectOwnKeys(target);
+  }) as typeof Reflect.ownKeys;
+
+  Object.getOwnPropertyNames = ((target: object): string[] => {
+    if (Array.isArray(target)) arrayOwnNames += 1;
+    return origOwnNames(target);
+  }) as typeof Object.getOwnPropertyNames;
+
+  Object.getOwnPropertySymbols = ((target: object): symbol[] => {
+    if (Array.isArray(target)) arrayOwnSymbols += 1;
+    return origOwnSymbols(target);
+  }) as typeof Object.getOwnPropertySymbols;
+
+  Object.getOwnPropertyDescriptor = ((target: object, prop: PropertyKey): PropertyDescriptor | undefined => {
+    if (Array.isArray(target) && frozenChoicesRefs.has(target as readonly number[])) {
+      cachedChoicesDescriptors += 1;
+    }
+    return origGetOwnPropDesc(target, prop);
+  }) as typeof Object.getOwnPropertyDescriptor;
+
+  Object.freeze = (<T>(target: T): T => {
+    if (Array.isArray(target) && target.length === 0) emptyArrayFreezes += 1;
+    return origFreeze(target);
+  }) as typeof Object.freeze;
+
+  let res: ReturnType<typeof check<ArrayWorld>>;
+  try {
+    res = check(m);
+  } finally {
+    Reflect.ownKeys = origReflectOwnKeys;
+    Object.getOwnPropertyNames = origOwnNames;
+    Object.getOwnPropertySymbols = origOwnSymbols;
+    Object.getOwnPropertyDescriptor = origGetOwnPropDesc;
+    Object.freeze = origFreeze;
+  }
+
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.ok(arrayReflectOwnKeys > 0, 'expected Reflect.ownKeys to validate uncached arrays');
+  assert.equal(arrayOwnNames, 0, 'valid arrays must not invoke Object.getOwnPropertyNames');
+  assert.equal(arrayOwnSymbols, 0, 'valid arrays must not invoke Object.getOwnPropertySymbols');
+  assert.equal(cachedChoicesOwnKeys, 0, 'cached frozen params array must skip Reflect.ownKeys');
+  assert.equal(cachedChoicesDescriptors, 0, 'cached frozen params array must skip getOwnPropertyDescriptor');
+  assert.equal(cachedEmptyOwnKeys, 0, 'reused empty frozen array must skip Reflect.ownKeys');
+  assert.equal(emptyArrayFreezes, 0, 'empty arrays must reuse EMPTY_FROZEN_ARRAY without calling Object.freeze');
+
+  const sym = Symbol('frozenSym');
+  const frozenExtra = [1, 2];
+  (frozenExtra as unknown as Record<string, unknown>)['extra'] = 'bad';
+  Object.freeze(frozenExtra);
+
+  const frozenSym = [1, 2];
+  (frozenSym as unknown as Record<symbol, unknown>)[sym] = 'bad';
+  Object.freeze(frozenSym);
+
+  const frozenSparse = new Array<number>(2);
+  frozenSparse[0] = 1;
+  Object.freeze(frozenSparse);
+
+  const frozenGetter = [1, 2];
+  Object.defineProperty(frozenGetter, '0', { enumerable: true, get: () => 1 });
+  Object.freeze(frozenGetter);
+
+  const frozenNaN = Object.freeze([1, Number.NaN]);
+
+  const badFrozenParams: readonly (readonly unknown[])[] = [
+    frozenExtra,
+    frozenSym,
+    frozenSparse,
+    frozenGetter,
+    frozenNaN,
+  ];
+
+  for (const badParams of badFrozenParams) {
+    const badModel = model<{ readonly n: number }>({
+      subjects: { counter: prod },
+      init: [{ n: 0 }],
+      actions: {
+        step: {
+          params: () => badParams,
+          when: (w) => w.n === 0,
+          next: (w, p) => ({ n: prod.inc(w.n) + (p as number) - 1 }),
+        },
+      },
+      invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+      terminal: (w) => w.n > 0,
+      faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+    });
+    const badRes = check(badModel);
+    assert.equal(badRes.verdict, 'invalid_model');
+    assert.ok(badRes.failures.some((f) => f.kind === 'soundness'));
+  }
+
+  const frozenNegZeroParams = Object.freeze([-0, 1]);
+  let sawNormalizedParam = false;
+  const negZeroParamModel = model<{ readonly n: number }>({
+    subjects: { counter: prod },
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        params: () => frozenNegZeroParams,
+        when: (w) => w.n === 0,
+        next: (w, p) => {
+          if (p === 0 && !Object.is(p, -0)) sawNormalizedParam = true;
+          return { n: prod.inc(w.n) + p };
+        },
+      },
+    },
+    invariants: { bounded: { claim: 'n <= 2', holds: (w) => w.n <= 2 } },
+    terminal: (w) => w.n > 0,
+    faults: { overflow: { swap: { 'counter.inc': (n: number) => n + 5 }, breaks: ['bounded'] } },
+  });
+  const negZeroParamRes = check(negZeroParamModel);
+  assert.equal(negZeroParamRes.verdict, 'verified', JSON.stringify(negZeroParamRes.failures, null, 2));
+  assert.equal(sawNormalizedParam, true);
+});
+
+
