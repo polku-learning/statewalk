@@ -139,7 +139,7 @@ statewalk check [files...] [--write]
 
 ## Scope & Limitations
 
-`statewalk` explores only the finite, reachable states within your model's `init`, `params`, `bound`, and `maxStates` limits. Passing `check(m)` means no counterexample exists within those bounds under the modeled environment actions—not an unbounded formal proof over arbitrary inputs, real I/O, or unmodeled concurrency. Direct library calls to `check()` and `replay()` perform zero `globalThis` patching and therefore do not intercept discarded or slow-ticking wall-clock calls unless clocks are injected through `uses()` or models are checked via `statewalk check`.
+`statewalk` explores only the finite, reachable states within your model's `init`, `params`, `bound`, and `maxStates` limits. Passing `check(m)` means no counterexample exists within those bounds under the modeled environment actions—not an unbounded formal proof over arbitrary inputs, real I/O, or unmodeled concurrency. Each uncached state or parameter object/array is cloned into a distinct frozen JSON value (while carried-over already-frozen state subtrees retain their cached reference), and state deduplication and equality are purely structural over canonical JSON keys. Direct library calls to `check()` and `replay()` perform zero `globalThis` patching and therefore do not intercept discarded or slow-ticking wall-clock calls unless clocks are injected through `uses()` or models are checked via `statewalk check`.
 
 ## License
 

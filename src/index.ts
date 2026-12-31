@@ -409,35 +409,43 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function forEachPlainArrayElement(
+const EMPTY_INTERNAL_ARRAY: readonly never[] = Object.freeze([]);
+
+function assertPlainArrayShape(
   value: readonly unknown[],
-  path: PathSegment[],
+  len: number,
+  path: readonly PathSegment[],
   label: string,
-  visit: (element: unknown, index: number) => void,
 ): void {
   if (Object.getPrototypeOf(value) !== Array.prototype) {
     throw new Error(`Array subclass not allowed at ${formatErrorPath(label, path)}`);
   }
-  if (Object.getOwnPropertySymbols(value).length > 0) {
-    throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
-  }
-  const len = value.length;
-  for (let i = 0; i < len; i += 1) {
-    const desc = Object.getOwnPropertyDescriptor(value, i);
-    if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
-    if (desc.get !== undefined || desc.set !== undefined) {
-      throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
+  const keyCount = Reflect.ownKeys(value).length;
+  if (keyCount !== len + 1) {
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
     }
-    if (!desc.enumerable) {
-      throw new Error(`Non-enumerable property not allowed at ${formatErrorPath(label, path)}[${i}]`);
+    if (keyCount > len + 1) {
+      throw new Error(`Extra array property not allowed at ${formatErrorPath(label, path)}`);
     }
-    path.push(i);
-    visit(desc.value, i);
-    path.pop();
   }
-  if (Object.getOwnPropertyNames(value).length !== len + 1) {
-    throw new Error(`Extra array property not allowed at ${formatErrorPath(label, path)}`);
+}
+
+function readPlainArrayElement(
+  value: readonly unknown[],
+  index: number,
+  path: readonly PathSegment[],
+  label: string,
+): unknown {
+  const desc = Object.getOwnPropertyDescriptor(value, index);
+  if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${index}]`);
+  if (desc.get !== undefined || desc.set !== undefined) {
+    throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${index}]`);
   }
+  if (!desc.enumerable) {
+    throw new Error(`Non-enumerable property not allowed at ${formatErrorPath(label, path)}[${index}]`);
+  }
+  return desc.value;
 }
 
 function readOwnEnumerableDataValue(
@@ -493,16 +501,45 @@ function freezeAndKeyValue(
     if (cached !== undefined) return { value, key: cached };
   }
   if (Array.isArray(value)) {
+    const len = value.length;
+    if (len === 0) {
+      assertPlainArrayShape(value, 0, path, label);
+      const frozen = Object.freeze([]);
+      if (cacheFrozen) frozenKeys.set(frozen, '[]');
+      return { value: frozen, key: '[]' };
+    }
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
+    assertPlainArrayShape(value, len, path, label);
     seen.add(value);
-    const out: unknown[] = new Array(value.length);
+    const out: unknown[] = new Array(len);
     let key = '[';
-    forEachPlainArrayElement(value, path, label, (element, i) => {
-      const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, cacheFrozen);
-      out[i] = child.value;
+    for (let i = 0; i < len; i += 1) {
+      const element = readPlainArrayElement(value, i, path, label);
       if (i > 0) key += ',';
-      key += child.key;
-    });
+      if (element === null) {
+        out[i] = null;
+        key += 'null';
+      } else if (typeof element === 'boolean') {
+        out[i] = element;
+        key += element ? 'true' : 'false';
+      } else if (typeof element === 'string') {
+        out[i] = element;
+        key += JSON.stringify(element);
+      } else if (typeof element === 'number') {
+        if (!Number.isFinite(element)) {
+          throw new Error(`Non-finite number at ${formatErrorPath(label, path)}[${i}]: ${String(element)}`);
+        }
+        const normalized = Object.is(element, -0) ? 0 : element;
+        out[i] = normalized;
+        key += String(normalized);
+      } else {
+        path.push(i);
+        const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, cacheFrozen);
+        path.pop();
+        out[i] = child.value;
+        key += child.key;
+      }
+    }
     seen.delete(value);
     const frozen = Object.freeze(out);
     const fullKey = `${key}]`;
@@ -580,14 +617,35 @@ function validateAndKeyValue(
     if (cached !== undefined) return cached;
   }
   if (Array.isArray(value)) {
+    const len = value.length;
+    if (len === 0) {
+      assertPlainArrayShape(value, 0, path, label);
+      return '[]';
+    }
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
+    assertPlainArrayShape(value, len, path, label);
     seen.add(value);
     let key = '[';
-    forEachPlainArrayElement(value, path, label, (element, i) => {
-      const childKey = validateAndKeyValue(element, path, label, seen, frozenKeys);
+    for (let i = 0; i < len; i += 1) {
+      const element = readPlainArrayElement(value, i, path, label);
       if (i > 0) key += ',';
-      key += childKey;
-    });
+      if (element === null) {
+        key += 'null';
+      } else if (typeof element === 'boolean') {
+        key += element ? 'true' : 'false';
+      } else if (typeof element === 'string') {
+        key += JSON.stringify(element);
+      } else if (typeof element === 'number') {
+        if (!Number.isFinite(element)) {
+          throw new Error(`Non-finite number at ${formatErrorPath(label, path)}[${i}]: ${String(element)}`);
+        }
+        key += Object.is(element, -0) ? '0' : String(element);
+      } else {
+        path.push(i);
+        key += validateAndKeyValue(element, path, label, seen, frozenKeys);
+        path.pop();
+      }
+    }
     seen.delete(value);
     return `${key}]`;
   }
@@ -622,23 +680,86 @@ function freezeAndDeduplicateParams(
   label: string,
   frozenKeys: WeakMap<object, string>,
 ): { readonly params: readonly unknown[]; readonly paramKeys: readonly string[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
-  const seen = new Set<object>([rawParams]);
-  const path: PathSegment[] = [];
+  const cachedKey = frozenKeys.get(rawParams);
+  const len = rawParams.length;
+  if (cachedKey !== undefined) {
+    if (len === 0) {
+      return { params: EMPTY_INTERNAL_ARRAY, paramKeys: EMPTY_INTERNAL_ARRAY, key: '[]', itemKeys: new Set<string>() };
+    }
+    const unique: unknown[] = [];
+    const paramKeys: string[] = [];
+    const itemKeys = new Set<string>();
+    for (let i = 0; i < len; i += 1) {
+      const element = rawParams[i];
+      let elemKey: string;
+      if (element === null) {
+        elemKey = 'null';
+      } else if (typeof element === 'boolean') {
+        elemKey = element ? 'true' : 'false';
+      } else if (typeof element === 'string') {
+        elemKey = JSON.stringify(element);
+      } else if (typeof element === 'number') {
+        elemKey = String(element);
+      } else {
+        elemKey = frozenKeys.get(element as object) ?? canonicalKey(element, frozenKeys);
+      }
+      if (!itemKeys.has(elemKey)) {
+        itemKeys.add(elemKey);
+        unique.push(element);
+        paramKeys.push(elemKey);
+      }
+    }
+    return { params: unique, paramKeys, key: cachedKey, itemKeys };
+  }
+  if (len === 0) {
+    assertPlainArrayShape(rawParams, 0, EMPTY_INTERNAL_ARRAY, label);
+    return { params: EMPTY_INTERNAL_ARRAY, paramKeys: EMPTY_INTERNAL_ARRAY, key: '[]', itemKeys: new Set<string>() };
+  }
+  assertPlainArrayShape(rawParams, len, EMPTY_INTERNAL_ARRAY, label);
+  let seen: Set<object> | undefined = undefined;
+  let path: PathSegment[] | undefined = undefined;
   const unique: unknown[] = [];
   const paramKeys: string[] = [];
   const itemKeys = new Set<string>();
   let fullKey = '[';
-  forEachPlainArrayElement(rawParams, path, label, (element, i) => {
-    const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, false);
-    if (i > 0) fullKey += ',';
-    fullKey += child.key;
-    if (!itemKeys.has(child.key)) {
-      itemKeys.add(child.key);
-      unique.push(child.value);
-      paramKeys.push(child.key);
+  for (let i = 0; i < len; i += 1) {
+    const element = readPlainArrayElement(rawParams, i, EMPTY_INTERNAL_ARRAY, label);
+    let elemValue: unknown;
+    let elemKey: string;
+    if (element === null) {
+      elemValue = null;
+      elemKey = 'null';
+    } else if (typeof element === 'boolean') {
+      elemValue = element;
+      elemKey = element ? 'true' : 'false';
+    } else if (typeof element === 'string') {
+      elemValue = element;
+      elemKey = JSON.stringify(element);
+    } else if (typeof element === 'number') {
+      if (!Number.isFinite(element)) {
+        throw new Error(`Non-finite number at ${formatErrorPath(label, EMPTY_INTERNAL_ARRAY)}[${i}]: ${String(element)}`);
+      }
+      const normalized = Object.is(element, -0) ? 0 : element;
+      elemValue = normalized;
+      elemKey = String(normalized);
+    } else {
+      if (seen === undefined) seen = new Set<object>([rawParams]);
+      if (path === undefined) path = [];
+      path.push(i);
+      const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, false);
+      path.pop();
+      elemValue = child.value;
+      elemKey = child.key;
     }
-  });
-  seen.delete(rawParams);
+    if (i > 0) fullKey += ',';
+    fullKey += elemKey;
+    if (!itemKeys.has(elemKey)) {
+      itemKeys.add(elemKey);
+      unique.push(elemValue);
+      paramKeys.push(elemKey);
+    }
+  }
+  if (seen !== undefined) seen.delete(rawParams);
   return { params: unique, paramKeys, key: `${fullKey}]`, itemKeys };
 }
 
