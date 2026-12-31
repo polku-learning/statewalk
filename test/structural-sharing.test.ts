@@ -533,3 +533,176 @@ test('Differential and metamorphic checks match uncached reference oracle across
     }
   }
 });
+
+test('Discarded visited, self-loop, and bound-pruned transitions do not insert transient objects into frozenKeys while accepted transitions preserve === identity', () => {
+  type DeferredState = {
+    readonly x: number;
+    readonly box: { readonly v: number };
+    readonly shared: { readonly tag: string };
+  };
+
+  const sub = uses(oracleSub);
+  const visitedNextBoxes = new Set<object>();
+  const selfLoopNextBoxes = new Set<object>();
+  const boundPrunedBoxes = new Set<object>();
+  let capturedVisitedBox: { readonly v: number } | undefined = undefined;
+  let reusedCapturedVisitedBox = false;
+  let observedAcceptedSharedMatches = 0;
+  let observedAcceptedTransitions = 0;
+
+  const deferredModel = model<DeferredState>({
+    subjects: { sub },
+    init: [{ x: 0, box: { v: 0 }, shared: { tag: 'keep' } }],
+    bound: (w) => {
+      if (w.x > 3) {
+        boundPrunedBoxes.add(w.box);
+        return false;
+      }
+      return true;
+    },
+    actions: {
+      stepOne: {
+        when: (w) => w.x === 0,
+        next: (w) => ({ x: sub.inc(w.x), box: { v: 1 }, shared: w.shared }),
+      },
+      revisitZero: {
+        when: (w) => w.x === 1,
+        next: (w) => ({ x: 0, box: { v: 0 }, shared: w.shared }),
+      },
+      stayOne: {
+        when: (w) => w.x >= 1,
+        next: (w) => ({ x: 1, box: { v: 1 }, shared: w.shared }),
+      },
+      overflowBound: {
+        when: (w) => w.x >= 1,
+        next: (w) =>
+          w.x === 2
+            ? { x: 4, box: { v: 4 }, shared: w.shared }
+            : { x: 0, box: { v: 0 }, shared: w.shared },
+      },
+      stepTwo: {
+        when: (w) => w.x === 1,
+        next: (w) => ({
+          x: sub.inc(w.x),
+          box: capturedVisitedBox !== undefined ? capturedVisitedBox : { v: 0 },
+          shared: w.shared,
+        }),
+      },
+      flipShared: {
+        when: (w) => w.x === 2,
+        next: (w) => ({
+          x: 0,
+          box: { v: 0 },
+          shared: w.shared.tag === 'keep' ? { tag: 'alt' } : { tag: 'keep' },
+        }),
+      },
+    },
+    invariants: {
+      inRange: {
+        claim: 'x in 0..2',
+        holds: (w) => w.x >= 0 && w.x <= 2,
+      },
+    },
+    steps: {
+      trackSharing: {
+        claim: 'step keeps x in 0..2',
+        holds: (prev, step, next) => {
+          if (step.action === 'revisitZero') {
+            visitedNextBoxes.add(next.box);
+            if (capturedVisitedBox === undefined) {
+              capturedVisitedBox = next.box;
+            }
+          }
+          if (step.action === 'stayOne' && prev.x === 1) {
+            selfLoopNextBoxes.add(next.box);
+          }
+          if (step.action === 'stepOne' || step.action === 'stepTwo') {
+            observedAcceptedTransitions += 1;
+            if (next.shared === prev.shared) {
+              observedAcceptedSharedMatches += 1;
+            }
+          }
+          if (step.action === 'stepTwo' && capturedVisitedBox !== undefined && next.box === capturedVisitedBox) {
+            reusedCapturedVisitedBox = true;
+          }
+          return next.x >= 0 && next.x <= 2;
+        },
+      },
+    },
+    faults: {
+      overshoot: {
+        swap: { 'sub.inc': (n: number) => n + 3 },
+        breaks: ['inRange', 'trackSharing'],
+      },
+    },
+  });
+
+  const cachedObjects = new Set<object>();
+  let unfrozenGetCalls = 0;
+  const origGet = WeakMap.prototype.get;
+  const origSet = WeakMap.prototype.set;
+
+  WeakMap.prototype.get = function get(this: WeakMap<object, unknown>, key: object): unknown {
+    if (key !== sub && !Object.isFrozen(key)) {
+      unfrozenGetCalls += 1;
+    }
+    return origGet.call(this, key);
+  };
+  WeakMap.prototype.set = function set(this: WeakMap<object, unknown>, key: object, value: unknown): WeakMap<object, unknown> {
+    cachedObjects.add(key);
+    return origSet.call(this, key, value);
+  };
+
+  let res: ReturnType<typeof check<DeferredState>>;
+  try {
+    res = check(deferredModel);
+  } finally {
+    WeakMap.prototype.get = origGet;
+    WeakMap.prototype.set = origSet;
+  }
+
+  assert.equal(res.verdict, 'verified_within_bound', JSON.stringify(res.failures, null, 2));
+  assert.ok(visitedNextBoxes.size > 0);
+  assert.ok(selfLoopNextBoxes.size > 0);
+  assert.ok(boundPrunedBoxes.size > 0);
+  assert.equal(unfrozenGetCalls, 0);
+  for (const box of visitedNextBoxes) {
+    assert.equal(cachedObjects.has(box), false);
+  }
+  for (const box of selfLoopNextBoxes) {
+    assert.equal(cachedObjects.has(box), false);
+  }
+  for (const box of boundPrunedBoxes) {
+    assert.equal(cachedObjects.has(box), false);
+  }
+  assert.equal(reusedCapturedVisitedBox, false);
+  assert.ok(observedAcceptedTransitions >= 2);
+  assert.equal(observedAcceptedSharedMatches, observedAcceptedTransitions);
+
+  let replayUnfrozenGetCalls = 0;
+  WeakMap.prototype.get = function get(this: WeakMap<object, unknown>, key: object): unknown {
+    if (key !== sub && !Object.isFrozen(key)) {
+      replayUnfrozenGetCalls += 1;
+    }
+    return origGet.call(this, key);
+  };
+  let rep: ReturnType<typeof replay<DeferredState>>;
+  try {
+    rep = replay(deferredModel, {
+      init: { x: 0, box: { v: 0 }, shared: { tag: 'keep' } },
+      steps: [
+        { kind: 'action', action: 'stepOne' },
+        { kind: 'action', action: 'stepTwo' },
+      ],
+    });
+  } finally {
+    WeakMap.prototype.get = origGet;
+  }
+
+  assert.equal(rep.status, 'ok');
+  assert.equal(replayUnfrozenGetCalls, 0);
+  assert.equal(rep.states.length, 3);
+  assert.equal(rep.states[1]!.shared, rep.states[0]!.shared);
+  assert.equal(rep.states[2]!.shared, rep.states[0]!.shared);
+});
+
