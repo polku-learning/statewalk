@@ -24,6 +24,7 @@ function measureLiveHeap(config: {
   readonly withParams: boolean;
   readonly dupEdges: number;
   readonly payloadSize: number;
+  readonly lateBreak?: boolean;
 }): MemSample {
   const tmpDir = mkdtempSync(join(tmpdir(), 'statewalk-mem-test-'));
   try {
@@ -81,7 +82,7 @@ function measureLiveHeap(config: {
       '    inRange: {',
       '      claim: "id in [0, N)",',
       '      holds: (w) => {',
-      '        if (w.id === N - 1) {',
+      '        if (w.id === N - 1 || w.id >= N) {',
       '          globalThis.gc();',
       '          globalThis.gc();',
       '          const live = process.memoryUsage().heapUsed;',
@@ -93,7 +94,14 @@ function measureLiveHeap(config: {
       '  },',
       '  ...(cfg.withReachable ? { reachable: { backToZero: { claim: "can reach 0", goal: (w) => w.id === 0 } } } : {}),',
       '  faults: {',
-      '    outOfRange: { swap: { "sub.step": () => N + 5 }, breaks: ["inRange"] },',
+      '    outOfRange: {',
+      '      swap: {',
+      '        "sub.step": cfg.lateBreak',
+      '          ? (id, delta, n) => (id === n - 2 ? n + 5 : (id + delta) % n)',
+      '          : () => N + 5,',
+      '      },',
+      '      breaks: ["inRange"],',
+      '    },',
       '    ...(cfg.withReachable ? { stuck: { swap: { "sub.step": (id) => (id === 0 ? 1 : id) }, breaks: ["backToZero"] } } : {}),',
       '  },',
       '});',
@@ -145,6 +153,39 @@ test('Live heap per state stays bounded and flat under 24 duplicate multi-edges 
   assert.ok(
     dupEdgeOverhead < 40,
     `Expected flat retained memory under 24 duplicate multi-edges (<40 B/state delta), got ${dupEdgeOverhead} B/state (fanout2=${reachFanout2.liveBytesPerState}, fanout26=${reachFanout26.liveBytesPerState})`,
+  );
+});
+
+test('Late-breaking non-reachable fault on reachable model with 1.8 KB payloads does not retain dequeued states', () => {
+  const N = 10_000;
+  const early = measureLiveHeap({
+    states: N,
+    withReachable: true,
+    withParams: false,
+    dupEdges: 0,
+    payloadSize: 1800,
+    lateBreak: false,
+  });
+  const late = measureLiveHeap({
+    states: N,
+    withReachable: true,
+    withParams: false,
+    dupEdges: 0,
+    payloadSize: 1800,
+    lateBreak: true,
+  });
+  assert.equal(early.verdict, 'verified');
+  assert.equal(late.verdict, 'verified');
+  assert.equal(early.states, N);
+  assert.equal(late.states, N);
+  const lateOverhead = late.liveBytesPerState - early.liveBytesPerState;
+  assert.ok(
+    lateOverhead < 250,
+    `Expected late-breaking non-reachable fault to avoid retaining state payloads (<250 B/state delta vs early), got ${lateOverhead} B/state (early=${early.liveBytesPerState}, late=${late.liveBytesPerState})`,
+  );
+  assert.ok(
+    late.liveDeltaBytes < 32 * 1024 * 1024,
+    `Expected live heap delta well below Workers memory limit (<32 MB for ${N} states), got ${(late.liveDeltaBytes / (1024 * 1024)).toFixed(2)} MB`,
   );
 });
 
@@ -497,7 +538,7 @@ test('Reversed pass single-evaluates all callbacks while base and fault passes k
   );
 });
 
-test('Weak non-reachable fault on reachable model runs single BFS without restarting explore()', () => {
+test('Weak non-reachable fault on reachable model falls back to eager reachability pass with exact diagnostics', () => {
   const sub = uses(oracleSub);
   let inFault = false;
   let faultNextCalls = 0;
@@ -549,6 +590,121 @@ test('Weak non-reachable fault on reachable model runs single BFS without restar
     ),
     JSON.stringify(res.failures, null, 2),
   );
-  assert.ok(res.faults['weakTarget']?.violations['canReset'] !== undefined);
-  assert.equal(faultNextCalls, 6);
+  const canResetViol = res.faults['weakTarget']?.violations['canReset'];
+  assert.ok(canResetViol !== undefined);
+  assert.equal(faultNextCalls, 12);
+  const replayed = replay(m, canResetViol.trace);
+  assert.equal(replayed.status, 'violated');
+  assert.ok(replayed.violated.includes('canReset'));
+});
+
+test('Reachability fallback rejects cross-pass non-deterministic fault or invariant disagreement instead of accepting second-pass violations', () => {
+  const sub1 = uses(oracleSub);
+  let swapCalls = 0;
+  const statefulSwapModel = model({
+    subjects: { sub: sub1 },
+    init: [{ n: 0 }],
+    actions: {
+      advance: {
+        when: (w) => w.n < 4,
+        next: (w) => ({ n: sub1.inc(w.n) }),
+      },
+      reset: {
+        when: (w) => w.n === 4,
+        next: () => ({ n: 0 }),
+      },
+    },
+    invariants: {
+      safe: { claim: 'n <= 4', holds: (w) => w.n <= 4 },
+    },
+    reachable: {
+      canReset: { claim: 'can always reach 0', goal: (w) => w.n === 0 },
+    },
+    faults: {
+      stalled: {
+        swap: { 'sub.inc': (n: number) => (n < 2 ? n + 1 : n) },
+        breaks: ['canReset'],
+      },
+      weakTarget: {
+        swap: {
+          'sub.inc': (n: number) => {
+            swapCalls += 1;
+            return swapCalls > 6 ? 99 : n < 2 ? n + 1 : n;
+          },
+        },
+        breaks: ['safe'],
+      },
+    },
+  });
+
+  const swapRes = check(statefulSwapModel);
+  assert.equal(swapRes.verdict, 'invalid_model');
+  assert.ok(
+    swapRes.failures.some((f) => f.kind === 'determinism' && f.message.includes('Fault "weakTarget"')),
+    JSON.stringify(swapRes.failures, null, 2),
+  );
+  assert.equal(swapRes.faults['weakTarget']?.broken.includes('safe'), false);
+  assert.equal(swapRes.faults['weakTarget']?.violations['safe'], undefined);
+
+  const sub2 = uses(oracleSub);
+  let inWeakFault = false;
+  let weakInvCalls = 0;
+  const statefulInvModel = model({
+    subjects: { sub: sub2 },
+    init: [{ n: 0 }],
+    actions: {
+      advance: {
+        when: (w) => w.n < 4,
+        next: (w) => ({ n: sub2.inc(w.n) }),
+      },
+      reset: {
+        when: (w) => w.n === 4,
+        next: () => ({ n: 0 }),
+      },
+    },
+    invariants: {
+      safe: {
+        claim: 'n <= 4',
+        holds: (w) => {
+          if (inWeakFault) {
+            weakInvCalls += 1;
+            if (weakInvCalls > 4) return false;
+          }
+          return w.n <= 4;
+        },
+      },
+    },
+    reachable: {
+      canReset: { claim: 'can always reach 0', goal: (w) => w.n === 0 },
+    },
+    faults: {
+      stalled: {
+        swap: {
+          'sub.inc': (n: number) => {
+            inWeakFault = false;
+            return n < 2 ? n + 1 : n;
+          },
+        },
+        breaks: ['canReset'],
+      },
+      weakTarget: {
+        swap: {
+          'sub.inc': (n: number) => {
+            inWeakFault = true;
+            return n < 2 ? n + 1 : n;
+          },
+        },
+        breaks: ['safe'],
+      },
+    },
+  });
+
+  const invRes = check(statefulInvModel);
+  assert.equal(invRes.verdict, 'invalid_model');
+  assert.ok(
+    invRes.failures.some((f) => f.kind === 'determinism' && f.message.includes('Fault "weakTarget"')),
+    JSON.stringify(invRes.failures, null, 2),
+  );
+  assert.equal(invRes.faults['weakTarget']?.broken.includes('safe'), false);
+  assert.equal(invRes.faults['weakTarget']?.violations['safe'], undefined);
 });
