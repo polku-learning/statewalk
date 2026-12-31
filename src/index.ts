@@ -250,7 +250,19 @@ type UsesHandle = {
   readonly pushScope: (scope: HandleScope) => void;
   readonly popScope: () => void;
 };
-type ActionEntry<W> = { readonly name: string; readonly kind: 'action' | 'environment'; readonly key: string; readonly spec: ActionSpec<W> };
+type Hash4 = {
+  readonly h0: number;
+  readonly h1: number;
+  readonly h2: number;
+  readonly h3: number;
+};
+type ActionEntry<W> = {
+  readonly name: string;
+  readonly kind: 'action' | 'environment';
+  readonly key: string;
+  readonly keyHash: Hash4 | undefined;
+  readonly spec: ActionSpec<W>;
+};
 type GraphNode<W> = {
   readonly id: number;
   state: W | undefined;
@@ -318,8 +330,10 @@ type ExploreOutcome<W> = {
   readonly truncatedByBound: number;
   keyToId: ReadonlyMap<string, number> | undefined;
   readonly keyMismatch: boolean;
-  readonly transitionDigestA: bigint;
-  readonly transitionDigestB: bigint;
+  readonly transitionDigest0: number;
+  readonly transitionDigest1: number;
+  readonly transitionDigest2: number;
+  readonly transitionDigest3: number;
   readonly stoppedEarly: boolean;
   readonly unknownReachables: readonly string[];
   readonly violations: Map<string, PropertyViolation<W>>;
@@ -340,66 +354,73 @@ class AbortExplore<W = JsonValue> extends Error {
 }
 
 const DEFAULT_MAX_STATES = 100_000;
-const TRANSITION_SEED_A = 0x243f6a8885a308d3n;
-const TRANSITION_SEED_B = 0x13198a2e03707344n;
-const STATE_SEED_A = 0xa4093822299f31d0n;
-const STATE_SEED_B = 0x082efa98ec4e6c89n;
+const STRING_SEED_0 = 0x243f6a88;
+const STRING_SEED_1 = 0x85a308d3;
+const STRING_SEED_2 = 0x13198a2e;
+const STRING_SEED_3 = 0x03707344;
+const TRANSITION_SEED_0 = 0xa4093822;
+const TRANSITION_SEED_1 = 0x299f31d0;
+const TRANSITION_SEED_2 = 0x082efa98;
+const TRANSITION_SEED_3 = 0xec4e6c89;
+const STATE_SEED_0 = 0x452821e6;
+const STATE_SEED_1 = 0x38d01377;
+const STATE_SEED_2 = 0xbe5466cf;
+const STATE_SEED_3 = 0x34e90c6c;
+const GOAL_SEED_0 = 0xc0ac29b7;
+const GOAL_SEED_1 = 0xc97c50dd;
+const GOAL_SEED_2 = 0x3f84d5b5;
+const GOAL_SEED_3 = 0xb5470917;
 const usesHandles = new WeakMap<object, UsesHandle>();
 
-function mix64(z: bigint): bigint {
-  let x = BigInt.asUintN(64, z);
-  x = BigInt.asUintN(64, (x ^ (x >> 30n)) * 0xbf58476d1ce4e5b9n);
-  x = BigInt.asUintN(64, (x ^ (x >> 27n)) * 0x94d049bb133111ebn);
-  return BigInt.asUintN(64, x ^ (x >> 31n));
+function fmix32(z: number): number {
+  let x = z | 0;
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x85ebca6b);
+  x ^= x >>> 13;
+  x = Math.imul(x, 0xc2b2ae35);
+  return (x ^ (x >>> 16)) >>> 0;
 }
 
-function mixString64(h: bigint, s: string): bigint {
+function hashString4(s: string): Hash4 {
   const len = s.length;
-  let acc = mix64(h ^ BigInt(len));
+  let h0 = fmix32(STRING_SEED_0 ^ len);
+  let h1 = fmix32(STRING_SEED_1 ^ len);
+  let h2 = fmix32(STRING_SEED_2 ^ len);
+  let h3 = fmix32(STRING_SEED_3 ^ len);
   let i = 0;
-  while (i + 3 < len) {
-    const lo = (s.charCodeAt(i) | (s.charCodeAt(i + 1) << 16)) >>> 0;
-    const hi = (s.charCodeAt(i + 2) | (s.charCodeAt(i + 3) << 16)) >>> 0;
-    acc = mix64(acc ^ (BigInt(lo) | (BigInt(hi) << 32n)));
-    i += 4;
+  while (i + 1 < len) {
+    const word = s.charCodeAt(i) | (s.charCodeAt(i + 1) << 16);
+    h0 = fmix32(h0 ^ word);
+    h1 = fmix32(h1 ^ word);
+    h2 = fmix32(h2 ^ word);
+    h3 = fmix32(h3 ^ word);
+    i += 2;
   }
   if (i < len) {
-    let tail = 0n;
-    for (let shift = 0n; i < len; i += 1, shift += 16n) {
-      tail |= BigInt(s.charCodeAt(i)) << shift;
-    }
-    acc = mix64(acc ^ tail);
+    const tail = s.charCodeAt(i);
+    h0 = fmix32(h0 ^ tail);
+    h1 = fmix32(h1 ^ tail);
+    h2 = fmix32(h2 ^ tail);
+    h3 = fmix32(h3 ^ tail);
   }
-  return acc;
+  return { h0, h1, h2, h3 };
 }
 
-function hashTransition64(
-  seed: bigint,
-  fromRefId: number,
-  entryKey: string,
-  paramKey: string,
-  toRefId: number,
-): bigint {
-  let h = mix64(seed ^ BigInt(fromRefId));
-  h = mixString64(h, entryKey);
-  h = mixString64(h, paramKey);
-  return mix64(h ^ BigInt(toRefId));
+const EMPTY_PARAM_HASH = hashString4('');
+
+function mixTransitionLane(seed: number, fromRefId: number, keyH: number, paramH: number, toRefId: number): number {
+  let h = fmix32(seed ^ fromRefId);
+  h = fmix32(h ^ keyH);
+  h = fmix32(h ^ paramH);
+  return fmix32(h ^ toRefId);
 }
 
-function hashStateOutcome64(
-  seed: bigint,
-  fromRefId: number,
-  truncatedByBound: number,
-  isTerminal: number,
-): bigint {
-  const flags = BigInt((truncatedByBound << 1) | isTerminal);
-  return mix64(mix64(seed ^ BigInt(fromRefId)) ^ flags);
+function mixStateOutcomeLane(seed: number, fromRefId: number, flags: number): number {
+  return fmix32(fmix32(seed ^ fromRefId) ^ flags);
 }
 
-function hashGoal64(seed: bigint, fromRefId: number, goalName: string, holds: boolean): bigint {
-  let h = mix64(seed ^ BigInt(fromRefId));
-  h = mixString64(h, goalName);
-  return mix64(h ^ (holds ? 1n : 0n));
+function mixGoalLane(seed: number, fromRefId: number, goalNameH: number, holds: number): number {
+  return fmix32(fmix32(fmix32(seed ^ fromRefId) ^ goalNameH) ^ holds);
 }
 
 function resolveMaxStates(maxStates: number | undefined): { readonly value: number } | { readonly error: string } {
@@ -951,16 +972,27 @@ function buildTrace<W>(nodes: readonly GraphNode<W>[], targetId: number, extraSt
   return faultName !== undefined ? { init, steps: revSteps, fault: faultName } : { init, steps: revSteps };
 }
 
-function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
-  const entries: ActionEntry<W>[] = Object.keys(spec.actions).map((name) => ({
-    name,
-    kind: 'action',
-    key: `action:${name}`,
-    spec: spec.actions[name]!,
-  }));
+function listActions<W>(spec: ModelSpec<W>, reverse = false, computeDigest = false): ActionEntry<W>[] {
+  const entries: ActionEntry<W>[] = Object.keys(spec.actions).map((name) => {
+    const key = `action:${name}`;
+    return {
+      name,
+      kind: 'action',
+      key,
+      keyHash: computeDigest ? hashString4(key) : undefined,
+      spec: spec.actions[name]!,
+    };
+  });
   if (spec.environment !== undefined) {
     for (const name of Object.keys(spec.environment)) {
-      entries.push({ name, kind: 'environment', key: `environment:${name}`, spec: spec.environment[name]! });
+      const key = `environment:${name}`;
+      entries.push({
+        name,
+        kind: 'environment',
+        key,
+        keyHash: computeDigest ? hashString4(key) : undefined,
+        spec: spec.environment[name]!,
+      });
     }
   }
   if (reverse) entries.reverse();
@@ -1288,9 +1320,9 @@ function explore<W>(
   const isFaultFallbackPass = mode.kind === 'fault' && referenceKeys !== undefined;
   const retainKeys = mode.kind === 'base';
   const doubleCheck = mode.kind !== 'reversed';
-  const collectDigest = mode.kind !== 'fault' || isFaultFallbackCandidate || isFaultFallbackPass;
-  const collectGoalDigest = mode.kind !== 'fault';
-  const actions = listActions(spec, reverseActions);
+  const computeDigest = mode.kind !== 'fault' || isFaultFallbackCandidate || isFaultFallbackPass;
+  const computeGoalDigest = mode.kind !== 'fault';
+  const actions = listActions(spec, reverseActions, computeDigest);
   const frozenKeys = new WeakMap<object, string>();
   const frozenKeyStaging = createFrozenKeyStaging();
   const invariantNames = Object.keys(spec.invariants);
@@ -1307,8 +1339,11 @@ function explore<W>(
   const revToRefId = referenceKeys !== undefined ? new Int32Array(referenceKeys.size).fill(-1) : undefined;
   let extraKeyToId: Map<string, number> | undefined = undefined;
   let keyMismatch = false;
-  let transitionDigestA = 0n;
-  let transitionDigestB = 0n;
+  let transitionDigest0 = 0;
+  let transitionDigest1 = 0;
+  let transitionDigest2 = 0;
+  let transitionDigest3 = 0;
+  const reachNameHashes = computeGoalDigest && hasReachable ? reachNames.map(hashString4) : undefined;
   const inEdges: (number[] | undefined)[] | undefined = needReachable ? [] : undefined;
   let reachCapacity = needReachable ? Math.min(maxStates, 64) : 0;
   const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
@@ -1581,17 +1616,19 @@ function explore<W>(
           }
         }
 
-        if (collectDigest) {
+        if (computeDigest) {
           const toRef = toRefId(targetId);
           if (fromRefId >= 0 && toRef >= 0) {
-            transitionDigestA = BigInt.asUintN(
-              64,
-              transitionDigestA + hashTransition64(TRANSITION_SEED_A, fromRefId, t.entry.key, t.paramKey, toRef),
-            );
-            transitionDigestB = BigInt.asUintN(
-              64,
-              transitionDigestB + hashTransition64(TRANSITION_SEED_B, fromRefId, t.entry.key, t.paramKey, toRef),
-            );
+            const keyHash = t.entry.keyHash!;
+            const paramHash = t.paramKey.length === 0 ? EMPTY_PARAM_HASH : hashString4(t.paramKey);
+            transitionDigest0 =
+              (transitionDigest0 + mixTransitionLane(TRANSITION_SEED_0, fromRefId, keyHash.h0, paramHash.h0, toRef)) >>> 0;
+            transitionDigest1 =
+              (transitionDigest1 + mixTransitionLane(TRANSITION_SEED_1, fromRefId, keyHash.h1, paramHash.h1, toRef)) >>> 0;
+            transitionDigest2 =
+              (transitionDigest2 + mixTransitionLane(TRANSITION_SEED_2, fromRefId, keyHash.h2, paramHash.h2, toRef)) >>> 0;
+            transitionDigest3 =
+              (transitionDigest3 + mixTransitionLane(TRANSITION_SEED_3, fromRefId, keyHash.h3, paramHash.h3, toRef)) >>> 0;
           }
         }
 
@@ -1639,17 +1676,12 @@ function explore<W>(
 
       if (stoppedEarly) break;
 
-      if (collectDigest && fromRefId >= 0) {
-        const truncatedFlag = evalRes.truncatedByBound ? 1 : 0;
-        const terminalFlag = evalRes.isTerminal ? 1 : 0;
-        transitionDigestA = BigInt.asUintN(
-          64,
-          transitionDigestA + hashStateOutcome64(STATE_SEED_A, fromRefId, truncatedFlag, terminalFlag),
-        );
-        transitionDigestB = BigInt.asUintN(
-          64,
-          transitionDigestB + hashStateOutcome64(STATE_SEED_B, fromRefId, truncatedFlag, terminalFlag),
-        );
+      if (computeDigest && fromRefId >= 0) {
+        const flags = (evalRes.truncatedByBound ? 2 : 0) | (evalRes.isTerminal ? 1 : 0);
+        transitionDigest0 = (transitionDigest0 + mixStateOutcomeLane(STATE_SEED_0, fromRefId, flags)) >>> 0;
+        transitionDigest1 = (transitionDigest1 + mixStateOutcomeLane(STATE_SEED_1, fromRefId, flags)) >>> 0;
+        transitionDigest2 = (transitionDigest2 + mixStateOutcomeLane(STATE_SEED_2, fromRefId, flags)) >>> 0;
+        transitionDigest3 = (transitionDigest3 + mixStateOutcomeLane(STATE_SEED_3, fromRefId, flags)) >>> 0;
       }
 
       if (evalRes.isDeadlock) {
@@ -1682,9 +1714,13 @@ function explore<W>(
           if (holds) {
             reachGoals[r]![u.id] = REACH_HOLDS;
           }
-          if (collectGoalDigest && fromRefId >= 0) {
-            transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, fromRefId, reachName, holds));
-            transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, fromRefId, reachName, holds));
+          if (computeGoalDigest && fromRefId >= 0) {
+            const goalHash = reachNameHashes![r]!;
+            const holdsFlag = holds ? 1 : 0;
+            transitionDigest0 = (transitionDigest0 + mixGoalLane(GOAL_SEED_0, fromRefId, goalHash.h0, holdsFlag)) >>> 0;
+            transitionDigest1 = (transitionDigest1 + mixGoalLane(GOAL_SEED_1, fromRefId, goalHash.h1, holdsFlag)) >>> 0;
+            transitionDigest2 = (transitionDigest2 + mixGoalLane(GOAL_SEED_2, fromRefId, goalHash.h2, holdsFlag)) >>> 0;
+            transitionDigest3 = (transitionDigest3 + mixGoalLane(GOAL_SEED_3, fromRefId, goalHash.h3, holdsFlag)) >>> 0;
           }
         }
       }
@@ -1795,8 +1831,10 @@ function explore<W>(
     truncatedByBound: truncatedCount,
     keyToId: keepKeys ? keyToId : undefined,
     keyMismatch,
-    transitionDigestA,
-    transitionDigestB,
+    transitionDigest0,
+    transitionDigest1,
+    transitionDigest2,
+    transitionDigest3,
     stoppedEarly,
     violations,
     failures,
@@ -2063,8 +2101,10 @@ export function check<W>(m: Model<W>): CheckResult<W> {
       base.maxShortestSteps !== rev.maxShortestSteps ||
       base.truncatedByBound !== rev.truncatedByBound ||
       rev.keyMismatch ||
-      base.transitionDigestA !== rev.transitionDigestA ||
-      base.transitionDigestB !== rev.transitionDigestB ||
+      base.transitionDigest0 !== rev.transitionDigest0 ||
+      base.transitionDigest1 !== rev.transitionDigest1 ||
+      base.transitionDigest2 !== rev.transitionDigest2 ||
+      base.transitionDigest3 !== rev.transitionDigest3 ||
       !sameStringSet(new Set(base.violations.keys()), new Set(rev.violations.keys()))
     ) {
       failures.push({ kind: 'determinism', message: 'Model exploration depends on action evaluation order' });
@@ -2214,8 +2254,10 @@ export function check<W>(m: Model<W>): CheckResult<W> {
           faultOutcome.maxShortestSteps !== secondPass.maxShortestSteps ||
           faultOutcome.truncatedByBound !== secondPass.truncatedByBound ||
           secondPass.keyMismatch ||
-          faultOutcome.transitionDigestA !== secondPass.transitionDigestA ||
-          faultOutcome.transitionDigestB !== secondPass.transitionDigestB ||
+          faultOutcome.transitionDigest0 !== secondPass.transitionDigest0 ||
+          faultOutcome.transitionDigest1 !== secondPass.transitionDigest1 ||
+          faultOutcome.transitionDigest2 !== secondPass.transitionDigest2 ||
+          faultOutcome.transitionDigest3 !== secondPass.transitionDigest3 ||
           !nonReachableViolationsMatch(faultOutcome.violations, secondPass.violations) ||
           !callsMatch
         ) {
