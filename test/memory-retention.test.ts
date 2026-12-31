@@ -597,3 +597,114 @@ test('Weak non-reachable fault on reachable model falls back to eager reachabili
   assert.equal(replayed.status, 'violated');
   assert.ok(replayed.violated.includes('canReset'));
 });
+
+test('Reachability fallback rejects cross-pass non-deterministic fault or invariant disagreement instead of accepting second-pass violations', () => {
+  const sub1 = uses(oracleSub);
+  let swapCalls = 0;
+  const statefulSwapModel = model({
+    subjects: { sub: sub1 },
+    init: [{ n: 0 }],
+    actions: {
+      advance: {
+        when: (w) => w.n < 4,
+        next: (w) => ({ n: sub1.inc(w.n) }),
+      },
+      reset: {
+        when: (w) => w.n === 4,
+        next: () => ({ n: 0 }),
+      },
+    },
+    invariants: {
+      safe: { claim: 'n <= 4', holds: (w) => w.n <= 4 },
+    },
+    reachable: {
+      canReset: { claim: 'can always reach 0', goal: (w) => w.n === 0 },
+    },
+    faults: {
+      stalled: {
+        swap: { 'sub.inc': (n: number) => (n < 2 ? n + 1 : n) },
+        breaks: ['canReset'],
+      },
+      weakTarget: {
+        swap: {
+          'sub.inc': (n: number) => {
+            swapCalls += 1;
+            return swapCalls > 6 ? 99 : n < 2 ? n + 1 : n;
+          },
+        },
+        breaks: ['safe'],
+      },
+    },
+  });
+
+  const swapRes = check(statefulSwapModel);
+  assert.equal(swapRes.verdict, 'invalid_model');
+  assert.ok(
+    swapRes.failures.some((f) => f.kind === 'determinism' && f.message.includes('Fault "weakTarget"')),
+    JSON.stringify(swapRes.failures, null, 2),
+  );
+  assert.equal(swapRes.faults['weakTarget']?.broken.includes('safe'), false);
+  assert.equal(swapRes.faults['weakTarget']?.violations['safe'], undefined);
+
+  const sub2 = uses(oracleSub);
+  let inWeakFault = false;
+  let weakInvCalls = 0;
+  const statefulInvModel = model({
+    subjects: { sub: sub2 },
+    init: [{ n: 0 }],
+    actions: {
+      advance: {
+        when: (w) => w.n < 4,
+        next: (w) => ({ n: sub2.inc(w.n) }),
+      },
+      reset: {
+        when: (w) => w.n === 4,
+        next: () => ({ n: 0 }),
+      },
+    },
+    invariants: {
+      safe: {
+        claim: 'n <= 4',
+        holds: (w) => {
+          if (inWeakFault) {
+            weakInvCalls += 1;
+            if (weakInvCalls > 4) return false;
+          }
+          return w.n <= 4;
+        },
+      },
+    },
+    reachable: {
+      canReset: { claim: 'can always reach 0', goal: (w) => w.n === 0 },
+    },
+    faults: {
+      stalled: {
+        swap: {
+          'sub.inc': (n: number) => {
+            inWeakFault = false;
+            return n < 2 ? n + 1 : n;
+          },
+        },
+        breaks: ['canReset'],
+      },
+      weakTarget: {
+        swap: {
+          'sub.inc': (n: number) => {
+            inWeakFault = true;
+            return n < 2 ? n + 1 : n;
+          },
+        },
+        breaks: ['safe'],
+      },
+    },
+  });
+
+  const invRes = check(statefulInvModel);
+  assert.equal(invRes.verdict, 'invalid_model');
+  assert.ok(
+    invRes.failures.some((f) => f.kind === 'determinism' && f.message.includes('Fault "weakTarget"')),
+    JSON.stringify(invRes.failures, null, 2),
+  );
+  assert.equal(invRes.faults['weakTarget']?.broken.includes('safe'), false);
+  assert.equal(invRes.faults['weakTarget']?.violations['safe'], undefined);
+});
