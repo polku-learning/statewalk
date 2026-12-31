@@ -258,7 +258,7 @@ type ActionEntry<W> = {
   readonly name: string;
   readonly kind: 'action' | 'environment';
   readonly key: string;
-  readonly keyHash: Hash4;
+  readonly keyHash: Hash4 | undefined;
   readonly spec: ActionSpec<W>;
 };
 type GraphNode<W> = {
@@ -807,14 +807,14 @@ function buildTrace<W>(nodes: readonly GraphNode<W>[], targetId: number, extraSt
   return faultName !== undefined ? { init, steps: revSteps, fault: faultName } : { init, steps: revSteps };
 }
 
-function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
+function listActions<W>(spec: ModelSpec<W>, reverse = false, computeDigest = false): ActionEntry<W>[] {
   const entries: ActionEntry<W>[] = Object.keys(spec.actions).map((name) => {
     const key = `action:${name}`;
     return {
       name,
       kind: 'action',
       key,
-      keyHash: hashString4(key),
+      keyHash: computeDigest ? hashString4(key) : undefined,
       spec: spec.actions[name]!,
     };
   });
@@ -825,7 +825,7 @@ function listActions<W>(spec: ModelSpec<W>, reverse = false): ActionEntry<W>[] {
         name,
         kind: 'environment',
         key,
-        keyHash: hashString4(key),
+        keyHash: computeDigest ? hashString4(key) : undefined,
         spec: spec.environment[name]!,
       });
     }
@@ -1134,7 +1134,7 @@ function explore<W>(
   const retainKeys = mode.kind === 'base';
   const doubleCheck = mode.kind !== 'reversed';
   const computeDigest = mode.kind !== 'fault';
-  const actions = listActions(spec, reverseActions);
+  const actions = listActions(spec, reverseActions, computeDigest);
   const frozenKeys = new WeakMap<object, string>();
   const invariantNames = Object.keys(spec.invariants);
   const stepNames = spec.steps !== undefined ? Object.keys(spec.steps) : [];
@@ -1154,16 +1154,6 @@ function explore<W>(
   let transitionDigest1 = 0;
   let transitionDigest2 = 0;
   let transitionDigest3 = 0;
-  const paramHashCache = computeDigest ? new Map<string, Hash4>() : undefined;
-  const getParamHash = (paramKey: string): Hash4 => {
-    if (paramKey.length === 0) return EMPTY_PARAM_HASH;
-    let cached = paramHashCache!.get(paramKey);
-    if (cached === undefined) {
-      cached = hashString4(paramKey);
-      paramHashCache!.set(paramKey, cached);
-    }
-    return cached;
-  };
   const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
   const hasReachable = reachNames.length > 0;
   const reachNameHashes = computeDigest && hasReachable ? reachNames.map(hashString4) : undefined;
@@ -1434,8 +1424,8 @@ function explore<W>(
         if (computeDigest) {
           const toRef = toRefId(targetId);
           if (fromRefId >= 0 && toRef >= 0) {
-            const keyHash = t.entry.keyHash;
-            const paramHash = getParamHash(t.paramKey);
+            const keyHash = t.entry.keyHash!;
+            const paramHash = t.paramKey.length === 0 ? EMPTY_PARAM_HASH : hashString4(t.paramKey);
             transitionDigest0 =
               (transitionDigest0 + mixTransitionLane(TRANSITION_SEED_0, fromRefId, keyHash.h0, paramHash.h0, toRef)) >>> 0;
             transitionDigest1 =
@@ -1668,7 +1658,6 @@ function explore<W>(
     reachGoals.length = 0;
     if (!retainKeys && keyToId !== undefined) keyToId.clear();
     if (extraKeyToId !== undefined) extraKeyToId.clear();
-    if (paramHashCache !== undefined) paramHashCache.clear();
   }
 
   return {
