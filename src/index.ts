@@ -298,7 +298,12 @@ type EvalHooks = {
 type ExploreMode =
   | { readonly kind: 'base' }
   | { readonly kind: 'reversed'; readonly referenceKeys: ReadonlyMap<string, number> }
-  | { readonly kind: 'fault'; readonly faultName: string; readonly stopWhenBroken: ReadonlySet<string> };
+  | {
+      readonly kind: 'fault';
+      readonly faultName: string;
+      readonly stopWhenBroken: ReadonlySet<string>;
+      readonly referenceKeys?: ReadonlyMap<string, number>;
+    };
 type ExploreOutcome<W> = {
   readonly states: number;
   readonly edges: number;
@@ -1098,10 +1103,20 @@ function explore<W>(
   const reverseActions = mode.kind === 'reversed';
   const stopWhenBroken = mode.kind === 'fault' ? mode.stopWhenBroken : undefined;
   const collectVacuity = mode.kind === 'base';
-  const referenceKeys = mode.kind === 'reversed' ? mode.referenceKeys : undefined;
+  const referenceKeys = mode.kind === 'base' ? undefined : mode.referenceKeys;
+  const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
+  const hasReachable = reachNames.length > 0;
+  const needReachable =
+    hasReachable &&
+    (stopWhenBroken === undefined ||
+      stopWhenBroken.size === 0 ||
+      reachNames.some((name) => stopWhenBroken.has(name)));
+  const isFaultFallbackCandidate = mode.kind === 'fault' && hasReachable && !needReachable;
+  const isFaultFallbackPass = mode.kind === 'fault' && referenceKeys !== undefined;
   const retainKeys = mode.kind === 'base';
   const doubleCheck = mode.kind !== 'reversed';
-  const collectDigest = mode.kind !== 'fault';
+  const collectDigest = mode.kind !== 'fault' || isFaultFallbackCandidate || isFaultFallbackPass;
+  const collectGoalDigest = mode.kind !== 'fault';
   const actions = listActions(spec, reverseActions);
   const frozenKeys = new WeakMap<object, string>();
   const invariantNames = Object.keys(spec.invariants);
@@ -1120,16 +1135,8 @@ function explore<W>(
   let keyMismatch = false;
   let transitionDigestA = 0n;
   let transitionDigestB = 0n;
-  const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
-  const hasReachable = reachNames.length > 0;
-  const needReachable =
-    hasReachable &&
-    (stopWhenBroken === undefined ||
-      stopWhenBroken.size === 0 ||
-      reachNames.some((name) => stopWhenBroken.has(name)));
-  const deferReachable = hasReachable && !needReachable;
-  const inEdges: (number[] | undefined)[] | undefined = hasReachable ? [] : undefined;
-  let reachCapacity = hasReachable ? Math.min(maxStates, 64) : 0;
+  const inEdges: (number[] | undefined)[] | undefined = needReachable ? [] : undefined;
+  let reachCapacity = needReachable ? Math.min(maxStates, 64) : 0;
   const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
   let reachTruncated = new Uint8Array(reachCapacity);
   let totalEdges = 0;
@@ -1253,6 +1260,7 @@ function explore<W>(
   const frozenInits: Array<{ readonly value: W; readonly key: string }> = [];
   let states = 0;
   let stoppedEarly = false;
+  let keepKeys = retainKeys;
   const unknownReachableNames: string[] = [];
 
   try {
@@ -1465,7 +1473,7 @@ function explore<W>(
         }
       }
 
-      if (hasReachable) {
+      if (needReachable) {
         if (u.id >= reachCapacity) {
           reachCapacity = Math.min(maxStates, reachCapacity * 2);
           for (let r = 0; r < reachGoals.length; r += 1) {
@@ -1480,56 +1488,26 @@ function explore<W>(
         if (evalRes.truncatedByBound) {
           reachTruncated[u.id] = 1;
         }
-        if (needReachable) {
-          for (let r = 0; r < reachNames.length; r += 1) {
-            const reachName = reachNames[r]!;
-            const reachSpec = spec.reachable![reachName]!;
-            const holds = checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName);
-            if (holds) {
-              reachGoals[r]![u.id] = REACH_HOLDS;
-            }
-            if (collectDigest && fromRefId >= 0) {
-              transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, fromRefId, reachName, holds));
-              transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, fromRefId, reachName, holds));
-            }
+        for (let r = 0; r < reachNames.length; r += 1) {
+          const reachName = reachNames[r]!;
+          const reachSpec = spec.reachable![reachName]!;
+          const holds = checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName);
+          if (holds) {
+            reachGoals[r]![u.id] = REACH_HOLDS;
+          }
+          if (collectGoalDigest && fromRefId >= 0) {
+            transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, fromRefId, reachName, holds));
+            transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, fromRefId, reachName, holds));
           }
         }
       }
 
-      if (u.parentId !== null && !deferReachable) {
+      if (u.parentId !== null) {
         u.state = undefined;
       }
     }
 
-    let runReachableBfs = !stoppedEarly && needReachable;
-    if (!stoppedEarly && deferReachable && !failures.some(isHardFailure)) {
-      for (let r = 0; r < reachNames.length; r += 1) {
-        reachGoals.push(new Uint8Array(nodes.length));
-      }
-      for (let i = 0; i < nodes.length; i += 1) {
-        const node = nodes[i]!;
-        const nodeState = node.state!;
-        const nodeRefId = toRefId(node.id);
-        for (let r = 0; r < reachNames.length; r += 1) {
-          const reachName = reachNames[r]!;
-          const reachSpec = spec.reachable![reachName]!;
-          const holds = checkBool(() => reachSpec.goal(nodeState), `Reachable "${reachName}" goal()`, node.id, undefined, reachName);
-          if (holds) {
-            reachGoals[r]![node.id] = REACH_HOLDS;
-          }
-          if (collectDigest && nodeRefId >= 0) {
-            transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, nodeRefId, reachName, holds));
-            transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, nodeRefId, reachName, holds));
-          }
-        }
-        if (node.parentId !== null) {
-          node.state = undefined;
-        }
-      }
-      runReachableBfs = true;
-    }
-
-    if (runReachableBfs) {
+    if (!stoppedEarly && needReachable) {
       for (let r = 0; r < reachNames.length; r += 1) {
         const reachName = reachNames[r]!;
         const reachSpec = spec.reachable![reachName]!;
@@ -1616,7 +1594,10 @@ function explore<W>(
     nodes.length = 0;
     if (inEdges !== undefined) inEdges.length = 0;
     reachGoals.length = 0;
-    if (!retainKeys && keyToId !== undefined) keyToId.clear();
+    keepKeys =
+      retainKeys ||
+      (isFaultFallbackCandidate && !stoppedEarly && !failures.some(isHardFailure) && !allTargetsBroken());
+    if (!keepKeys && keyToId !== undefined) keyToId.clear();
     if (extraKeyToId !== undefined) extraKeyToId.clear();
   }
 
@@ -1625,7 +1606,7 @@ function explore<W>(
     edges: totalEdges,
     maxShortestSteps,
     truncatedByBound: truncatedCount,
-    keyToId: retainKeys ? keyToId : undefined,
+    keyToId: keepKeys ? keyToId : undefined,
     keyMismatch,
     transitionDigestA,
     transitionDigestB,
@@ -1664,6 +1645,21 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
     if (!b.has(key)) return false;
   }
   return true;
+}
+
+function nonReachableViolationsMatch<W>(
+  first: ReadonlyMap<string, PropertyViolation<W>>,
+  second: ReadonlyMap<string, PropertyViolation<W>>,
+): boolean {
+  let secondNonReachCount = 0;
+  for (const [propName, secondViol] of second.entries()) {
+    if (secondViol.kind === 'reachable') continue;
+    secondNonReachCount += 1;
+    const firstViol = first.get(propName);
+    if (firstViol === undefined) return false;
+    if (canonicalKey(firstViol.trace) !== canonicalKey(secondViol.trace)) return false;
+  }
+  return secondNonReachCount === first.size;
 }
 
 export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubject<T> {
@@ -1938,6 +1934,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   const brokenByAnyFault = new Set<string>();
 
   if (!hardFail) {
+    const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
+    const hasReachable = reachNames.length > 0;
     for (const faultName of Object.keys(spec.faults)) {
       const faultSpec = spec.faults[faultName]!;
       const swapKeys = Object.keys(faultSpec.swap);
@@ -1974,7 +1972,68 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
 
+      const needReachable =
+        hasReachable && (stopWhenBroken.size === 0 || reachNames.some((name) => stopWhenBroken.has(name)));
       const faultOutcome = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, { kind: 'fault', faultName, stopWhenBroken }, faultScopes));
+      if (
+        hasReachable &&
+        !needReachable &&
+        !faultOutcome.failures.some(isHardFailure) &&
+        !Array.from(stopWhenBroken).every((prop) => faultOutcome.violations.has(prop))
+      ) {
+        const secondFaultCalls = new Map<UsesHandle, Set<string>>();
+        const secondFaultScopes = new Map<UsesHandle, HandleScope>();
+        for (const handle of subjectsMap.values()) {
+          if (!secondFaultCalls.has(handle)) {
+            const called = new Set<string>();
+            secondFaultCalls.set(handle, called);
+            secondFaultScopes.set(handle, { called, overrides: resolvedSwaps.overridesByHandle.get(handle) ?? null });
+          }
+        }
+        const secondPass = withSubjectScopes(emptyScopes, () =>
+          explore(
+            spec,
+            maxStates,
+            { kind: 'fault', faultName, stopWhenBroken: new Set(), referenceKeys: faultOutcome.keyToId! },
+            secondFaultScopes,
+          ),
+        );
+        faultOutcome.keyToId = undefined;
+        const secondHardFailures = secondPass.failures.filter(isHardFailure);
+        let callsMatch = true;
+        for (const [handle, firstCalled] of faultCalls.entries()) {
+          if (!sameStringSet(firstCalled, secondFaultCalls.get(handle) ?? new Set())) {
+            callsMatch = false;
+            break;
+          }
+        }
+        if (secondHardFailures.length > 0) {
+          faultOutcome.failures.push(...secondHardFailures);
+        } else if (
+          faultOutcome.states !== secondPass.states ||
+          faultOutcome.edges !== secondPass.edges ||
+          faultOutcome.maxShortestSteps !== secondPass.maxShortestSteps ||
+          faultOutcome.truncatedByBound !== secondPass.truncatedByBound ||
+          secondPass.keyMismatch ||
+          faultOutcome.transitionDigestA !== secondPass.transitionDigestA ||
+          faultOutcome.transitionDigestB !== secondPass.transitionDigestB ||
+          !nonReachableViolationsMatch(faultOutcome.violations, secondPass.violations) ||
+          !callsMatch
+        ) {
+          faultOutcome.failures.push({
+            kind: 'determinism',
+            message: 'Fault exploration is non-deterministic across reachability fallback pass',
+          });
+        } else {
+          for (const [propName, viol] of secondPass.violations.entries()) {
+            if (viol.kind === 'reachable') {
+              faultOutcome.violations.set(propName, viol);
+            }
+          }
+        }
+      } else {
+        faultOutcome.keyToId = undefined;
+      }
       let faultHardFailed = false;
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
