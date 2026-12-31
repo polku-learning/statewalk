@@ -303,7 +303,12 @@ type EvalHooks = {
 type ExploreMode =
   | { readonly kind: 'base' }
   | { readonly kind: 'reversed'; readonly referenceKeys: ReadonlyMap<string, number> }
-  | { readonly kind: 'fault'; readonly faultName: string; readonly stopWhenBroken: ReadonlySet<string> };
+  | {
+      readonly kind: 'fault';
+      readonly faultName: string;
+      readonly stopWhenBroken: ReadonlySet<string>;
+      readonly referenceKeys?: ReadonlyMap<string, number>;
+    };
 type ExploreOutcome<W> = {
   readonly states: number;
   readonly edges: number;
@@ -409,35 +414,43 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function forEachPlainArrayElement(
+const EMPTY_INTERNAL_ARRAY: readonly never[] = Object.freeze([]);
+
+function assertPlainArrayShape(
   value: readonly unknown[],
-  path: PathSegment[],
+  len: number,
+  path: readonly PathSegment[],
   label: string,
-  visit: (element: unknown, index: number) => void,
 ): void {
   if (Object.getPrototypeOf(value) !== Array.prototype) {
     throw new Error(`Array subclass not allowed at ${formatErrorPath(label, path)}`);
   }
-  if (Object.getOwnPropertySymbols(value).length > 0) {
-    throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
-  }
-  const len = value.length;
-  for (let i = 0; i < len; i += 1) {
-    const desc = Object.getOwnPropertyDescriptor(value, i);
-    if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${i}]`);
-    if (desc.get !== undefined || desc.set !== undefined) {
-      throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${i}]`);
+  const keyCount = Reflect.ownKeys(value).length;
+  if (keyCount !== len + 1) {
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new Error(`Symbol property not allowed at ${formatErrorPath(label, path)}`);
     }
-    if (!desc.enumerable) {
-      throw new Error(`Non-enumerable property not allowed at ${formatErrorPath(label, path)}[${i}]`);
+    if (keyCount > len + 1) {
+      throw new Error(`Extra array property not allowed at ${formatErrorPath(label, path)}`);
     }
-    path.push(i);
-    visit(desc.value, i);
-    path.pop();
   }
-  if (Object.getOwnPropertyNames(value).length !== len + 1) {
-    throw new Error(`Extra array property not allowed at ${formatErrorPath(label, path)}`);
+}
+
+function readPlainArrayElement(
+  value: readonly unknown[],
+  index: number,
+  path: readonly PathSegment[],
+  label: string,
+): unknown {
+  const desc = Object.getOwnPropertyDescriptor(value, index);
+  if (desc === undefined) throw new Error(`Sparse array hole at ${formatErrorPath(label, path)}[${index}]`);
+  if (desc.get !== undefined || desc.set !== undefined) {
+    throw new Error(`Accessor property not allowed at ${formatErrorPath(label, path)}[${index}]`);
   }
+  if (!desc.enumerable) {
+    throw new Error(`Non-enumerable property not allowed at ${formatErrorPath(label, path)}[${index}]`);
+  }
+  return desc.value;
 }
 
 function readOwnEnumerableDataValue(
@@ -511,16 +524,48 @@ function freezeAndKeyValue(
     if (cached !== undefined) return { value, key: cached };
   }
   if (Array.isArray(value)) {
+    const len = value.length;
+    if (len === 0) {
+      assertPlainArrayShape(value, 0, path, label);
+      const frozen = Object.freeze([]);
+      if (staging !== undefined) {
+        staging.objs.push(frozen);
+        staging.keys.push('[]');
+      }
+      return { value: frozen, key: '[]' };
+    }
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
+    assertPlainArrayShape(value, len, path, label);
     seen.add(value);
-    const out: unknown[] = new Array(value.length);
+    const out: unknown[] = new Array(len);
     let key = '[';
-    forEachPlainArrayElement(value, path, label, (element, i) => {
-      const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, staging);
-      out[i] = child.value;
+    for (let i = 0; i < len; i += 1) {
+      const element = readPlainArrayElement(value, i, path, label);
       if (i > 0) key += ',';
-      key += child.key;
-    });
+      if (element === null) {
+        out[i] = null;
+        key += 'null';
+      } else if (typeof element === 'boolean') {
+        out[i] = element;
+        key += element ? 'true' : 'false';
+      } else if (typeof element === 'string') {
+        out[i] = element;
+        key += JSON.stringify(element);
+      } else if (typeof element === 'number') {
+        if (!Number.isFinite(element)) {
+          throw new Error(`Non-finite number at ${formatErrorPath(label, path)}[${i}]: ${String(element)}`);
+        }
+        const normalized = Object.is(element, -0) ? 0 : element;
+        out[i] = normalized;
+        key += String(normalized);
+      } else {
+        path.push(i);
+        const child = freezeAndKeyValue(element, path, label, seen, frozenKeys, staging);
+        path.pop();
+        out[i] = child.value;
+        key += child.key;
+      }
+    }
     seen.delete(value);
     const frozen = Object.freeze(out);
     const fullKey = `${key}]`;
@@ -609,14 +654,35 @@ function validateAndKeyValue(
     if (cached !== undefined) return cached;
   }
   if (Array.isArray(value)) {
+    const len = value.length;
+    if (len === 0) {
+      assertPlainArrayShape(value, 0, path, label);
+      return '[]';
+    }
     if (seen.has(value)) throw new Error(`Circular reference at ${formatErrorPath(label, path)}`);
+    assertPlainArrayShape(value, len, path, label);
     seen.add(value);
     let key = '[';
-    forEachPlainArrayElement(value, path, label, (element, i) => {
-      const childKey = validateAndKeyValue(element, path, label, seen, frozenKeys);
+    for (let i = 0; i < len; i += 1) {
+      const element = readPlainArrayElement(value, i, path, label);
       if (i > 0) key += ',';
-      key += childKey;
-    });
+      if (element === null) {
+        key += 'null';
+      } else if (typeof element === 'boolean') {
+        key += element ? 'true' : 'false';
+      } else if (typeof element === 'string') {
+        key += JSON.stringify(element);
+      } else if (typeof element === 'number') {
+        if (!Number.isFinite(element)) {
+          throw new Error(`Non-finite number at ${formatErrorPath(label, path)}[${i}]: ${String(element)}`);
+        }
+        key += Object.is(element, -0) ? '0' : String(element);
+      } else {
+        path.push(i);
+        key += validateAndKeyValue(element, path, label, seen, frozenKeys);
+        path.pop();
+      }
+    }
     seen.delete(value);
     return `${key}]`;
   }
@@ -651,23 +717,86 @@ function freezeAndDeduplicateParams(
   label: string,
   frozenKeys: WeakMap<object, string>,
 ): { readonly params: readonly unknown[]; readonly paramKeys: readonly string[]; readonly key: string; readonly itemKeys: ReadonlySet<string> } {
-  const seen = new Set<object>([rawParams]);
-  const path: PathSegment[] = [];
+  const cachedKey = Object.isFrozen(rawParams) ? frozenKeys.get(rawParams) : undefined;
+  const len = rawParams.length;
+  if (cachedKey !== undefined) {
+    if (len === 0) {
+      return { params: EMPTY_INTERNAL_ARRAY, paramKeys: EMPTY_INTERNAL_ARRAY, key: '[]', itemKeys: new Set<string>() };
+    }
+    const unique: unknown[] = [];
+    const paramKeys: string[] = [];
+    const itemKeys = new Set<string>();
+    for (let i = 0; i < len; i += 1) {
+      const element = rawParams[i];
+      let elemKey: string;
+      if (element === null) {
+        elemKey = 'null';
+      } else if (typeof element === 'boolean') {
+        elemKey = element ? 'true' : 'false';
+      } else if (typeof element === 'string') {
+        elemKey = JSON.stringify(element);
+      } else if (typeof element === 'number') {
+        elemKey = String(element);
+      } else {
+        elemKey = (Object.isFrozen(element as object) ? frozenKeys.get(element as object) : undefined) ?? canonicalKey(element, frozenKeys);
+      }
+      if (!itemKeys.has(elemKey)) {
+        itemKeys.add(elemKey);
+        unique.push(element);
+        paramKeys.push(elemKey);
+      }
+    }
+    return { params: unique, paramKeys, key: cachedKey, itemKeys };
+  }
+  if (len === 0) {
+    assertPlainArrayShape(rawParams, 0, EMPTY_INTERNAL_ARRAY, label);
+    return { params: EMPTY_INTERNAL_ARRAY, paramKeys: EMPTY_INTERNAL_ARRAY, key: '[]', itemKeys: new Set<string>() };
+  }
+  assertPlainArrayShape(rawParams, len, EMPTY_INTERNAL_ARRAY, label);
+  let seen: Set<object> | undefined = undefined;
+  let path: PathSegment[] | undefined = undefined;
   const unique: unknown[] = [];
   const paramKeys: string[] = [];
   const itemKeys = new Set<string>();
   let fullKey = '[';
-  forEachPlainArrayElement(rawParams, path, label, (element, i) => {
-    const child = freezeAndKeyValue(element, path, label, seen, frozenKeys);
-    if (i > 0) fullKey += ',';
-    fullKey += child.key;
-    if (!itemKeys.has(child.key)) {
-      itemKeys.add(child.key);
-      unique.push(child.value);
-      paramKeys.push(child.key);
+  for (let i = 0; i < len; i += 1) {
+    const element = readPlainArrayElement(rawParams, i, EMPTY_INTERNAL_ARRAY, label);
+    let elemValue: unknown;
+    let elemKey: string;
+    if (element === null) {
+      elemValue = null;
+      elemKey = 'null';
+    } else if (typeof element === 'boolean') {
+      elemValue = element;
+      elemKey = element ? 'true' : 'false';
+    } else if (typeof element === 'string') {
+      elemValue = element;
+      elemKey = JSON.stringify(element);
+    } else if (typeof element === 'number') {
+      if (!Number.isFinite(element)) {
+        throw new Error(`Non-finite number at ${formatErrorPath(label, EMPTY_INTERNAL_ARRAY)}[${i}]: ${String(element)}`);
+      }
+      const normalized = Object.is(element, -0) ? 0 : element;
+      elemValue = normalized;
+      elemKey = String(normalized);
+    } else {
+      if (seen === undefined) seen = new Set<object>([rawParams]);
+      if (path === undefined) path = [];
+      path.push(i);
+      const child = freezeAndKeyValue(element, path, label, seen, frozenKeys);
+      path.pop();
+      elemValue = child.value;
+      elemKey = child.key;
     }
-  });
-  seen.delete(rawParams);
+    if (i > 0) fullKey += ',';
+    fullKey += elemKey;
+    if (!itemKeys.has(elemKey)) {
+      itemKeys.add(elemKey);
+      unique.push(elemValue);
+      paramKeys.push(elemKey);
+    }
+  }
+  if (seen !== undefined) seen.delete(rawParams);
   return { params: unique, paramKeys, key: `${fullKey}]`, itemKeys };
 }
 
@@ -1135,10 +1264,20 @@ function explore<W>(
   const reverseActions = mode.kind === 'reversed';
   const stopWhenBroken = mode.kind === 'fault' ? mode.stopWhenBroken : undefined;
   const collectVacuity = mode.kind === 'base';
-  const referenceKeys = mode.kind === 'reversed' ? mode.referenceKeys : undefined;
+  const referenceKeys = mode.kind === 'base' ? undefined : mode.referenceKeys;
+  const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
+  const hasReachable = reachNames.length > 0;
+  const needReachable =
+    hasReachable &&
+    (stopWhenBroken === undefined ||
+      stopWhenBroken.size === 0 ||
+      reachNames.some((name) => stopWhenBroken.has(name)));
+  const isFaultFallbackCandidate = mode.kind === 'fault' && hasReachable && !needReachable;
+  const isFaultFallbackPass = mode.kind === 'fault' && referenceKeys !== undefined;
   const retainKeys = mode.kind === 'base';
   const doubleCheck = mode.kind !== 'reversed';
-  const collectDigest = mode.kind !== 'fault';
+  const collectDigest = mode.kind !== 'fault' || isFaultFallbackCandidate || isFaultFallbackPass;
+  const collectGoalDigest = mode.kind !== 'fault';
   const actions = listActions(spec, reverseActions);
   const frozenKeys = new WeakMap<object, string>();
   const frozenKeyStaging = createFrozenKeyStaging();
@@ -1158,16 +1297,8 @@ function explore<W>(
   let keyMismatch = false;
   let transitionDigestA = 0n;
   let transitionDigestB = 0n;
-  const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
-  const hasReachable = reachNames.length > 0;
-  const needReachable =
-    hasReachable &&
-    (stopWhenBroken === undefined ||
-      stopWhenBroken.size === 0 ||
-      reachNames.some((name) => stopWhenBroken.has(name)));
-  const deferReachable = hasReachable && !needReachable;
-  const inEdges: (number[] | undefined)[] | undefined = hasReachable ? [] : undefined;
-  let reachCapacity = hasReachable ? Math.min(maxStates, 64) : 0;
+  const inEdges: (number[] | undefined)[] | undefined = needReachable ? [] : undefined;
+  let reachCapacity = needReachable ? Math.min(maxStates, 64) : 0;
   const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
   let reachTruncated = new Uint8Array(reachCapacity);
   let totalEdges = 0;
@@ -1291,6 +1422,7 @@ function explore<W>(
   const frozenInits: Array<{ readonly value: W; readonly key: string }> = [];
   let states = 0;
   let stoppedEarly = false;
+  let keepKeys = retainKeys;
   const unknownReachableNames: string[] = [];
 
   try {
@@ -1516,7 +1648,7 @@ function explore<W>(
         }
       }
 
-      if (hasReachable) {
+      if (needReachable) {
         if (u.id >= reachCapacity) {
           reachCapacity = Math.min(maxStates, reachCapacity * 2);
           for (let r = 0; r < reachGoals.length; r += 1) {
@@ -1531,56 +1663,26 @@ function explore<W>(
         if (evalRes.truncatedByBound) {
           reachTruncated[u.id] = 1;
         }
-        if (needReachable) {
-          for (let r = 0; r < reachNames.length; r += 1) {
-            const reachName = reachNames[r]!;
-            const reachSpec = spec.reachable![reachName]!;
-            const holds = checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName);
-            if (holds) {
-              reachGoals[r]![u.id] = REACH_HOLDS;
-            }
-            if (collectDigest && fromRefId >= 0) {
-              transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, fromRefId, reachName, holds));
-              transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, fromRefId, reachName, holds));
-            }
+        for (let r = 0; r < reachNames.length; r += 1) {
+          const reachName = reachNames[r]!;
+          const reachSpec = spec.reachable![reachName]!;
+          const holds = checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName);
+          if (holds) {
+            reachGoals[r]![u.id] = REACH_HOLDS;
+          }
+          if (collectGoalDigest && fromRefId >= 0) {
+            transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, fromRefId, reachName, holds));
+            transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, fromRefId, reachName, holds));
           }
         }
       }
 
-      if (u.parentId !== null && !deferReachable) {
+      if (u.parentId !== null) {
         u.state = undefined;
       }
     }
 
-    let runReachableBfs = !stoppedEarly && needReachable;
-    if (!stoppedEarly && deferReachable && !failures.some(isHardFailure)) {
-      for (let r = 0; r < reachNames.length; r += 1) {
-        reachGoals.push(new Uint8Array(nodes.length));
-      }
-      for (let i = 0; i < nodes.length; i += 1) {
-        const node = nodes[i]!;
-        const nodeState = node.state!;
-        const nodeRefId = toRefId(node.id);
-        for (let r = 0; r < reachNames.length; r += 1) {
-          const reachName = reachNames[r]!;
-          const reachSpec = spec.reachable![reachName]!;
-          const holds = checkBool(() => reachSpec.goal(nodeState), `Reachable "${reachName}" goal()`, node.id, undefined, reachName);
-          if (holds) {
-            reachGoals[r]![node.id] = REACH_HOLDS;
-          }
-          if (collectDigest && nodeRefId >= 0) {
-            transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, nodeRefId, reachName, holds));
-            transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, nodeRefId, reachName, holds));
-          }
-        }
-        if (node.parentId !== null) {
-          node.state = undefined;
-        }
-      }
-      runReachableBfs = true;
-    }
-
-    if (runReachableBfs) {
+    if (!stoppedEarly && needReachable) {
       for (let r = 0; r < reachNames.length; r += 1) {
         const reachName = reachNames[r]!;
         const reachSpec = spec.reachable![reachName]!;
@@ -1667,7 +1769,10 @@ function explore<W>(
     nodes.length = 0;
     if (inEdges !== undefined) inEdges.length = 0;
     reachGoals.length = 0;
-    if (!retainKeys && keyToId !== undefined) keyToId.clear();
+    keepKeys =
+      retainKeys ||
+      (isFaultFallbackCandidate && !stoppedEarly && !failures.some(isHardFailure) && !allTargetsBroken());
+    if (!keepKeys && keyToId !== undefined) keyToId.clear();
     if (extraKeyToId !== undefined) extraKeyToId.clear();
   }
 
@@ -1676,7 +1781,7 @@ function explore<W>(
     edges: totalEdges,
     maxShortestSteps,
     truncatedByBound: truncatedCount,
-    keyToId: retainKeys ? keyToId : undefined,
+    keyToId: keepKeys ? keyToId : undefined,
     keyMismatch,
     transitionDigestA,
     transitionDigestB,
@@ -1715,6 +1820,21 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
     if (!b.has(key)) return false;
   }
   return true;
+}
+
+function nonReachableViolationsMatch<W>(
+  first: ReadonlyMap<string, PropertyViolation<W>>,
+  second: ReadonlyMap<string, PropertyViolation<W>>,
+): boolean {
+  let secondNonReachCount = 0;
+  for (const [propName, secondViol] of second.entries()) {
+    if (secondViol.kind === 'reachable') continue;
+    secondNonReachCount += 1;
+    const firstViol = first.get(propName);
+    if (firstViol === undefined) return false;
+    if (canonicalKey(firstViol.trace) !== canonicalKey(secondViol.trace)) return false;
+  }
+  return secondNonReachCount === first.size;
 }
 
 export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubject<T> {
@@ -1989,6 +2109,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   const brokenByAnyFault = new Set<string>();
 
   if (!hardFail) {
+    const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
+    const hasReachable = reachNames.length > 0;
     for (const faultName of Object.keys(spec.faults)) {
       const faultSpec = spec.faults[faultName]!;
       const swapKeys = Object.keys(faultSpec.swap);
@@ -2025,7 +2147,68 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
 
+      const needReachable =
+        hasReachable && (stopWhenBroken.size === 0 || reachNames.some((name) => stopWhenBroken.has(name)));
       const faultOutcome = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, { kind: 'fault', faultName, stopWhenBroken }, faultScopes));
+      if (
+        hasReachable &&
+        !needReachable &&
+        !faultOutcome.failures.some(isHardFailure) &&
+        !Array.from(stopWhenBroken).every((prop) => faultOutcome.violations.has(prop))
+      ) {
+        const secondFaultCalls = new Map<UsesHandle, Set<string>>();
+        const secondFaultScopes = new Map<UsesHandle, HandleScope>();
+        for (const handle of subjectsMap.values()) {
+          if (!secondFaultCalls.has(handle)) {
+            const called = new Set<string>();
+            secondFaultCalls.set(handle, called);
+            secondFaultScopes.set(handle, { called, overrides: resolvedSwaps.overridesByHandle.get(handle) ?? null });
+          }
+        }
+        const secondPass = withSubjectScopes(emptyScopes, () =>
+          explore(
+            spec,
+            maxStates,
+            { kind: 'fault', faultName, stopWhenBroken: new Set(), referenceKeys: faultOutcome.keyToId! },
+            secondFaultScopes,
+          ),
+        );
+        faultOutcome.keyToId = undefined;
+        const secondHardFailures = secondPass.failures.filter(isHardFailure);
+        let callsMatch = true;
+        for (const [handle, firstCalled] of faultCalls.entries()) {
+          if (!sameStringSet(firstCalled, secondFaultCalls.get(handle) ?? new Set())) {
+            callsMatch = false;
+            break;
+          }
+        }
+        if (secondHardFailures.length > 0) {
+          faultOutcome.failures.push(...secondHardFailures);
+        } else if (
+          faultOutcome.states !== secondPass.states ||
+          faultOutcome.edges !== secondPass.edges ||
+          faultOutcome.maxShortestSteps !== secondPass.maxShortestSteps ||
+          faultOutcome.truncatedByBound !== secondPass.truncatedByBound ||
+          secondPass.keyMismatch ||
+          faultOutcome.transitionDigestA !== secondPass.transitionDigestA ||
+          faultOutcome.transitionDigestB !== secondPass.transitionDigestB ||
+          !nonReachableViolationsMatch(faultOutcome.violations, secondPass.violations) ||
+          !callsMatch
+        ) {
+          faultOutcome.failures.push({
+            kind: 'determinism',
+            message: 'Fault exploration is non-deterministic across reachability fallback pass',
+          });
+        } else {
+          for (const [propName, viol] of secondPass.violations.entries()) {
+            if (viol.kind === 'reachable') {
+              faultOutcome.violations.set(propName, viol);
+            }
+          }
+        }
+      } else {
+        faultOutcome.keyToId = undefined;
+      }
       let faultHardFailed = false;
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
