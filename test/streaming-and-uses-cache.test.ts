@@ -553,3 +553,315 @@ test('check() preserves vacuity gate 3 soundness for uniform-init, multi-init cr
     JSON.stringify(absentLiteralStuckRes.failures, null, 2),
   );
 });
+
+test('check() and replay() push subject scopes once per run instead of per transition callback across 20 subjects', () => {
+  const stateCount = 60;
+  const subjectCount = 20;
+  const subjects: Record<string, ReturnType<typeof uses<typeof oracleSub>>> = {};
+  const subList: Array<ReturnType<typeof uses<typeof oracleSub>>> = [];
+  for (let i = 0; i < subjectCount; i += 1) {
+    const s = uses(oracleSub);
+    subjects[`s${i}`] = s;
+    subList.push(s);
+  }
+  const params = [1, 2, 3, 4];
+
+  const m = model({
+    subjects,
+    init: [{ n: 0 }],
+    actions: {
+      step: {
+        params: () => params,
+        when: (w, p) => w.n < stateCount - 1 && (p <= 2 || w.n === 0),
+        next: (w, p) => {
+          let nextN = subList[0]!.inc(w.n, p === 1 ? 1 : 0);
+          if (w.n === 0 && p === 2) {
+            for (let i = 1; i < subList.length; i += 1) {
+              nextN = subList[i]!.inc(nextN, 0);
+            }
+          }
+          return { n: p === 2 ? Math.min(stateCount - 1, nextN + 1) : Math.min(stateCount - 1, nextN) };
+        },
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === stateCount - 1,
+    faults: {
+      neg: { swap: { 's0.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+    maxStates: stateCount + 10,
+  });
+
+  const origEntries = Map.prototype.entries;
+  let checkMapEntries = 0;
+  let replayMapEntries = 0;
+  let res: ReturnType<typeof check<{ readonly n: number }>>;
+  let replayRes: ReturnType<typeof replay<{ readonly n: number }>>;
+
+  Map.prototype.entries = function <K, V>(this: Map<K, V>) {
+    checkMapEntries += 1;
+    return origEntries.call(this) as MapIterator<[K, V]>;
+  };
+  try {
+    res = check(m);
+  } finally {
+    Map.prototype.entries = origEntries;
+  }
+
+  assert.equal(res.verdict, 'verified', JSON.stringify(res.failures, null, 2));
+  assert.equal(res.states, stateCount);
+  assert.ok(
+    checkMapEntries <= 16,
+    `expected O(1) Map.prototype.entries calls per check() run (<= 16), got ${checkMapEntries}`,
+  );
+
+  const traceSteps = Array.from({ length: 25 }, () => ({ kind: 'action' as const, action: 'step', param: 1 }));
+  Map.prototype.entries = function <K, V>(this: Map<K, V>) {
+    replayMapEntries += 1;
+    return origEntries.call(this) as MapIterator<[K, V]>;
+  };
+  try {
+    replayRes = replay(m, { init: { n: 0 }, steps: traceSteps, fault: 'neg' });
+  } finally {
+    Map.prototype.entries = origEntries;
+  }
+
+  assert.equal(replayRes.status, 'violated');
+  assert.ok(replayRes.violated.includes('nonNeg'));
+  assert.ok(
+    replayMapEntries <= 4,
+    `expected O(1) Map.prototype.entries calls per replay() run (<= 4), got ${replayMapEntries}`,
+  );
+});
+
+test('nested check() and replay() stay isolated from outer scopes and oracle predicates stay outside the transition gate', () => {
+  const sub = uses(oracleSub);
+  const innerOracleObservations: number[] = [];
+  const outerOracleObservations: number[] = [];
+
+  const innerModel = model({
+    subjects: { sub },
+    init: [{ k: 0 }],
+    actions: {
+      inc: {
+        when: (w) => w.k < 2,
+        next: (w) => ({ k: sub.inc(w.k, 1) }),
+      },
+    },
+    invariants: {
+      nonNeg: {
+        claim: 'k >= 0',
+        holds: (w) => {
+          innerOracleObservations.push(sub.inc(0, 1));
+          void sub.identity(w.k);
+          return w.k >= 0;
+        },
+      },
+    },
+    steps: {
+      stepMonotone: {
+        claim: 'k increases',
+        holds: (prev, _step, next) => {
+          innerOracleObservations.push(sub.inc(0, 1));
+          return next.k > prev.k;
+        },
+      },
+    },
+    bound: (w) => {
+      innerOracleObservations.push(sub.inc(0, 1));
+      return w.k <= 2;
+    },
+    terminal: (w) => {
+      innerOracleObservations.push(sub.inc(0, 1));
+      return w.k === 2;
+    },
+    reachable: {
+      done: {
+        claim: 'reaches k === 2',
+        goal: (w) => {
+          innerOracleObservations.push(sub.inc(0, 1));
+          return w.k === 2;
+        },
+      },
+    },
+    faults: {
+      breakInner: {
+        swap: { 'sub.inc': () => -5 },
+        breaks: ['nonNeg', 'stepMonotone', 'done'],
+      },
+    },
+  });
+
+  const outerModel = model({
+    subjects: { sub },
+    init: [{ n: 0 }],
+    actions: {
+      advance: {
+        when: (w) => w.n < 2,
+        next: (w) => {
+          const innerCheck = check(innerModel);
+          assert.equal(innerCheck.verdict, 'verified', JSON.stringify(innerCheck.failures, null, 2));
+          assert.deepEqual(innerCheck.subjects.sub, ['inc']);
+          const innerReplay = replay(innerModel, {
+            init: { k: 0 },
+            steps: [{ kind: 'action', action: 'inc' }],
+          });
+          assert.equal(innerReplay.status, 'ok');
+          return { n: sub.inc(w.n, 1) };
+        },
+      },
+    },
+    invariants: {
+      nonNeg: {
+        claim: 'n >= 0',
+        holds: (w) => {
+          outerOracleObservations.push(sub.inc(0, 1));
+          void sub.identity(w.n);
+          return w.n >= 0;
+        },
+      },
+    },
+    terminal: (w) => {
+      outerOracleObservations.push(sub.inc(0, 1));
+      return w.n === 2;
+    },
+    faults: {
+      breakOuter: {
+        swap: { 'sub.inc': () => -100 },
+        breaks: ['nonNeg'],
+      },
+    },
+  });
+
+  const outerRes = check(outerModel);
+  assert.equal(outerRes.verdict, 'verified', JSON.stringify(outerRes.failures, null, 2));
+  assert.deepEqual(outerRes.subjects.sub, ['inc']);
+  assert.ok(innerOracleObservations.length > 0);
+  assert.ok(innerOracleObservations.every((v) => v === 1));
+  assert.ok(outerOracleObservations.length > 0);
+  assert.ok(outerOracleObservations.every((v) => v === 1));
+  assert.equal(sub.inc(0, 1), 1);
+});
+
+test('exceptions in params(), when(), and next() restore scope gates and multi-alias subjects deduplicate cleanly', () => {
+  const sub = uses(oracleSub);
+
+  const throwInParams = model({
+    subjects: { a: sub, b: sub },
+    init: [{ n: 0 }],
+    actions: {
+      go: {
+        params: () => {
+          void sub.inc(0, 1);
+          throw new Error('boom params');
+        },
+        next: (w) => ({ n: sub.inc(w.n, 1) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    faults: {
+      neg: { swap: { 'a.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const resParams = check(throwInParams);
+  assert.equal(resParams.verdict, 'invalid_model');
+  assert.ok(resParams.failures.some((f) => f.message.includes('boom params')));
+  assert.equal(sub.inc(1, 2), 3);
+
+  const throwInWhen = model({
+    subjects: { a: sub, b: sub },
+    init: [{ n: 0 }],
+    actions: {
+      go: {
+        when: () => {
+          void sub.inc(0, 1);
+          throw new Error('boom when');
+        },
+        next: (w) => ({ n: sub.inc(w.n, 1) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    faults: {
+      neg: { swap: { 'a.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const resWhen = check(throwInWhen);
+  assert.equal(resWhen.verdict, 'invalid_model');
+  assert.ok(resWhen.failures.some((f) => f.message.includes('boom when')));
+  assert.equal(sub.inc(1, 2), 3);
+
+  const throwInFaultNext = model({
+    subjects: { a: sub, b: sub },
+    init: [{ n: 0 }],
+    actions: {
+      go: {
+        when: (w) => w.n < 1,
+        next: (w) => {
+          const v = sub.inc(w.n, 1);
+          if (v < 0) throw new Error('boom fault next');
+          return { n: v };
+        },
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 1,
+    faults: {
+      neg: { swap: { 'a.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const resFaultNext = check(throwInFaultNext);
+  assert.equal(resFaultNext.verdict, 'invalid_model');
+  assert.ok(resFaultNext.failures.some((f) => f.message.includes('boom fault next')));
+  assert.equal(sub.inc(1, 2), 3);
+
+  const replayFaultThrow = replay(throwInFaultNext, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'go' }],
+    fault: 'neg',
+  });
+  assert.equal(replayFaultThrow.status, 'error');
+  assert.match(replayFaultThrow.error, /boom fault next/);
+  assert.equal(sub.inc(1, 2), 3);
+
+  const cleanAliasModel = model({
+    subjects: { a: sub, b: sub },
+    init: [{ n: 0 }],
+    actions: {
+      go: {
+        when: (w) => w.n < 2,
+        next: (w) => ({ n: sub.inc(w.n, 1) }),
+      },
+    },
+    invariants: {
+      nonNeg: { claim: 'n >= 0', holds: (w) => w.n >= 0 },
+    },
+    terminal: (w) => w.n === 2,
+    faults: {
+      neg: { swap: { 'a.inc': () => -1 }, breaks: ['nonNeg'] },
+    },
+  });
+
+  const cleanRes = check(cleanAliasModel);
+  assert.equal(cleanRes.verdict, 'verified', JSON.stringify(cleanRes.failures, null, 2));
+  assert.deepEqual(cleanRes.subjects.a, ['inc']);
+  assert.deepEqual(cleanRes.subjects.b, ['inc']);
+  const cleanReplay = replay(cleanAliasModel, {
+    init: { n: 0 },
+    steps: [{ kind: 'action', action: 'go' }],
+    fault: 'neg',
+  });
+  assert.equal(cleanReplay.status, 'violated');
+  assert.ok(cleanReplay.violated.includes('nonNeg'));
+  assert.equal(sub.inc(1, 2), 3);
+});

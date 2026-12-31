@@ -238,8 +238,10 @@ export type ReplayResult<W = JsonValue> =
       readonly unknownReachables: readonly string[];
     };
 
+type ScopeGate = { active: boolean };
 type SwapFn = (...args: readonly unknown[]) => unknown;
 type HandleScope = {
+  readonly gate: ScopeGate | null;
   readonly called: Set<string> | null;
   readonly overrides: ReadonlyMap<string, SwapFn> | null;
 };
@@ -1102,6 +1104,16 @@ function withSubjectScopes<T>(scopes: ReadonlyMap<UsesHandle, HandleScope>, fn: 
   }
 }
 
+function withScopeGate<T>(gate: ScopeGate, fn: () => T): T {
+  const prev = gate.active;
+  gate.active = true;
+  try {
+    return fn();
+  } finally {
+    gate.active = prev;
+  }
+}
+
 function assertTerminalSoundness<W>(
   spec: ModelSpec<W>,
   state: W,
@@ -1123,13 +1135,13 @@ function evaluateStateTransitions<W>(
   currKey: string,
   hooks: EvalHooks,
   onTransition: (t: EvaluatedTransition<W>) => boolean,
-  transitionScopes?: ReadonlyMap<UsesHandle, HandleScope>,
+  transitionGate?: ScopeGate,
 ): StateEvaluation {
   let hasNonSelfOut = false;
   let truncatedByBound = false;
   let stoppedEarly = false;
   const runInTransition = <T>(fn: () => T): T =>
-    transitionScopes !== undefined && transitionScopes.size > 0 ? withSubjectScopes(transitionScopes, fn) : fn();
+    transitionGate !== undefined ? withScopeGate(transitionGate, fn) : fn();
 
   outer: for (const entry of actions) {
     const stats = hooks.actionStats?.get(entry.key);
@@ -1258,7 +1270,7 @@ function explore<W>(
   spec: ModelSpec<W>,
   maxStates: number,
   mode: ExploreMode,
-  transitionScopes?: ReadonlyMap<UsesHandle, HandleScope>,
+  transitionGate?: ScopeGate,
 ): ExploreOutcome<W> {
   const faultName = mode.kind === 'fault' ? mode.faultName : undefined;
   const reverseActions = mode.kind === 'reversed';
@@ -1621,7 +1633,7 @@ function explore<W>(
           return false;
         }
         return true;
-      }, transitionScopes);
+      }, transitionGate);
 
       if (evalRes.truncatedByBound) truncatedCount += 1;
 
@@ -1876,10 +1888,13 @@ export function uses<T extends Record<string, unknown>>(prodModule: T): UsesSubj
       }
       const invoke = <R>(call: (fn: Function) => R): R => {
         const active = scopes.length > 0 ? scopes[scopes.length - 1] : undefined;
-        if (active?.called !== null && active?.called !== undefined) {
-          active.called.add(prop);
+        let swapped: SwapFn | undefined = undefined;
+        if (active !== undefined && active.gate !== null && active.gate.active) {
+          if (active.called !== null) {
+            active.called.add(prop);
+          }
+          swapped = active.overrides?.get(prop);
         }
-        const swapped = active?.overrides?.get(prop);
         const result = call(swapped ?? value);
         if ((typeof result === 'object' || typeof result === 'function') && result !== null && typeof (result as { then?: unknown }).then === 'function') {
           void Promise.resolve(result).catch(() => undefined);
@@ -2015,6 +2030,7 @@ export function check<W>(m: Model<W>): CheckResult<W> {
 
   const maxStates = 'value' in maxStatesRes ? maxStatesRes.value : DEFAULT_MAX_STATES;
 
+  const baselineGate: ScopeGate = { active: false };
   const baselineCalls = new Map<UsesHandle, Set<string>>();
   const baselineScopes = new Map<UsesHandle, HandleScope>();
   const emptyScopes = new Map<UsesHandle, HandleScope>();
@@ -2022,12 +2038,12 @@ export function check<W>(m: Model<W>): CheckResult<W> {
     if (!baselineCalls.has(handle)) {
       const called = new Set<string>();
       baselineCalls.set(handle, called);
-      baselineScopes.set(handle, { called, overrides: null });
-      emptyScopes.set(handle, { called: null, overrides: null });
+      baselineScopes.set(handle, { gate: baselineGate, called, overrides: null });
+      emptyScopes.set(handle, { gate: null, called: null, overrides: null });
     }
   }
 
-  const base = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, { kind: 'base' }, baselineScopes));
+  const base = withSubjectScopes(baselineScopes, () => explore(spec, maxStates, { kind: 'base' }, baselineGate));
   failures.push(...base.failures);
 
   const subjectCallsSummary = Object.create(null) as Record<string, readonly string[]>;
@@ -2129,13 +2145,14 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         continue;
       }
 
+      const faultGate: ScopeGate = { active: false };
       const faultCalls = new Map<UsesHandle, Set<string>>();
       const faultScopes = new Map<UsesHandle, HandleScope>();
       for (const handle of subjectsMap.values()) {
         if (!faultCalls.has(handle)) {
           const called = new Set<string>();
           faultCalls.set(handle, called);
-          faultScopes.set(handle, { called, overrides: resolvedSwaps.overridesByHandle.get(handle) ?? null });
+          faultScopes.set(handle, { gate: faultGate, called, overrides: resolvedSwaps.overridesByHandle.get(handle) ?? null });
         }
       }
 
@@ -2149,28 +2166,35 @@ export function check<W>(m: Model<W>): CheckResult<W> {
 
       const needReachable =
         hasReachable && (stopWhenBroken.size === 0 || reachNames.some((name) => stopWhenBroken.has(name)));
-      const faultOutcome = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, { kind: 'fault', faultName, stopWhenBroken }, faultScopes));
+      const faultOutcome = withSubjectScopes(faultScopes, () =>
+        explore(spec, maxStates, { kind: 'fault', faultName, stopWhenBroken }, faultGate),
+      );
       if (
         hasReachable &&
         !needReachable &&
         !faultOutcome.failures.some(isHardFailure) &&
         !Array.from(stopWhenBroken).every((prop) => faultOutcome.violations.has(prop))
       ) {
+        const secondFaultGate: ScopeGate = { active: false };
         const secondFaultCalls = new Map<UsesHandle, Set<string>>();
         const secondFaultScopes = new Map<UsesHandle, HandleScope>();
         for (const handle of subjectsMap.values()) {
           if (!secondFaultCalls.has(handle)) {
             const called = new Set<string>();
             secondFaultCalls.set(handle, called);
-            secondFaultScopes.set(handle, { called, overrides: resolvedSwaps.overridesByHandle.get(handle) ?? null });
+            secondFaultScopes.set(handle, {
+              gate: secondFaultGate,
+              called,
+              overrides: resolvedSwaps.overridesByHandle.get(handle) ?? null,
+            });
           }
         }
-        const secondPass = withSubjectScopes(emptyScopes, () =>
+        const secondPass = withSubjectScopes(secondFaultScopes, () =>
           explore(
             spec,
             maxStates,
             { kind: 'fault', faultName, stopWhenBroken: new Set(), referenceKeys: faultOutcome.keyToId! },
-            secondFaultScopes,
+            secondFaultGate,
           ),
         );
         faultOutcome.keyToId = undefined;
@@ -2305,7 +2329,7 @@ function checkReplayReachable<W>(
   hooks: EvalHooks,
   violated: Set<string>,
   initialTruncatedByBound: boolean,
-  transitionScopes?: ReadonlyMap<UsesHandle, HandleScope>,
+  transitionGate?: ScopeGate,
 ): boolean {
   if (spec.reachable === undefined || remaining.size === 0) return false;
 
@@ -2321,7 +2345,7 @@ function checkReplayReachable<W>(
       }
     }
     if (remaining.size === 0) {
-      evaluateStateTransitions(spec, actions, curr, currKey, hooks, () => true, transitionScopes);
+      evaluateStateTransitions(spec, actions, curr, currKey, hooks, () => true, transitionGate);
       break;
     }
 
@@ -2335,7 +2359,7 @@ function checkReplayReachable<W>(
         commitFrozenKeyStaging(hooks.frozenKeys, hooks.frozenKeyStaging);
       }
       return true;
-    }, transitionScopes);
+    }, transitionGate);
     if (evalRes.truncatedByBound) truncated = true;
   }
 
@@ -2378,18 +2402,16 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
     overridesByHandle = resolvedSwaps.overridesByHandle;
   }
 
-  const emptyScopes = new Map<UsesHandle, HandleScope>();
-  for (const handle of subjectsMap.values()) {
-    emptyScopes.set(handle, { called: null, overrides: null });
-  }
+  const replayGate: ScopeGate | undefined = overridesByHandle.size > 0 ? { active: false } : undefined;
   const replayScopes = new Map<UsesHandle, HandleScope>();
-  for (const [handle, overrides] of overridesByHandle.entries()) {
-    replayScopes.set(handle, { called: null, overrides });
+  for (const handle of subjectsMap.values()) {
+    const overrides = overridesByHandle.get(handle) ?? null;
+    replayScopes.set(handle, { gate: overrides !== null ? replayGate! : null, called: null, overrides });
   }
   const runInReplayScope = <T>(fn: () => T): T =>
-    replayScopes.size > 0 ? withSubjectScopes(replayScopes, fn) : fn();
+    replayGate !== undefined ? withScopeGate(replayGate, fn) : fn();
 
-  return withSubjectScopes(emptyScopes, () => {
+  return withSubjectScopes(replayScopes, () => {
     const frozenKeys = new WeakMap<object, string>();
     const frozenKeyStaging = createFrozenKeyStaging();
     let current: W = trace.init;
@@ -2535,7 +2557,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           commitFrozenKeyStaging(frozenKeys, frozenKeyStaging);
         }
         return true;
-      }, replayScopes);
+      }, replayGate);
       if (evalRes.isDeadlock) violated.add('deadlock');
       let unknownReachables: string[] = [];
       if (hasReachable && seen !== undefined) {
@@ -2547,7 +2569,7 @@ export function replay<W>(m: Model<W>, trace: Trace<W>): ReplayResult<W> {
           }
         }
         if (remaining.size > 0) {
-          const truncated = checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated, evalRes.truncatedByBound, replayScopes);
+          const truncated = checkReplayReachable(spec, maxStates, actions, remaining, seen, queue, replayHooks, violated, evalRes.truncatedByBound, replayGate);
           if (truncated) {
             unknownReachables = Array.from(remaining);
           }
