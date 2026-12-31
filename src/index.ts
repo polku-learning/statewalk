@@ -1121,15 +1121,13 @@ function explore<W>(
   let transitionDigestA = 0n;
   let transitionDigestB = 0n;
   const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
-  const hasReachable = reachNames.length > 0;
   const needReachable =
-    hasReachable &&
+    reachNames.length > 0 &&
     (stopWhenBroken === undefined ||
       stopWhenBroken.size === 0 ||
       reachNames.some((name) => stopWhenBroken.has(name)));
-  const deferReachable = hasReachable && !needReachable;
-  const inEdges: (number[] | undefined)[] | undefined = hasReachable ? [] : undefined;
-  let reachCapacity = hasReachable ? Math.min(maxStates, 64) : 0;
+  const inEdges: (number[] | undefined)[] | undefined = needReachable ? [] : undefined;
+  let reachCapacity = needReachable ? Math.min(maxStates, 64) : 0;
   const reachGoals: Uint8Array[] = needReachable ? reachNames.map(() => new Uint8Array(reachCapacity)) : [];
   let reachTruncated = new Uint8Array(reachCapacity);
   let totalEdges = 0;
@@ -1465,7 +1463,7 @@ function explore<W>(
         }
       }
 
-      if (hasReachable) {
+      if (needReachable) {
         if (u.id >= reachCapacity) {
           reachCapacity = Math.min(maxStates, reachCapacity * 2);
           for (let r = 0; r < reachGoals.length; r += 1) {
@@ -1480,56 +1478,26 @@ function explore<W>(
         if (evalRes.truncatedByBound) {
           reachTruncated[u.id] = 1;
         }
-        if (needReachable) {
-          for (let r = 0; r < reachNames.length; r += 1) {
-            const reachName = reachNames[r]!;
-            const reachSpec = spec.reachable![reachName]!;
-            const holds = checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName);
-            if (holds) {
-              reachGoals[r]![u.id] = REACH_HOLDS;
-            }
-            if (collectDigest && fromRefId >= 0) {
-              transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, fromRefId, reachName, holds));
-              transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, fromRefId, reachName, holds));
-            }
+        for (let r = 0; r < reachNames.length; r += 1) {
+          const reachName = reachNames[r]!;
+          const reachSpec = spec.reachable![reachName]!;
+          const holds = checkBool(() => reachSpec.goal(uState), `Reachable "${reachName}" goal()`, u.id, undefined, reachName);
+          if (holds) {
+            reachGoals[r]![u.id] = REACH_HOLDS;
+          }
+          if (collectDigest && fromRefId >= 0) {
+            transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, fromRefId, reachName, holds));
+            transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, fromRefId, reachName, holds));
           }
         }
       }
 
-      if (u.parentId !== null && !deferReachable) {
+      if (u.parentId !== null) {
         u.state = undefined;
       }
     }
 
-    let runReachableBfs = !stoppedEarly && needReachable;
-    if (!stoppedEarly && deferReachable && !failures.some(isHardFailure)) {
-      for (let r = 0; r < reachNames.length; r += 1) {
-        reachGoals.push(new Uint8Array(nodes.length));
-      }
-      for (let i = 0; i < nodes.length; i += 1) {
-        const node = nodes[i]!;
-        const nodeState = node.state!;
-        const nodeRefId = toRefId(node.id);
-        for (let r = 0; r < reachNames.length; r += 1) {
-          const reachName = reachNames[r]!;
-          const reachSpec = spec.reachable![reachName]!;
-          const holds = checkBool(() => reachSpec.goal(nodeState), `Reachable "${reachName}" goal()`, node.id, undefined, reachName);
-          if (holds) {
-            reachGoals[r]![node.id] = REACH_HOLDS;
-          }
-          if (collectDigest && nodeRefId >= 0) {
-            transitionDigestA = BigInt.asUintN(64, transitionDigestA + hashGoal64(TRANSITION_SEED_A, nodeRefId, reachName, holds));
-            transitionDigestB = BigInt.asUintN(64, transitionDigestB + hashGoal64(TRANSITION_SEED_B, nodeRefId, reachName, holds));
-          }
-        }
-        if (node.parentId !== null) {
-          node.state = undefined;
-        }
-      }
-      runReachableBfs = true;
-    }
-
-    if (runReachableBfs) {
+    if (!stoppedEarly && needReachable) {
       for (let r = 0; r < reachNames.length; r += 1) {
         const reachName = reachNames[r]!;
         const reachSpec = spec.reachable![reachName]!;
@@ -1938,6 +1906,8 @@ export function check<W>(m: Model<W>): CheckResult<W> {
   const brokenByAnyFault = new Set<string>();
 
   if (!hardFail) {
+    const reachNames = spec.reachable !== undefined ? Object.keys(spec.reachable) : [];
+    const hasReachable = reachNames.length > 0;
     for (const faultName of Object.keys(spec.faults)) {
       const faultSpec = spec.faults[faultName]!;
       const swapKeys = Object.keys(faultSpec.swap);
@@ -1974,7 +1944,19 @@ export function check<W>(m: Model<W>): CheckResult<W> {
         }
       }
 
-      const faultOutcome = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, { kind: 'fault', faultName, stopWhenBroken }, faultScopes));
+      const needReachable =
+        hasReachable && (stopWhenBroken.size === 0 || reachNames.some((name) => stopWhenBroken.has(name)));
+      let faultOutcome = withSubjectScopes(emptyScopes, () => explore(spec, maxStates, { kind: 'fault', faultName, stopWhenBroken }, faultScopes));
+      if (
+        hasReachable &&
+        !needReachable &&
+        !faultOutcome.failures.some(isHardFailure) &&
+        !Array.from(stopWhenBroken).every((prop) => faultOutcome.violations.has(prop))
+      ) {
+        faultOutcome = withSubjectScopes(emptyScopes, () =>
+          explore(spec, maxStates, { kind: 'fault', faultName, stopWhenBroken: new Set() }, faultScopes),
+        );
+      }
       let faultHardFailed = false;
       for (const f of faultOutcome.failures) {
         if (isHardFailure(f)) {
